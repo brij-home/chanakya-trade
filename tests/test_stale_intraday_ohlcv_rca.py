@@ -130,8 +130,17 @@ def test_inject_live_tick_anchors_new_intraday_bar_to_prior_close(monkeypatch):
     from market import history as hist_mod
 
     monkeypatch.setattr("market.calendar.is_market_open", lambda *a, **kw: True)
-    now_ist = datetime.now(IST).replace(tzinfo=None, second=0, microsecond=0)
-    # Last completed bar was 10 minutes ago (same day)
+    # Use a deterministic midday IST clock so midnight rollovers cannot split last_bar and now across dates.
+    fixed_now = datetime(2026, 12, 23, 11, 10, 0, tzinfo=IST)
+
+    class _FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_now.replace(tzinfo=None) if tz is None else fixed_now.astimezone(tz)
+
+    monkeypatch.setattr(hist_mod, "datetime", _FixedDateTime)
+    now_ist = fixed_now.replace(tzinfo=None, second=0, microsecond=0)
+    # Last completed bar was 10 minutes ago (same session)
     df = _make_5m_df(now_ist - timedelta(minutes=10), bars=4, base_price=25700.0)
     prior_close = float(df["close"].iloc[-1])
 
@@ -249,11 +258,13 @@ def test_scanner_bypasses_stale_ohlcv_map_and_forces_fresh_refresh(monkeypatch):
     assert seen_ohlcv[0].index[-1] == fresh_df.index[-1]
 
 
-def test_market_matrix_trim_preserves_active_indices_and_evicts_options():
-    import time
+def test_market_matrix_trim_preserves_active_indices_and_evicts_options(monkeypatch):
+    # Use a deterministic midday IST timestamp so now_ts - 1200 stays within the same session date.
+    fixed_ts = datetime(2026, 12, 23, 11, 0, 0, tzinfo=IST).timestamp()
+    monkeypatch.setattr("engine.market_matrix.time.time", lambda: fixed_ts)
 
     mm = MarketMatrix(buffer_capacity=100)
-    now_ts = time.time()
+    now_ts = fixed_ts
     # Active index & recently ticked equity
     mm.on_tick({"symbol": "NSE:NIFTY50-INDEX", "ltp": 25730.0, "timestamp": now_ts - 10})
     mm.on_tick({"symbol": "RELIANCE", "ltp": 1300.0, "volume": 1000, "timestamp": now_ts - 10})
