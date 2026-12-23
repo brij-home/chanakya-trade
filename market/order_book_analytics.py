@@ -500,7 +500,9 @@ def analyze_symbol_order_book(
                 or tbt._depth_cache.get(f"MCX:{clean_sym}")
                 or tbt._depth_cache.get(f"CDS:{clean_sym}")
             )
-            if not tbt_obj:
+            if not tbt_obj and not (
+                clean_sym.endswith(("FUT", "CE", "PE")) and any(ch.isdigit() for ch in clean_sym)
+            ):
                 try:
                     from market.fyers_tbt_manager import resolve_stock_future
 
@@ -612,7 +614,10 @@ def analyze_symbol_order_book(
                     or brk._depth_cache.get(clean_sym)
                     or brk._depth_cache.get(f"MCX:{clean_sym}")
                 )
-                if not cand_cached:
+                if not cand_cached and not (
+                    clean_sym.endswith(("FUT", "CE", "PE"))
+                    and any(ch.isdigit() for ch in clean_sym)
+                ):
                     try:
                         from market.fyers_tbt_manager import resolve_stock_future
 

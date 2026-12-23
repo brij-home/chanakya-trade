@@ -109,26 +109,26 @@ class EpisodicTradeMemoryStore:
                     CREATE TABLE IF NOT EXISTS trade_episodes (
                         episode_id TEXT PRIMARY KEY,
                         session_date TEXT NOT NULL,
-                        symbol TEXT NOT NULL,
-                        direction TEXT NOT NULL,
-                        entry_price REAL NOT NULL,
-                        exit_price REAL NOT NULL,
-                        stop_loss REAL NOT NULL,
-                        target_1 REAL NOT NULL,
+                        symbol TEXT NOT NULL CHECK (length(trim(symbol)) > 0),
+                        direction TEXT NOT NULL CHECK (length(trim(direction)) > 0),
+                        entry_price REAL NOT NULL CHECK (entry_price > 0.0),
+                        exit_price REAL NOT NULL CHECK (exit_price > 0.0),
+                        stop_loss REAL NOT NULL CHECK (stop_loss > 0.0),
+                        target_1 REAL NOT NULL CHECK (target_1 >= 0.0),
                         pnl_pts REAL NOT NULL,
                         pnl_pct REAL NOT NULL,
-                        r_multiple REAL NOT NULL,
-                        mfe_r REAL NOT NULL,
-                        mae_r REAL NOT NULL,
+                        r_multiple REAL NOT NULL CHECK (ABS(r_multiple) <= 10.0),
+                        mfe_r REAL NOT NULL CHECK (mfe_r >= 0.0),
+                        mae_r REAL NOT NULL CHECK (mae_r >= 0.0),
                         execution_efficiency REAL NOT NULL,
-                        vix_regime TEXT NOT NULL,
-                        day_archetype TEXT NOT NULL,
-                        vpin_regime TEXT NOT NULL,
-                        holding_duration_mins REAL NOT NULL,
+                        vix_regime TEXT NOT NULL CHECK (length(trim(vix_regime)) > 0),
+                        day_archetype TEXT NOT NULL CHECK (length(trim(day_archetype)) > 0),
+                        vpin_regime TEXT NOT NULL CHECK (length(trim(vpin_regime)) > 0),
+                        holding_duration_mins REAL NOT NULL CHECK (holding_duration_mins >= 0.0),
                         exit_reason TEXT NOT NULL,
-                        win_loss TEXT NOT NULL,
+                        win_loss TEXT NOT NULL CHECK (win_loss IN ('WIN', 'LOSS', 'BREAKEVEN')),
                         narrative TEXT,
-                        provenance TEXT NOT NULL DEFAULT 'ALERT_FORWARD_PATH',
+                        provenance TEXT NOT NULL DEFAULT 'ALERT_FORWARD_PATH' CHECK (length(trim(provenance)) > 0),
                         order_id TEXT,
                         reconciled_digest TEXT,
                         created_at TEXT NOT NULL
@@ -159,7 +159,74 @@ class EpisodicTradeMemoryStore:
             conn.close()
 
     def record_episode(self, ep: TradeEpisode) -> bool:
-        """Stores a trade episode into the memory bank."""
+        """Stores a validated trade episode into the memory bank (fails closed on corrupt inputs)."""
+        sym = str(ep.symbol or "").upper().strip()
+        prov = str(ep.provenance or "").strip()
+        if not str(ep.episode_id or "").strip() or not sym or not prov:
+            logger.error(
+                "[EpisodicMemory] Rejected episode with missing id/symbol/provenance: %r",
+                ep.episode_id,
+            )
+            return False
+        if prov == "CORRUPTED_TRAILED_SL":
+            logger.error(
+                "[EpisodicMemory] Rejected CORRUPTED_TRAILED_SL episode %s from live store",
+                ep.episode_id,
+            )
+            return False
+        numeric_fields = (
+            ep.entry_price,
+            ep.exit_price,
+            ep.stop_loss,
+            ep.target_1,
+            ep.pnl_pts,
+            ep.pnl_pct,
+            ep.r_multiple,
+            ep.mfe_r,
+            ep.mae_r,
+            ep.execution_efficiency,
+            ep.holding_duration_mins,
+        )
+        if not all(np.isfinite(float(v)) for v in numeric_fields):
+            logger.error("[EpisodicMemory] Rejected non-finite numeric fields on %s", ep.episode_id)
+            return False
+        if float(ep.entry_price) <= 0 or float(ep.exit_price) <= 0 or float(ep.stop_loss) <= 0:
+            logger.error(
+                "[EpisodicMemory] Rejected non-positive price/stop on %s (entry=%s exit=%s sl=%s)",
+                ep.episode_id,
+                ep.entry_price,
+                ep.exit_price,
+                ep.stop_loss,
+            )
+            return False
+        if abs(float(ep.entry_price) - float(ep.stop_loss)) <= 1e-9:
+            logger.error(
+                "[EpisodicMemory] Rejected zero-risk episode %s (entry == stop_loss)",
+                ep.episode_id,
+            )
+            return False
+        if abs(float(ep.r_multiple)) > 10.0:
+            logger.error(
+                "[EpisodicMemory] Rejected out-of-bounds r_multiple=%s on %s",
+                ep.r_multiple,
+                ep.episode_id,
+            )
+            return False
+        if float(ep.mfe_r) < 0 or float(ep.mae_r) < 0 or float(ep.holding_duration_mins) < 0:
+            logger.error(
+                "[EpisodicMemory] Rejected negative excursion/duration on %s", ep.episode_id
+            )
+            return False
+        vix_reg = str(ep.vix_regime or "").upper().strip() or "UNAVAILABLE"
+        day_arch = str(ep.day_archetype or "").upper().strip() or "UNAVAILABLE"
+        vpin_reg = str(ep.vpin_regime or "").upper().strip() or "UNAVAILABLE"
+        win_loss = str(ep.win_loss or "").upper().strip()
+        if win_loss not in ("WIN", "LOSS", "BREAKEVEN"):
+            logger.error(
+                "[EpisodicMemory] Rejected invalid win_loss=%r on %s", win_loss, ep.episode_id
+            )
+            return False
+
         conn = self._connect()
         try:
             with conn:
@@ -201,7 +268,7 @@ class EpisodicTradeMemoryStore:
                     (
                         ep.episode_id,
                         ep.session_date,
-                        ep.symbol.upper(),
+                        sym,
                         ep.direction.upper(),
                         ep.entry_price,
                         ep.exit_price,
@@ -213,14 +280,14 @@ class EpisodicTradeMemoryStore:
                         ep.mfe_r,
                         ep.mae_r,
                         ep.execution_efficiency,
-                        ep.vix_regime,
-                        ep.day_archetype,
-                        ep.vpin_regime,
+                        vix_reg,
+                        day_arch,
+                        vpin_reg,
                         ep.holding_duration_mins,
                         ep.exit_reason,
-                        ep.win_loss,
+                        win_loss,
                         ep.narrative,
-                        ep.provenance or "ALERT_FORWARD_PATH",
+                        prov,
                         ep.order_id,
                         ep.reconciled_digest,
                         ep.created_at,
@@ -240,9 +307,9 @@ class EpisodicTradeMemoryStore:
         self,
         symbol: str,
         direction: str,
-        vix_regime: str = "NORMAL_IV",
-        day_archetype: str = "NORMAL_DAY",
-        vpin_regime: str = "MODERATE_TOXICITY",
+        vix_regime: str = "UNAVAILABLE",
+        day_archetype: str = "UNAVAILABLE",
+        vpin_regime: str = "UNAVAILABLE",
         top_k: int = 5,
         *,
         verified_only: bool = False,
@@ -310,16 +377,16 @@ class EpisodicTradeMemoryStore:
             if ep_dir == norm_dir:
                 score += 20.0
 
-            # 3. Day archetype match (20 pts)
-            if d.get("day_archetype") == day_archetype:
+            # 3. Day archetype match (20 pts; unknown UNAVAILABLE never counts as a match)
+            if day_archetype not in ("", "UNAVAILABLE") and d.get("day_archetype") == day_archetype:
                 score += 20.0
 
-            # 4. VIX regime match (15 pts)
-            if d.get("vix_regime") == vix_regime:
+            # 4. VIX regime match (15 pts; unknown UNAVAILABLE never counts as a match)
+            if vix_regime not in ("", "UNAVAILABLE") and d.get("vix_regime") == vix_regime:
                 score += 15.0
 
-            # 5. VPIN toxicity match (10 pts)
-            if d.get("vpin_regime") == vpin_regime:
+            # 5. VPIN toxicity match (10 pts; unknown UNAVAILABLE never counts as a match)
+            if vpin_regime not in ("", "UNAVAILABLE") and d.get("vpin_regime") == vpin_regime:
                 score += 10.0
 
             if score >= min_similarity_score:

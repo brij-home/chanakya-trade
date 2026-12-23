@@ -674,7 +674,11 @@ def evaluate_institutional_quality_gate(
                 except Exception:
                     is_pullback = False
 
-            if is_pullback:
+            if rvol_f < 0.15:
+                # Near-zero RVOL (e.g. 0.01x in first 15m or missing futures volume feed)
+                # is NOT confirmed quiet volume contraction — record transparently as unavailable.
+                verdict_metrics["rvol_status"] = "UNAVAILABLE_OR_EARLY_SESSION"
+            elif is_pullback:
                 dryup = (getattr(alert, "metrics", {}) or {}).get("is_volume_dryup") or (
                     getattr(alert, "metrics", {}) or {}
                 ).get("vol_dryup_ratio")
@@ -872,6 +876,34 @@ def evaluate_institutional_quality_gate(
             ],
         )
 
+    # Check objective non-apex disqualifiers (chop, insufficient MTSCM telemetry, conformal abstain, probation)
+    _m_qg = getattr(alert, "metrics", {}) or {}
+    _adx_qg = _m_qg.get("adx_14")
+    _chop_qg = _m_qg.get("chop_14")
+    _is_chop_regime = False
+    try:
+        if _adx_qg is not None and _chop_qg is not None:
+            _is_chop_regime = float(_adx_qg) < 18.0 and float(_chop_qg) >= 55.0
+    except (TypeError, ValueError):
+        _is_chop_regime = False
+    _tourn_gov_qg = str(_m_qg.get("tournament_governance") or "").upper()
+    _mtscm_insufficient = bool(
+        mtscm_res
+        and mtscm_res.tier == "INSUFFICIENT_TELEMETRY"
+        and float(getattr(mtscm_res, "available_max_score", 0.0) or 0.0) >= 25.0
+    )
+    _abstain_qg = bool(_m_qg.get("conformal_abstain"))
+    _probation_qg = _tourn_gov_qg in ("PROBATION", "SHADOW_QUARANTINE")
+    _apex_disqualifiers: list[str] = []
+    if _mtscm_insufficient:
+        _apex_disqualifiers.append("MTSCM=INSUFFICIENT_TELEMETRY")
+    if _abstain_qg:
+        _apex_disqualifiers.append("conformal_abstain=True")
+    if _is_chop_regime:
+        _apex_disqualifiers.append(f"CHOP({_chop_qg})/ADX({_adx_qg})")
+    if _probation_qg:
+        _apex_disqualifiers.append(f"governance={_tourn_gov_qg}")
+
     # If MTSCM detects defensive posture (DEFENSIVE_VETO or DEFENSIVE_CAUTION),
     # it strictly blocks APEX_CONFLUENCE and forces defined-risk spread mandate.
     if mtscm_res and mtscm_res.tier in ("DEFENSIVE_VETO", "DEFENSIVE_CAUTION"):
@@ -882,6 +914,15 @@ def evaluate_institutional_quality_gate(
         notes.append(
             f"MTSCM Downgrade: Multi-timeframe trend score ({mtscm_res.total_score:.1f}/100, {mtscm_res.tier}) lacks apex confluence. Defined-risk spread mandated."
         )
+    elif _apex_disqualifiers and (
+        confidence >= 90
+        or len(confluences) >= 3
+        or (mtscm_res and mtscm_res.tier == "APEX_CONFLUENCE")
+    ):
+        conviction_tier = "DEFINED_RISK_ONLY"
+        if execution_mandate == "STANDARD":
+            execution_mandate = "HEDGED_SPREAD_MANDATORY"
+        notes.append(f"APEX_CONFLUENCE blocked ({', '.join(_apex_disqualifiers)}).")
     elif (
         confidence >= 90
         or len(confluences) >= 3

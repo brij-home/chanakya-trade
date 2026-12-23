@@ -153,11 +153,14 @@ def main() -> int:
         dst = archive_dir / src.name
         checksum = _sha256(src)
         shutil.move(str(src), str(dst))
-        # Also move zero-byte sidecars so root stays spotless
-        for sfx in ("-wal", "-shm"):
-            sidecar = Path(f"{src}{sfx}")
-            if sidecar.exists() and sidecar.stat().st_size == 0:
-                shutil.move(str(sidecar), str(archive_dir / sidecar.name))
+        # Also move zero-byte -wal and corresponding -shm index sidecar so root stays spotless
+        wal_sidecar = Path(f"{src}-wal")
+        wal_empty_or_absent = (not wal_sidecar.exists()) or wal_sidecar.stat().st_size == 0
+        if wal_sidecar.exists() and wal_empty_or_absent:
+            shutil.move(str(wal_sidecar), str(archive_dir / wal_sidecar.name))
+        shm_sidecar = Path(f"{src}-shm")
+        if shm_sidecar.exists() and wal_empty_or_absent:
+            shutil.move(str(shm_sidecar), str(archive_dir / shm_sidecar.name))
         moved.append({**c, "archived_to": str(dst), "sha256": checksum})
 
     manifest_path = archive_dir / "MANIFEST.json"

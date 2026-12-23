@@ -411,6 +411,39 @@ def _market_posture(nifty: IndexSnapshot, vix: IndexSnapshot) -> tuple[str, str]
         return "NEUTRAL", f"NIFTY {nifty_chg:+.2f}% (range-bound), {vix_note}"
 
 
+def get_cached_live_vix(max_age_seconds: float = 30.0) -> float:
+    """Zero-network cache-only India VIX lookup (fresh <=30s LIVE quote; returns 0.0 if absent/stale)."""
+    from market.quotes import _QUOTE_CACHE, _quote_cache_lock
+
+    candidates = (INDEX_INSTRUMENTS["VIX"], "INDIAVIX", "NSE:INDIAVIX-INDEX")
+    now_wall = datetime.now(IST).timestamp()
+    with _quote_cache_lock:
+        for key in candidates:
+            entry = _QUOTE_CACHE.get(key)
+            if entry is None:
+                continue
+            q_obj = entry[0] if isinstance(entry, tuple) else entry
+            ts_val = entry[1] if (isinstance(entry, tuple) and len(entry) >= 2) else None
+            px = float(getattr(q_obj, "last_price", 0.0) or 0.0)
+            if px <= 0.0:
+                continue
+            ds = str(getattr(q_obj, "data_state", "") or "").upper()
+            if ds in ("DEGRADED", "STALE", "UNAVAILABLE", "OFF_MARKET"):
+                continue
+            age = getattr(q_obj, "age_seconds", None)
+            if age is None and isinstance(ts_val, (int, float)):
+                age = max(0.0, now_wall - float(ts_val))
+            if age is not None:
+                try:
+                    age_f = float(age)
+                    if age_f < 0.0 or age_f > float(max_age_seconds):
+                        continue
+                except (TypeError, ValueError):
+                    continue
+            return px
+    return 0.0
+
+
 def get_vix() -> float:
     """Quick India VIX level (fresh <=30s LIVE quote; bypasses stale/degraded cache via URGENT REST)."""
     from market.quotes import get_quote

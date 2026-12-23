@@ -957,7 +957,7 @@ def test_adversarial_trap_short_squeeze_unwind_near_pdh_not_hard_vetoed(monkeypa
         metrics={
             "spot": 84253.0,
             "vwap": 84120.0,
-            "rvol": 1.35,
+            "rvol": 1.95,
             "segment": "FNO_INDEX",
             "signals": ["SHORT_SQUEEZE_UNWIND"],
         },

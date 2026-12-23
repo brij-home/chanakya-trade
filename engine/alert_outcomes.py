@@ -251,7 +251,9 @@ def record_terminal_forward_outcome(
         return
 
     realized_r = outcome.realized_r
-    result = "WIN" if realized_r > 0 else "LOSS" if realized_r < 0 else "FLAT"
+    # Scratch band [-0.15R, +0.15R]: prevents +0.01R breakeven scratches (pre-STT)
+    # from inflating win-rate and masking reverse-payoff dynamics.
+    result = "WIN" if realized_r > 0.15 else "LOSS" if realized_r < -0.15 else "FLAT"
     aid_str = str(getattr(alert, "alert_id", ""))
     atype_str = str(getattr(alert, "alert_type", ""))
     try:
@@ -344,8 +346,12 @@ def record_terminal_forward_outcome(
             update_aci_coverage(
                 covered,
                 regime=str(
-                    metrics_d.get("directional_regime") or metrics_d.get("regime") or "GLOBAL"
+                    metrics_d.get("unified_regime_state")
+                    or metrics_d.get("directional_regime")
+                    or metrics_d.get("regime")
+                    or "GLOBAL"
                 ),
+                sleeve=str(getattr(alert, "alert_type", "") or "").upper() or None,
             )
     except Exception as exc_tel:
         logger.debug("[AlertOutcomes] Stage telemetry attribution skipped: %s", exc_tel)

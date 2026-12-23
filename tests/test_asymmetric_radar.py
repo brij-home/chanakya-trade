@@ -647,7 +647,7 @@ def test_render_asymmetric_alert_displays_hedged_spread_and_futures_collar(monke
     assert "🛡️ Hedged Spread (Preferred):" in rendered
     assert "Bull Call Spread" in rendered
     assert "Net Debit:" in rendered
-    assert "70% Margin Relief · Zero Theta Bleed" in rendered
+    assert "Defined Risk · Reduced Theta Drag" in rendered
     assert "Futures Preferred:" not in rendered
     assert "Overnight Gap Risk:" not in rendered
     assert "F&O Alternative:" in rendered

@@ -85,3 +85,13 @@ def test_expiry_iso_conversion():
     iso = sm._expiry_iso("1793260800")
     assert iso.startswith("2026-10")
     assert sm._expiry_iso("") == ""
+
+
+def test_resolve_active_future_guards_already_qualified_derivatives():
+    # Already-qualified futures must never undergo full-master miss scans or double-suffixing.
+    assert sm.resolve_active_future("NSE:NIFTY26DECFUT") == "NSE:NIFTY26DECFUT"
+    assert sm.resolve_active_future("BSE:SENSEX26DECFUT") == "BSE:SENSEX26DECFUT"
+    assert sm.resolve_active_future("MCX:CRUDEOIL27JANFUT") == "MCX:CRUDEOIL27JANFUT"
+    # Options are never underlyings for futures resolution.
+    assert sm.resolve_active_future("NSE:NIFTY26DEC25500CE") == ""
+    assert sm.resolve_active_future("NSE:BANKNIFTY26DEC62700PE") == ""

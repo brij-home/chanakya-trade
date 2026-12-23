@@ -1298,6 +1298,17 @@ def test_scrutiny_opposing_barrier_catches_naked_strike_wall_collision():
                 "recommended_entry": "120.0",
                 "target_1": "180.0",
                 "stop_loss": "90.0",
+                **(
+                    {
+                        "hedged_spread": {
+                            "max_profit": 6000.0,
+                            "max_loss": 3000.0,
+                            "risk_reward_ratio": 2.0,
+                        }
+                    }
+                    if is_spread
+                    else {}
+                ),
             }
             self.metrics = {
                 "spot": 24985.0,

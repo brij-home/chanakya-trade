@@ -28,11 +28,17 @@ class EngineScannerLoopsMixin:
         self._is_running = True
         self._shutdown_flushed = False
         self._stop_event.clear()
-        self._init_crypto_stream_listener()
-        self._init_domestic_stream_listener()
         from config.discovery_policy import get_discovery_policy
 
         start_policy = get_discovery_policy()
+        if start_policy.allows("CRYPTO"):
+            self._init_crypto_stream_listener()
+        else:
+            logger.info(
+                "FILTERED_BY_FOCUS crypto listener skipped under discovery_profile=%s",
+                start_policy.profile,
+            )
+        self._init_domestic_stream_listener()
         seed_symbols = {
             "NSE:NIFTY50-INDEX",
             "NSE:NIFTYBANK-INDEX",
@@ -110,7 +116,7 @@ class EngineScannerLoopsMixin:
         self._save_worker_thread.start()
 
         logger.info(
-            f"[AutoAlertEngine] Background poller started (interval={interval_seconds}s) + In-Flight Guardian (2.0s) + Index Scanner (10.0s) + Persistence Worker"
+            f"[AutoAlertEngine] Background poller started (interval={interval_seconds}s) + In-Flight Guardian ({fast_interval:.1f}s) + Index Scanner (10.0s) + Persistence Worker"
         )
 
     def stop_polling(self) -> None:

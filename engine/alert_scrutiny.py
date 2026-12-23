@@ -183,6 +183,12 @@ class ScrutinyResult:
     def __post_init__(self) -> None:
         if not self.audited_at:
             self.audited_at = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+        # Structural safety invariant: fallback auditors may NEVER emit APPROVED
+        if (
+            "FALLBACK" in str(self.auditor_model or "").upper()
+            and str(self.status or "").upper() == "APPROVED"
+        ):
+            self.status = "QUANT_VERIFIED"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

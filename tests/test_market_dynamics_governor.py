@@ -49,9 +49,10 @@ def test_intraday_phase_detection():
     dt_afternoon = datetime(2026, 11, 10, 14, 0, tzinfo=IST)
     assert get_intraday_phase(dt_afternoon) == "AFTERNOON_TREND_IGNITION"
 
-    # Expiry 0DTE Gamma Unpin: 15:00 IST
+    # Late Session Extension (non-expiry clock-only) vs explicit 0DTE Expiry Gamma Unpin: 15:00 IST
     dt_gamma = datetime(2026, 11, 10, 15, 0, tzinfo=IST)
-    assert get_intraday_phase(dt_gamma) == "EXPIRY_0DTE_GAMMA_UNPIN"
+    assert get_intraday_phase(dt_gamma) == "LATE_SESSION_EXTENSION"
+    assert get_intraday_phase(dt_gamma, is_expiry_session=True) == "EXPIRY_0DTE_GAMMA_UNPIN"
 
     # Session MOC Hardboard Cutoff: 15:20 IST
     dt_cutoff = datetime(2026, 11, 10, 15, 20, tzinfo=IST)

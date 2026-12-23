@@ -96,16 +96,33 @@ def record_iv_observation(
     surface_cache: Optional[SingleFlightCache[Any]] = None,
 ) -> bool:
     """Persist one daily constant-tenor IV/skew/VRP observation (idempotent per symbol+date)."""
+    iv30, iv7 = snapshot.atm_iv_30d, snapshot.atm_iv_7d
+    sym = str(snapshot.symbol or "").upper().strip()
+    prov = str(getattr(snapshot, "source_provenance", "") or "").strip()
     if (
         snapshot.status != "AVAILABLE"
-        or snapshot.atm_iv_30d is None
-        or not math.isfinite(snapshot.atm_iv_30d)
-        or snapshot.atm_iv_30d <= 0
+        or not sym
+        or not prov
+        or iv30 is None
+        or not math.isfinite(iv30)
+        or not (0.0 < iv30 <= 200.0)
+        or (iv7 is not None and (not math.isfinite(iv7) or not (0.0 < iv7 <= 200.0)))
+        or (snapshot.near_dte is not None and snapshot.near_dte < 0)
+        or (
+            snapshot.near_dte is not None
+            and snapshot.next_dte is not None
+            and snapshot.next_dte < snapshot.near_dte
+        )
     ):
-        return False
-
-    sym = str(snapshot.symbol or "").upper().strip()
-    if not sym:
+        logger.warning(
+            "[iv_surface] Rejected invalid IV observation sym=%s iv30=%r iv7=%r dte=(%r,%r) prov=%r",
+            sym,
+            iv30,
+            iv7,
+            snapshot.near_dte,
+            snapshot.next_dte,
+            prov,
+        )
         return False
 
     s_date = session_date or str(snapshot.as_of or "")[:10] or datetime.now(IST).date().isoformat()
@@ -133,7 +150,6 @@ def record_iv_observation(
     )
     from engine.db_pool import managed_sqlite_connection
 
-    prov = str(getattr(snapshot, "source_provenance", "LIVE_CHAIN") or "LIVE_CHAIN")
     with managed_sqlite_connection(db_path, timeout_sec=15.0) as conn:
         with conn:
             conn.execute(
@@ -141,18 +157,19 @@ def record_iv_observation(
                 CREATE TABLE IF NOT EXISTS iv_daily_surface (
                     symbol TEXT NOT NULL,
                     session_date TEXT NOT NULL,
-                    atm_iv_30d REAL NOT NULL,
+                    atm_iv_30d REAL NOT NULL CHECK (atm_iv_30d > 0.0 AND atm_iv_30d <= 200.0),
                     skew_25d REAL,
-                    near_dte INTEGER,
-                    next_dte INTEGER,
-                    atm_iv_7d REAL,
+                    near_dte INTEGER CHECK (near_dte IS NULL OR near_dte >= 0),
+                    next_dte INTEGER CHECK (next_dte IS NULL OR next_dte >= 0),
+                    atm_iv_7d REAL CHECK (atm_iv_7d IS NULL OR (atm_iv_7d > 0.0 AND atm_iv_7d <= 200.0)),
                     term_structure_slope REAL,
-                    realized_vol_20d REAL,
+                    realized_vol_20d REAL CHECK (realized_vol_20d IS NULL OR realized_vol_20d >= 0.0),
                     vrp REAL,
                     near_expiry TEXT,
                     next_expiry TEXT,
-                    source_provenance TEXT,
+                    source_provenance TEXT NOT NULL CHECK (length(trim(source_provenance)) > 0),
                     updated_at TEXT NOT NULL,
+                    CHECK (next_dte IS NULL OR near_dte IS NULL OR next_dte >= near_dte),
                     PRIMARY KEY (symbol, session_date)
                 )
                 """
@@ -388,7 +405,7 @@ def classify_vrp_strategy_envelope(snap: Optional[IVSurfaceSnapshot]) -> dict[st
             "status": "UNAVAILABLE",
             "strategy_bias": "STANDARD_DEFINED_RISK",
             "prefer_spread": False,
-            "vrp_regime": "UNKNOWN",
+            "vrp_regime": "UNAVAILABLE",
             "iv_rank_status": "UNAVAILABLE",
         }
 

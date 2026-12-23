@@ -78,7 +78,7 @@ class CoherenceGate:
             or metrics.get("mss")
             or metrics.get("pdh_sweep")
             or metrics.get("pdl_sweep")
-            or metrics.get("is_institutional_thrust")
+            or (metrics.get("is_institutional_thrust") and float(metrics.get("rvol") or 0.0) >= 1.8)
             or re.search(
                 r"\b(choch|mss|change of character|market structure shift|trend reversal|structural reversal)\b",
                 combined_text,

@@ -27,8 +27,33 @@ def compute_gex_snapshot_core(
     req_exp: Optional[str],
 ) -> tuple[dict[str, Any], Optional[dict[str, Any]]]:
     """Build full GEX/IV/Blast/Delta-Hedge snapshot payload + bg conviction inputs."""
-    chg_val = float(quote.change) if quote and quote.change is not None else 0.0
-    chg_pct = float(quote.change_pct) if quote and quote.change_pct is not None else 0.0
+    prev_close_val: Optional[float] = None
+    if quote is not None:
+        _q_pc = getattr(quote, "prev_close", None)
+        if _q_pc is not None:
+            try:
+                _pc_f = float(_q_pc)
+                if _pc_f > 0:
+                    prev_close_val = _pc_f
+            except (TypeError, ValueError):
+                prev_close_val = None
+    if prev_close_val is None and spot > 0:
+        try:
+            from engine.daily_levels import get_daily_levels
+
+            _dl_pc = get_daily_levels(clean_sym)
+            if _dl_pc and getattr(_dl_pc, "prev_close", None) and float(_dl_pc.prev_close) > 0:
+                prev_close_val = float(_dl_pc.prev_close)
+        except Exception:
+            prev_close_val = None
+
+    raw_q_chg = getattr(quote, "change", None) if quote is not None else None
+    raw_q_pct = getattr(quote, "change_pct", None) if quote is not None else None
+    chg_val = float(raw_q_chg) if raw_q_chg is not None else 0.0
+    chg_pct = float(raw_q_pct) if raw_q_pct is not None else 0.0
+    if chg_val == 0.0 and prev_close_val and prev_close_val > 0 and spot > 0:
+        chg_val = spot - prev_close_val
+        chg_pct = (chg_val / prev_close_val) * 100.0
     chg_sign = "+" if chg_val >= 0 else ""
     now_time = source_info.get("as_of_display") or datetime.now(IST).strftime("%I:%M:%S %p IST")
     active_expiry = req_exp or (expiries[0] if expiries else "")
@@ -456,6 +481,25 @@ def compute_gex_snapshot_core(
     _total_call_gex_cr = round(sum(g.get("call_gex", 0.0) for g in gex_profile), 1)
     _total_put_gex_cr = round(sum(g.get("put_gex", 0.0) for g in gex_profile), 1)
     _total_net_gex_cr = round(_total_call_gex_cr + _total_put_gex_cr, 1)
+    if gex_profile:
+        _gex_center = (
+            min(
+                range(len(gex_profile)),
+                key=lambda i: abs(float(gex_profile[i].get("strike", 0.0)) - spot),
+            )
+            if spot > 0
+            else len(gex_profile) // 2
+        )
+        _gex_win = gex_profile[max(0, _gex_center - 4) : min(len(gex_profile), _gex_center + 5)]
+        _gex_window_net_cr = round(sum(float(g.get("net_gex", 0.0)) for g in _gex_win), 1)
+    else:
+        _gex_window_net_cr = 0.0
+    _flip_dist_pct = (
+        round(abs(spot - float(zero_gamma)) / spot * 100.0, 3)
+        if (spot > 0 and zero_gamma and float(zero_gamma) > 0)
+        else None
+    )
+    _is_transition_zone = bool(_flip_dist_pct is not None and _flip_dist_pct <= 0.15)
     _atm_row_legs = strike_map.get(atm_strike) or {}
     _atm_ce_leg = _atm_row_legs.get("CE")
     _atm_pe_leg = _atm_row_legs.get("PE")
@@ -476,6 +520,33 @@ def compute_gex_snapshot_core(
         round((_atm_straddle / spot) * 100.0, 2) if (_atm_straddle and spot > 0) else None
     )
 
+    # Exact statutory roundtrip cost estimate for 1-lot 2-leg ATM option spread (Apr 2026 STT)
+    _spread_rt_charges_rs: Optional[float] = None
+    try:
+        if _atm_ce_px > 0 and _atm_pe_px > 0 and lot_sz > 0:
+            from engine.charges import calculate_roundtrip_charges
+
+            _exch_chg = "BSE" if clean_sym in ("SENSEX", "BANKEX") else "NSE"
+            _, _, _tot_c1 = calculate_roundtrip_charges(
+                entry_price=_atm_ce_px,
+                exit_price=_atm_ce_px,
+                quantity=lot_sz,
+                segment="OPTIONS",
+                entry_side="BUY",
+                exchange=_exch_chg,
+            )
+            _, _, _tot_c2 = calculate_roundtrip_charges(
+                entry_price=round(_atm_ce_px * 0.5, 2),
+                exit_price=round(_atm_ce_px * 0.5, 2),
+                quantity=lot_sz,
+                segment="OPTIONS",
+                entry_side="SELL",
+                exchange=_exch_chg,
+            )
+            _spread_rt_charges_rs = round(float(_tot_c1 + _tot_c2), 2)
+    except Exception as _e_chg:
+        logger.debug(f"[options_desk_service] Spread charge estimate skipped: {_e_chg}")
+
     return (
         {
             "underlying": clean_sym,
@@ -487,8 +558,10 @@ def compute_gex_snapshot_core(
             "lot_size": lot_sz,
             "dte_days": dte_days,
             "spot_price": round(spot, 2),
+            "prev_close": round(prev_close_val, 2) if prev_close_val is not None else None,
             "spot_change": f"{chg_sign}{round(chg_val, 2)}",
             "spot_change_pct": f"{chg_sign}{round(chg_pct, 2)}%",
+            "spot_is_positive": bool(chg_val >= 0),
             "time": now_time,
             "as_of": source_info.get("as_of"),
             "as_of_display": now_time,
@@ -522,6 +595,10 @@ def compute_gex_snapshot_core(
             "total_call_gex_cr": _total_call_gex_cr,
             "total_put_gex_cr": _total_put_gex_cr,
             "total_net_gex_cr": _total_net_gex_cr,
+            "gex_window_net_cr": _gex_window_net_cr,
+            "gamma_flip_dist_pct": _flip_dist_pct,
+            "is_transition_zone": _is_transition_zone,
+            "estimated_2leg_charges_rs": _spread_rt_charges_rs,
             "atm_straddle": _atm_straddle,
             "atm_straddle_pct": _atm_straddle_pct,
             "gex_profile": gex_profile,

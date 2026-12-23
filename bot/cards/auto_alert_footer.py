@@ -413,7 +413,15 @@ def _aa_render_footer(state: Any) -> str:
         hl_line,
     ]
     if getattr(alert, "is_do_not_miss", False) or getattr(alert, "do_not_miss_label", None):
-        lines.insert(0, "🌟 <b>DO NOT MISS SETUP · APEX ASYMMETRY</b>")
+        from bot.cards.envelope_guard import resolve_card_dnm_allowed
+
+        if resolve_card_dnm_allowed(
+            alert,
+            env=getattr(state, "envelope", None),
+            violations=getattr(state, "envelope_violations", None),
+            fallback_flag=bool(getattr(alert, "do_not_miss_label", None)),
+        ):
+            lines.insert(0, "🌟 <b>DO NOT MISS SETUP · APEX ASYMMETRY</b>")
     if plan_str:
         lines.append(plan_str.strip())
 
@@ -531,6 +539,55 @@ def render_auto_alert(
     from bot.cards.auto_alert_greeks import _aa_render_greeks_and_metrics
 
     alert_obj = _coerce_alert_object(alert)
+    if (
+        str(getattr(alert_obj, "alert_type", "") or "").upper() == "ROUND_STRIKE_SWEEP_RECLAIM"
+        and str(getattr(alert_obj, "stage", "") or "").upper() == "PRIMED"
+    ):
+        from bot.cards.watch_primed import format_compact_watch_card
+
+        _ap_w = getattr(alert_obj, "actionable_plan", None) or {}
+        _m_w = getattr(alert_obj, "metrics", None) or {}
+
+        def _num(v: Any) -> float:
+            try:
+                import re as _re_w
+
+                _hits = _re_w.findall(r"[\d.]+", str(v).replace(",", ""))
+                return float(_hits[0]) if _hits else 0.0
+            except Exception:
+                return 0.0
+
+        _sym_w = str(getattr(alert_obj, "symbol", "") or "")
+        _strk_w = getattr(alert_obj, "strike", None)
+        _opt_t_w = str(getattr(alert_obj, "option_type", "") or "")
+        _disp_w = (
+            f"{_sym_w} {int(float(_strk_w)) if _strk_w is not None else ''} {_opt_t_w}".strip()
+        )
+        _tgts_w = [
+            _num(_ap_w.get("target_1")),
+            _num(_ap_w.get("target_2")),
+            _num(_ap_w.get("target_3")),
+        ]
+        _dte_raw = _m_w.get("dte") if isinstance(_m_w, dict) else None
+        _ctx_w = (
+            f"Sweep ₹{float(_m_w.get('sweep_extreme')):,.0f} (round ₹{float(_m_w.get('round_strike')):,.0f}) • "
+            f"VWAP ₹{float(_m_w.get('vwap')):,.0f} • Spot SL ₹{float(_m_w.get('invalidation_spot')):,.0f}"
+            if isinstance(_m_w, dict)
+            and _m_w.get("sweep_extreme")
+            and _m_w.get("round_strike")
+            and _m_w.get("vwap")
+            and _m_w.get("invalidation_spot")
+            else str(getattr(alert_obj, "summary", "") or "")
+        )
+        return format_compact_watch_card(
+            contract_display=_disp_w,
+            trigger_price=float(getattr(alert_obj, "trigger_level", 0.0) or 0.0),
+            stop_loss=float(getattr(alert_obj, "stop_loss", 0.0) or 0.0),
+            targets=[t for t in _tgts_w if t > 0],
+            lot_size=int(getattr(alert_obj, "lot_size", 1) or 1),
+            dte=int(_dte_raw) if _dte_raw is not None else None,
+            context=_ctx_w,
+        )
     st = AutoAlertRenderState(alert=alert_obj, in_market=in_market, skip_dedup=skip_dedup)
     for stage_fn in (_aa_route_special_cards, _aa_prepare_header):
         res = stage_fn(st)

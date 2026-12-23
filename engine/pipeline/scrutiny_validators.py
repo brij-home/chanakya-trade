@@ -382,7 +382,11 @@ def validate_statutory_friction_expectancy(
                 )
                 else 2
             )
-            spread_lot = get_fno_lot_size(clean_sym) or getattr(alert, "lot_size", 1) or 1
+            spread_lot = (
+                get_fno_lot_size(clean_sym, expiry_date=getattr(alert, "expiry_date", None))
+                or getattr(alert, "lot_size", 1)
+                or 1
+            )
             spread_friction = float(num_legs * 50.0)
 
             max_profit = float((metrics_dict or {}).get("max_profit", 0.0) or 0.0)
@@ -637,7 +641,8 @@ def validate_tbt_and_l2_depth_gate(
                 }
             if eff_bull_depth:
                 spoof_msg = depth.get("spoof_trap_warning")
-                if spoof_msg or depth.get("fleeing_bid_wall_detected"):
+                spoof_msg_u = str(spoof_msg or "").upper()
+                if depth.get("fleeing_bid_wall_detected") or spoof_msg_u.startswith("BID_SPOOF"):
                     flags["spoof_rugpull_detected"] = True
                     return (
                         False,
@@ -645,12 +650,19 @@ def validate_tbt_and_l2_depth_gate(
                         flags,
                     )
                 if depth.get("fortress_ask_wall_confirmed"):
-                    flags["fortress_ask_wall"] = True
-                    return (
-                        False,
-                        "TBT L3 Fortress Ask Wall Veto: Confirmed immovable institutional ask wall blocking upside.",
-                        flags,
-                    )
+                    _fortress_obi_limit = -0.15 if is_5l_depth else -0.10
+                    if obi_50 <= _fortress_obi_limit:
+                        flags["fortress_ask_wall"] = True
+                        return (
+                            False,
+                            f"TBT L3 Fortress Ask Wall Veto: Confirmed immovable institutional ask wall blocking upside ({obi_label}: {obi_50:+.2f} <= {_fortress_obi_limit:+.2f}).",
+                            flags,
+                        )
+                    flags["fortress_ask_wall_advisory"] = True
+                    if hasattr(alert, "metrics") and isinstance(alert.metrics, dict):
+                        alert.metrics.setdefault("tbt_depth_audit", {})["fortress_ask_advisory"] = (
+                            True
+                        )
                 if obi_50 <= eff_obi_limit_buy:
                     flags["adverse_tbt_imbalance"] = True
                     return (
@@ -672,7 +684,8 @@ def validate_tbt_and_l2_depth_gate(
                         )
             elif eff_bear_depth:
                 spoof_msg = depth.get("spoof_trap_warning")
-                if spoof_msg or depth.get("fleeing_ask_wall_detected"):
+                spoof_msg_u = str(spoof_msg or "").upper()
+                if depth.get("fleeing_ask_wall_detected") or spoof_msg_u.startswith("ASK_SPOOF"):
                     flags["spoof_rugpull_detected"] = True
                     return (
                         False,
@@ -680,12 +693,19 @@ def validate_tbt_and_l2_depth_gate(
                         flags,
                     )
                 if depth.get("fortress_bid_wall_confirmed"):
-                    flags["fortress_bid_wall"] = True
-                    return (
-                        False,
-                        "TBT L3 Fortress Bid Wall Veto: Confirmed immovable institutional bid wall blocking downside.",
-                        flags,
-                    )
+                    _fortress_obi_limit = 0.15 if is_5l_depth else 0.10
+                    if obi_50 >= _fortress_obi_limit:
+                        flags["fortress_bid_wall"] = True
+                        return (
+                            False,
+                            f"TBT L3 Fortress Bid Wall Veto: Confirmed immovable institutional bid wall blocking downside ({obi_label}: {obi_50:+.2f} >= {_fortress_obi_limit:+.2f}).",
+                            flags,
+                        )
+                    flags["fortress_bid_wall_advisory"] = True
+                    if hasattr(alert, "metrics") and isinstance(alert.metrics, dict):
+                        alert.metrics.setdefault("tbt_depth_audit", {})["fortress_bid_advisory"] = (
+                            True
+                        )
                 if obi_50 >= eff_obi_limit_sell:
                     flags["adverse_tbt_imbalance"] = True
                     return (
@@ -941,20 +961,43 @@ def validate_market_breadth_alignment_gate(
                             prev_close_ref > 0
                             and (u_spot_ref - prev_close_ref) / prev_close_ref * 100 >= 0.40
                         ) or bool(has_bull_order_flow)
-                        is_index_reversal = bool(
+                        _vwap_ref_mb = float(
+                            metrics_dict.get("vwap", 0.0) or getattr(alert, "vwap", 0.0) or 0.0
+                        )
+                        _leader_override_mb = bool(
                             is_index_sym
-                            and hbcm_allows_ce
                             and (
-                                (
-                                    metrics_dict.get("day_low")
-                                    and (u_spot_ref - float(metrics_dict["day_low"]))
-                                    / max(1.0, float(metrics_dict["day_low"]))
-                                    * 100
-                                    >= 0.40
+                                flags.get("hbcm_leader_reduced_size")
+                                or (
+                                    isinstance(hbcm_meta_mb, dict)
+                                    and hbcm_meta_mb.get("bullish_count", 0) >= 2
+                                    and hbcm_meta_mb.get("bearish_count", 0) <= 1
+                                    and _vwap_ref_mb > 0
+                                    and u_spot_ref >= _vwap_ref_mb * 1.0015
                                 )
-                                or is_gap_or_trend_expansion
                             )
                         )
+                        is_index_reversal = bool(
+                            is_index_sym
+                            and (
+                                _leader_override_mb
+                                or (
+                                    hbcm_allows_ce
+                                    and (
+                                        (
+                                            metrics_dict.get("day_low")
+                                            and (u_spot_ref - float(metrics_dict["day_low"]))
+                                            / max(1.0, float(metrics_dict["day_low"]))
+                                            * 100
+                                            >= 0.40
+                                        )
+                                        or is_gap_or_trend_expansion
+                                    )
+                                )
+                            )
+                        )
+                        if _leader_override_mb:
+                            flags["breadth_countertrend_spread_required"] = True
                         if not (is_equity_decoupled or is_index_reversal):
                             flags["market_breadth_valid"] = False
                             return (

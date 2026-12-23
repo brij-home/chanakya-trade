@@ -399,6 +399,25 @@ class EngineStreamDomesticMixin:
                     )
 
         # 2. Domestic Impulse Velocity / Sudden Volatility Spike Detection
+        # Never fire impulse fast scans on uncrossed pre-open equilibrium auction ticks (09:00-09:15 IST).
+        try:
+            from market.calendar import is_market_open as _is_mkt_open_impulse
+
+            _raw_u = raw_sym.upper()
+            if _raw_u.startswith("MCX:"):
+                _tick_exch = "MCX"
+            elif _raw_u.startswith(("CDS:", "BCD:")):
+                _tick_exch = "CDS"
+            elif _raw_u.startswith(("BSE:", "BFO:")):
+                _tick_exch = "BSE"
+            elif _raw_u.startswith(("CRYPTO:", "BINANCE:", "DERIBIT:")):
+                _tick_exch = "CRYPTO"
+            else:
+                _tick_exch = "NSE"
+            if not _is_mkt_open_impulse(_tick_exch):
+                return
+        except Exception as _e_mkt_imp:
+            logger.debug(f"[AutoAlertEngine] Impulse session gate check skipped: {_e_mkt_imp}")
 
         history = self._domestic_tick_history[clean_sym]
 

@@ -8,8 +8,9 @@ try {
   const _traverse = require('@babel/traverse');
   traverse = _traverse.default || _traverse;
 } catch (e) {
-  console.warn('⚠️  @babel/parser or @babel/traverse not available, skipping hook AST audit.');
-  process.exit(0);
+  console.error(`❌ Failed to load @babel/parser or @babel/traverse: ${e.message}`);
+  console.error('   Run "npm ci" inside macos-app/ so React Hook AST auditing cannot silently skip.');
+  process.exit(1);
 }
 let totalViolations = 0;
 let filesScanned = 0;

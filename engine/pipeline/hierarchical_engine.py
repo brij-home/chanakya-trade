@@ -289,9 +289,11 @@ class HierarchicalSignalPipeline:
             if vol > 0 and avg_vol > 0:
                 res.tod_rvol = compute_time_of_day_rvol(vol, avg_vol, ref_dt=now_dt)
             else:
-                res.tod_rvol = float(metrics_dict.get("rvol", 1.0) or 1.0)
+                _rv_m = metrics_dict.get("rvol")
+                res.tod_rvol = float(_rv_m) if _rv_m not in (None, "") else 0.0
         except Exception:
-            res.tod_rvol = float(metrics_dict.get("rvol", 1.0) or 1.0)
+            _rv_m = metrics_dict.get("rvol")
+            res.tod_rvol = float(_rv_m) if _rv_m not in (None, "") else 0.0
 
         # ── C2: Competitors & Intermarket Analysis ──
         try:

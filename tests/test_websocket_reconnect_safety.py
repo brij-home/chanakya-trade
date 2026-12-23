@@ -648,7 +648,8 @@ def test_ws_watchdog_skips_zombie_check_during_preopen_when_subscribed_exchange_
         assert mgr._connected is True
         mock_sched.assert_not_called()
 
-    # Once NSE continuous market opens, 45s silence DOES trigger zombie reconnect
+    # Once NSE continuous market opens (past transition grace window), 45s silence DOES trigger zombie reconnect
+    mgr._last_streaming_inactive_at = 0.0
     with (
         patch("market.calendar.is_market_open", return_value=True),
         patch.object(mgr, "_is_any_market_or_preopen_active", return_value=True),

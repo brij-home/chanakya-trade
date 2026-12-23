@@ -290,19 +290,34 @@ def evaluate_option_chain_payoffs(
             "outcomes": [],
         }
 
-    und_u = str(underlying or "NIFTY").upper().strip()
-    if lot_size is None:
-        from market.instruments import get_fno_lot_size
-
-        lot_size = int(get_fno_lot_size(und_u) or (65 if und_u == "NIFTY" else 30))
-    exch = "BFO" if und_u in ("SENSEX", "BANKEX") else "NFO"
-    wing_step = 500.0 if und_u in ("BANKNIFTY", "SENSEX", "BANKEX") else 200.0
-
     snapshots = (
         prepared_snapshots
         if prepared_snapshots is not None
         else build_option_chain_snapshots(chain_df)  # type: ignore[arg-type]
     )
+
+    und_u = str(underlying or "NIFTY").upper().strip()
+    if lot_size is None:
+        from market.instruments import get_fno_lot_size
+
+        _replay_exp = None
+        if snapshots:
+            _first_snap = snapshots[0]
+            _replay_exp = (
+                _first_snap.get("expiry_date") or _first_snap.get("expiry")
+                if isinstance(_first_snap, dict)
+                else getattr(_first_snap, "expiry_date", None)
+                or getattr(_first_snap, "expiry", None)
+            )
+            if not _replay_exp and isinstance(_first_snap, dict):
+                _ts_val = _first_snap.get("timestamp")
+                if _ts_val is not None:
+                    _replay_exp = str(_ts_val)[:10]
+        lot_size = int(
+            get_fno_lot_size(und_u, expiry_date=_replay_exp) or (65 if und_u == "NIFTY" else 30)
+        )
+    exch = "BFO" if und_u in ("SENSEX", "BANKEX") else "NFO"
+    wing_step = 500.0 if und_u in ("BANKNIFTY", "SENSEX", "BANKEX") else 200.0
 
     if len(snapshots) < 5:
         return {

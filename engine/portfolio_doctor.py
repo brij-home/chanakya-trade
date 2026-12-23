@@ -86,12 +86,14 @@ class PortfolioDoctorReport:
 
     # Actionable 1-Click Prescriptions
     action_prescriptions: list[str] = field(default_factory=list)
-    overall_health_grade: str = "A"  # "A+" | "A" | "B" | "C" | "D"
+    overall_health_grade: str = "A"  # "A+" | "A" | "B" | "C" | "D" | "N/A"
     doctor_summary: str = ""
     timestamp: str = ""
+    status: str = "OK"  # "OK" | "EMPTY_HOLDINGS" | "UNAVAILABLE"
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "status": self.status,
             "total_net_worth": round(self.total_net_worth, 2),
             "total_equity_value": round(self.total_equity_value, 2),
             "liquid_cash": round(self.liquid_cash, 2),
@@ -129,18 +131,61 @@ def diagnose_portfolio(
     summary = portfolio_summary
     if summary is None:
         try:
-            summary = get_portfolio_summary()
-        except Exception:
-            summary = None
+            from engine.portfolio import get_multi_broker_summary
 
-    if summary is None or not summary.holdings:
-        raise RuntimeError(
-            "Portfolio diagnosis is unavailable until an authenticated broker returns holdings."
+            summary = get_multi_broker_summary()
+        except Exception:
+            try:
+                summary = get_portfolio_summary()
+            except Exception:
+                summary = None
+
+    if summary is None:
+        return PortfolioDoctorReport(
+            status="UNAVAILABLE",
+            total_net_worth=0.0,
+            total_equity_value=0.0,
+            liquid_cash=0.0,
+            cash_drag_pct=0.0,
+            holdings_count=0,
+            herfindahl_index=0.0,
+            concentration_risk="LOW",
+            top_3_concentration_pct=0.0,
+            top_holding_symbol="",
+            top_holding_pct=0.0,
+            action_prescriptions=[
+                "Connect an authenticated broker session to run portfolio health diagnostics."
+            ],
+            overall_health_grade="N/A",
+            doctor_summary="Portfolio diagnosis is unavailable until an authenticated broker responds.",
+            timestamp=timestamp_str,
         )
-    else:
-        demo_holdings = summary.holdings
-        total_eq = sum(h.value for h in demo_holdings)
-        cash = getattr(summary.funds, "available_cash", 0.0) or 0.0
+
+    if not summary.holdings:
+        cash = float(getattr(summary.funds, "available_cash", 0.0) or 0.0)
+        return PortfolioDoctorReport(
+            status="EMPTY_HOLDINGS",
+            total_net_worth=cash,
+            total_equity_value=0.0,
+            liquid_cash=cash,
+            cash_drag_pct=100.0 if cash > 0 else 0.0,
+            holdings_count=0,
+            herfindahl_index=0.0,
+            concentration_risk="LOW",
+            top_3_concentration_pct=0.0,
+            top_holding_symbol="",
+            top_holding_pct=0.0,
+            action_prescriptions=[
+                "No equity delivery holdings detected in connected broker accounts. Add holdings to evaluate Stage 4 dead money, HHI concentration, and tax-loss harvesting."
+            ],
+            overall_health_grade="N/A",
+            doctor_summary="Broker connected with zero equity holdings; no dead-money or concentration risk to diagnose.",
+            timestamp=timestamp_str,
+        )
+
+    demo_holdings = summary.holdings
+    total_eq = sum(h.value for h in demo_holdings)
+    cash = getattr(summary.funds, "available_cash", 0.0) or 0.0
 
     net_worth = total_eq + cash
     cash_drag = (cash / net_worth * 100.0) if net_worth > 0 else 0.0

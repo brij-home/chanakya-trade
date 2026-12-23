@@ -1447,7 +1447,7 @@ def _get_fno_lot_size_dated(clean: str, eff_expiry: date) -> int:
     return effective_lot_size(clean, expiry_date=eff_expiry, default_lot=base_lot)
 
 
-def get_fno_lot_size(symbol: str, expiry_date: Optional[date] = None) -> int:
+def get_fno_lot_size(symbol: str, expiry_date: Optional[date | str] = None) -> int:
     """
     Return the canonical institutional F&O contract lot size for a symbol or derivative ticker.
     Parses derivative contract underlying and expiry when a full contract ticker is passed,
@@ -1458,7 +1458,16 @@ def get_fno_lot_size(symbol: str, expiry_date: Optional[date] = None) -> int:
     """
     parsed = parse_derivative_contract(symbol)
     base_symbol = parsed.underlying if parsed is not None and parsed.underlying else symbol
-    eff_expiry = expiry_date or (parsed.expiry_date if parsed is not None else None)
+    raw_expiry = expiry_date or (parsed.expiry_date if parsed is not None else None)
+    eff_expiry: Optional[date] = None
+    if isinstance(raw_expiry, date):
+        _date_attr = getattr(raw_expiry, "date", None)
+        eff_expiry = _date_attr() if callable(_date_attr) else raw_expiry
+    elif isinstance(raw_expiry, str) and raw_expiry.strip():
+        try:
+            eff_expiry = date.fromisoformat(raw_expiry.strip()[:10])
+        except ValueError:
+            eff_expiry = None
     clean = canonical_symbol(base_symbol)
     if eff_expiry is None:
         from config.constants import IST

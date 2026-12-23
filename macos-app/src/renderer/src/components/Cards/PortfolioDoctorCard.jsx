@@ -7,7 +7,8 @@ const GRADE_STYLES = {
   'A':  { color: 'bg-green/15 text-green border border-green/30 font-bold', border: 'border-green/40' },
   'B':  { color: 'bg-blue/15 text-blue border border-blue/30 font-bold', border: 'border-blue/40' },
   'C':  { color: 'bg-amber/15 text-amber border border-amber/30 font-bold', border: 'border-amber/40' },
-  'D':  { color: 'bg-red text-white font-extrabold', border: 'border-red/40' },
+  'D':   { color: 'bg-red text-white font-extrabold', border: 'border-red/40' },
+  'N/A': { color: 'bg-panel text-muted border border-border font-semibold', border: 'border-border' },
 }
 
 export default function PortfolioDoctorCard({ data }) {

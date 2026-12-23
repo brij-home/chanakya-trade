@@ -251,7 +251,20 @@ def detect_gamma_blast(
     is_index = underlying.upper() in FNO_INDEX_ROOTS
     from engine.position_sizer import get_lot_size
 
-    lot_sz = get_lot_size(underlying) or 1
+    _first_c = chain[0] if chain else None
+    _chain_exp = (
+        getattr(_first_c, "expiry_date", None) or getattr(_first_c, "expiry", None)
+        if _first_c is not None
+        else None
+    )
+    try:
+        lot_sz = (
+            get_lot_size(underlying, expiry_date=_chain_exp)
+            if _chain_exp
+            else get_lot_size(underlying)
+        ) or 1
+    except TypeError:
+        lot_sz = get_lot_size(underlying) or 1
     is_bse = underlying.upper() in ("SENSEX", "BANKEX")
     opt_exchange = "BFO" if is_bse else "NFO"
 

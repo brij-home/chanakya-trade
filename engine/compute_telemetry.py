@@ -329,20 +329,28 @@ def get_bridged_tbt_depth(symbol: str, *, max_age_sec: float = 30.0) -> Optional
             candidates.insert(1, fyers_sym)
     except Exception as exc_sym:
         logger.debug("[ComputeTelemetry] Fyers symbol normalization note: %s", exc_sym)
-    try:
-        from market.symbol_master import resolve_active_future
-
-        fut_sym = resolve_active_future(clean)
-        if fut_sym:
-            candidates.append(fut_sym)
-            candidates.append(fut_sym.split(":")[-1])
-    except Exception as exc_fut:
-        logger.debug("[ComputeTelemetry] Active future lookup note: %s", exc_fut)
+    # 1. O(1) direct lookup before any symbol-master future resolution
     for k in candidates:
         if k in books and isinstance(books[k], dict):
             out = dict(books[k])
             out.setdefault("resolved_symbol", k)
             return out
+    # 2. Resolve active near-month future ONLY for non-derivative underlying symbols
+    clean_u = clean.upper()
+    is_already_deriv = clean_u.endswith(("FUT", "CE", "PE")) and any(ch.isdigit() for ch in clean_u)
+    if not is_already_deriv:
+        try:
+            from market.symbol_master import resolve_active_future
+
+            fut_sym = resolve_active_future(clean)
+            if fut_sym:
+                for k in (fut_sym, fut_sym.split(":")[-1]):
+                    if k in books and isinstance(books[k], dict):
+                        out = dict(books[k])
+                        out.setdefault("resolved_symbol", k)
+                        return out
+        except Exception as exc_fut:
+            logger.debug("[ComputeTelemetry] Active future lookup note: %s", exc_fut)
     return None
 
 

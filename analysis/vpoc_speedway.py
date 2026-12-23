@@ -263,10 +263,17 @@ def evaluate_liquidity_vacuum_speedway(
     # Asymmetric Magnetic Pull Score: based on proximity and untouched duration
     pull_score = int(min(95, max(75, 85 + (3.0 - min(3.0, dist_pct)) * 3)))
 
-    badge = (
-        f"⚡ LIQUIDITY VACUUM SPEEDWAY: Untested Virgin POC at ₹{vpoc_price:,.1f} "
-        f"({dist_pct:.1f}% {target_side.lower()}) acts as magnetic price accelerator."
-    )
+    poc_source = str(top_vpoc.get("poc_source") or "DAILY_PROXY")
+    if poc_source == "DAILY_PROXY":
+        badge = (
+            f"⚡ LIQUIDITY VACUUM SPEEDWAY [DAILY PROXY {vpoc_date}]: Untested daily (H+L+C)/3 level at ₹{vpoc_price:,.1f} "
+            f"({dist_pct:.1f}% {target_side.lower()}; intraday modal POC unavailable)."
+        )
+    else:
+        badge = (
+            f"⚡ LIQUIDITY VACUUM SPEEDWAY ({poc_source}): Untested Virgin POC at ₹{vpoc_price:,.1f} "
+            f"({dist_pct:.1f}% {target_side.lower()}) acts as magnetic price accelerator."
+        )
 
     return {
         "is_speedway": True,
@@ -275,7 +282,7 @@ def evaluate_liquidity_vacuum_speedway(
         "vacuum_spread_pts": dist_pts,
         "vacuum_spread_pct": dist_pct,
         "magnetic_pull_score": pull_score,
-        "poc_source": str(top_vpoc.get("poc_source") or "DAILY_PROXY"),
+        "poc_source": poc_source,
         "summary_badge": badge,
     }
 

@@ -249,6 +249,87 @@ def run_nightly_post_market_chain(
         except Exception as e_suppressed:
             logger.debug(f"[engine.nightly_chain] Non-fatal exception suppressed: {e_suppressed}")
 
+    # ── Stage 4: DecisionEnvelope Coherence Audit ──────────────────────────
+    try:
+        import json as _json_nc
+        import zlib as _zlib_nc
+        from collections import Counter as _Counter_nc
+
+        from config.paths import app_data_path as _adp_nc
+        from engine.contracts.decision_envelope import build_envelope_from_alert
+        from engine.db_pool import open_sqlite_connection as _osc_nc
+
+        _db_nc = _adp_nc("alerts.db")
+        _coh_counts: _Counter_nc[str] = _Counter_nc()
+        _p0_nc = 0
+        _scanned_nc = 0
+        if _db_nc.exists():
+            _conn_nc = _osc_nc(_db_nc, timeout_sec=10.0, read_only=True)
+            try:
+                _today_prefix = now_ist.strftime("%Y-%m-%d")
+                _rows_nc = _conn_nc.execute(
+                    "SELECT alert_id, alert_type, stage, status, payload_z, payload_json "
+                    "FROM alerts WHERE created_at >= ? ORDER BY rowid DESC LIMIT 500",
+                    (_today_prefix,),
+                ).fetchall()
+            finally:
+                _conn_nc.close()
+            for _r in _rows_nc:
+                _raw = None
+                if _r["payload_z"]:
+                    try:
+                        _raw = _json_nc.loads(_zlib_nc.decompress(_r["payload_z"]).decode("utf-8"))
+                    except Exception:
+                        _raw = None
+                if _raw is None and _r["payload_json"]:
+                    try:
+                        _raw = _json_nc.loads(_r["payload_json"])
+                    except Exception:
+                        _raw = None
+                if not isinstance(_raw, dict):
+                    continue
+                _raw.setdefault("alert_id", _r["alert_id"])
+                _raw.setdefault("alert_type", _r["alert_type"])
+                _raw.setdefault("stage", _r["stage"])
+                _raw.setdefault("status", _r["status"])
+                _scanned_nc += 1
+                for _v in build_envelope_from_alert(_raw).validate():
+                    _coh_counts[_v.code] += 1
+                    if _v.severity == "P0":
+                        _p0_nc += 1
+        result["stage4_coherence"] = {
+            "scanned": _scanned_nc,
+            "p0_violations": _p0_nc,
+            "counts": dict(_coh_counts),
+            "status": "FAIL" if _p0_nc > 0 else "PASS",
+        }
+        logger.info(
+            "[NightlyChain] Stage 4 coherence audit: %d scanned, %d P0 violations (%s)",
+            _scanned_nc,
+            _p0_nc,
+            dict(_coh_counts),
+        )
+    except Exception as _exc_coh:
+        logger.warning("[NightlyChain] Stage 4 coherence audit skipped: %s", _exc_coh)
+
+    # ── Stage 5: Read-Only Foundation Integrity Sentinel ───────────────────
+    try:
+        from engine.foundation_integrity import run_foundation_integrity_audit
+
+        _fi = run_foundation_integrity_audit()
+        result["stage5_foundation"] = {
+            "verdict": _fi["verdict"],
+            "issue_counts": _fi["issue_counts"],
+            "codes": [i["code"] for i in _fi["issues"]],
+        }
+        logger.info(
+            "[NightlyChain] Stage 5 foundation integrity: %s (%s)",
+            _fi["verdict"],
+            _fi["issue_counts"],
+        )
+    except Exception as _exc_fi:
+        logger.warning("[NightlyChain] Stage 5 foundation integrity skipped: %s", _exc_fi)
+
     logger.info("[NightlyChain] Pipeline complete. Status: %s", result["status"])
     return result
 
@@ -281,12 +362,28 @@ def _dispatch_telegram_summary(result: dict[str, Any]) -> None:
             corr_text = f"\n⚡ <b>Corrections Applied:</b>\n{corr_lines}"
 
         precursor_str = ", ".join(precursors) if precursors else "N/A"
+        _coh = result.get("stage4_coherence") or {}
+        _coh_line = (
+            f"\n🔍 <b>Coherence</b>: {_coh.get('scanned', 0)} checked | {_coh.get('p0_violations', 0)} P0 ({_coh.get('status', 'N/A')})"
+            if _coh
+            else ""
+        )
+        _fi_s = result.get("stage5_foundation") or {}
+        _fi_cnt = _fi_s.get("issue_counts") or {}
+        _fi_line = (
+            f"\n🧱 <b>Foundation</b>: {_fi_s.get('verdict', 'N/A')} "
+            f"(P0={_fi_cnt.get('P0', 0)} P1={_fi_cnt.get('P1', 0)} P2={_fi_cnt.get('P2', 0)})"
+            if _fi_s
+            else ""
+        )
         msg = (
             f"🌙 <b>ChanakyaTrade — Post-Market Digest</b>\n"
             f"<code>{result['timestamp']}</code>\n\n"
             f"📊 <b>Autopsy</b>: {gainers_n}G / {losers_n}L / {traps_n} traps\n"
             f"   Top precursors: {precursor_str}\n\n"
             f"{trend_icon} <b>Model Drift</b>: {wr:.0f}% WR | {trend} ({delta:+.0f}pp)"
+            f"{_coh_line}"
+            f"{_fi_line}"
             f"{corr_text}"
         )
         bot.send_message(msg)

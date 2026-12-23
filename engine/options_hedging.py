@@ -544,6 +544,7 @@ def build_ratio_spread_1x2_plan(
     lot_size: Optional[int] = None,
     spread_width: Optional[float] = None,
     now_dt: Optional[datetime] = None,
+    expiry_date: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
     """
     Constructs an institutional 1x2 Ratio Spread (Buy 1 ATM, Sell 2 OTM).
@@ -564,7 +565,7 @@ def build_ratio_spread_1x2_plan(
         try:
             from engine.position_sizer import get_lot_size
 
-            lot_sz = get_lot_size(clean_sym)
+            lot_sz = get_lot_size(clean_sym, expiry_date=expiry_date)
         except Exception:
             lot_sz = 25 if "NIFTY" in clean_sym else 1
 
@@ -741,7 +742,7 @@ def build_defined_risk_hedge_plan(
         try:
             from engine.position_sizer import get_lot_size
 
-            lot_sz = get_lot_size(clean_sym)
+            lot_sz = get_lot_size(clean_sym, expiry_date=expiry_date)
         except Exception:
             lot_sz = 25 if "NIFTY" in clean_sym else 1
 

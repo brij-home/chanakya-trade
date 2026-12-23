@@ -289,10 +289,12 @@ def dampen_choppy_directional_confidence(
         and thrust_tag not in signals
         and not opening_exempt
     ):
-        adx_val = float(getattr(eagle_regime, "adx_14", 0.0) or 0.0)
-        low_adx = (adx_val < 22.0) if direction == "BULLISH" else (0 < adx_val < 22.0)
+        raw_adx = getattr(eagle_regime, "adx_14", None)
+        raw_chop = getattr(eagle_regime, "chop_index", None)
+        low_adx = raw_adx is not None and 0 < float(raw_adx) < 22.0
+        high_chop = raw_chop is not None and float(raw_chop) >= 50.0
         if (
-            eagle_regime.chop_index >= 50.0
+            high_chop
             or eagle_regime.overall_environment in ("WHIPSAW_CHOP_TRAP", "BALANCED_RANGE")
             or low_adx
         ):

@@ -242,12 +242,20 @@ def record_execution_tco(
     Computes signed slippage relative to `arrival_price` plus full statutory fees and
     brokerage via `engine.charges.calculate_charges` (defaulting to Fyers Prime ₹15).
     """
+    import math
+
     qty = abs(int(quantity))
     arr_px = float(arrival_price)
     fil_px = float(fill_price)
-    if qty <= 0 or arr_px <= 0 or fil_px <= 0:
+    if (
+        qty <= 0
+        or not math.isfinite(arr_px)
+        or not math.isfinite(fil_px)
+        or arr_px <= 0
+        or fil_px <= 0
+    ):
         raise ValueError(
-            "record_execution_tco requires positive quantity, arrival_price, and fill_price"
+            "record_execution_tco requires finite positive quantity, arrival_price, and fill_price"
         )
 
     side_u = "BUY" if str(side).upper().strip() in ("BUY", "LONG") else "SELL"
@@ -421,6 +429,20 @@ def summarize_execution_tco(
     total_brok = round(sum(float(r["brokerage_inr"]) for r in records), 2)
     total_stat = round(sum(float(r["statutory_charges_inr"]) for r in records), 2)
     total_tco = round(sum(float(r["total_tco_inr"]) for r in records), 2)
+    slip_vals = sorted(float(r["slippage_bps"]) for r in records)
+    tco_vals = sorted(float(r["total_tco_bps"]) for r in records)
+    clean_records = [
+        r
+        for r in records
+        if not (
+            str(r.get("segment") or "").upper() == "OPTIONS" and float(r["fill_price"] or 0.0) < 4.0
+        )
+    ]
+    penny_leg_count = n - len(clean_records)
+    extreme_bps_count = sum(1 for v in tco_vals if abs(v) > 500.0)
+    mid = n // 2
+    median_slip = slip_vals[mid] if n % 2 else (slip_vals[mid - 1] + slip_vals[mid]) / 2.0
+    median_tco = tco_vals[mid] if n % 2 else (tco_vals[mid - 1] + tco_vals[mid]) / 2.0
     return {
         "trade_count": n,
         "total_notional_inr": round(total_notional, 2),
@@ -428,8 +450,23 @@ def summarize_execution_tco(
         "total_brokerage_inr": total_brok,
         "total_statutory_inr": total_stat,
         "total_tco_inr": total_tco,
-        "avg_slippage_bps": round(sum(float(r["slippage_bps"]) for r in records) / n, 2),
-        "avg_total_tco_bps": round(sum(float(r["total_tco_bps"]) for r in records) / n, 2),
+        "avg_slippage_bps": round(sum(slip_vals) / n, 2),
+        "avg_total_tco_bps": round(sum(tco_vals) / n, 2),
+        "median_slippage_bps": round(median_slip, 2),
+        "median_total_tco_bps": round(median_tco, 2),
+        "penny_leg_count": penny_leg_count,
+        "extreme_bps_count": extreme_bps_count,
+        "clean_trade_count": len(clean_records),
+        "clean_avg_slippage_bps": (
+            round(sum(float(r["slippage_bps"]) for r in clean_records) / len(clean_records), 2)
+            if clean_records
+            else None
+        ),
+        "clean_avg_total_tco_bps": (
+            round(sum(float(r["total_tco_bps"]) for r in clean_records) / len(clean_records), 2)
+            if clean_records
+            else None
+        ),
         "records": records,
     }
 

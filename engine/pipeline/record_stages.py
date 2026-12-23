@@ -326,6 +326,115 @@ def hydrate_session_regime_and_cpr(
         logger.debug(
             f"[AutoAlertEngine] Session regime hydration error for {clean_target}: {e_sreg}"
         )
+
+    # Canonical continuous regime state + advisory index payoff routing (zero synthetic defaults)
+    try:
+        from engine.unified_regime_state import update_unified_regime_state
+
+        _m_ur = alert.metrics if isinstance(alert.metrics, dict) else {}
+        _ur_sym = str(underlying_sym or clean_target or "").upper().strip()
+        _vix_ur = _m_ur.get("india_vix") or _m_ur.get("vix")
+        _vix_f = (
+            float(_vix_ur) if isinstance(_vix_ur, (int, float)) and float(_vix_ur) > 0 else None
+        )
+        if _vix_f is None:
+            try:
+                from market.indices import get_cached_live_vix
+
+                _live_vix = get_cached_live_vix()
+                if _live_vix is not None and float(_live_vix) > 0:
+                    _vix_f = float(_live_vix)
+                    _m_ur["india_vix"] = round(_vix_f, 2)
+                    from config.quant_policy import classify_vix_regime
+
+                    _m_ur.setdefault("vix_regime", classify_vix_regime(_vix_f))
+            except Exception as _e_vix_ur:
+                logger.debug(
+                    "[AutoAlertEngine] Cache-only VIX read skipped in 00-REGIME: %s", _e_vix_ur
+                )
+        _raw_sr = _m_ur.get("session_regime")
+        _sr_label = (
+            _raw_sr.get("regime")
+            if isinstance(_raw_sr, dict)
+            else (_raw_sr if isinstance(_raw_sr, str) else None)
+        )
+        _adx_ur = _m_ur.get("adx_14") if _m_ur.get("adx_14") is not None else _m_ur.get("adx")
+        _adx_f = float(_adx_ur) if isinstance(_adx_ur, (int, float)) else None
+        _chop_ur = (
+            _m_ur.get("chop_index")
+            if _m_ur.get("chop_index") is not None
+            else _m_ur.get("choppiness")
+        )
+        _chop_f = float(_chop_ur) if isinstance(_chop_ur, (int, float)) else None
+        _adr_ur = _m_ur.get("adr_exhaustion_pct")
+        _adr_f = float(_adr_ur) if isinstance(_adr_ur, (int, float)) else None
+        _gex_ur = _m_ur.get("net_gex_regime") or _m_ur.get("gex_regime")
+        _snap = update_unified_regime_state(
+            _ur_sym,
+            day_archetype=_m_ur.get("day_archetype") or _sr_label,
+            cpr_type=_m_ur.get("cpr_type"),
+            adx_14=_adx_f,
+            chop_index=_chop_f,
+            adr_exhaustion_pct=_adr_f,
+            net_gex_regime=str(_gex_ur) if _gex_ur else None,
+            live_vix=_vix_f,
+            event_shield_active=bool(_m_ur.get("event_shield_active", False)),
+        )
+        _m_ur["unified_regime_state"] = _snap.state
+        _m_ur["unified_regime_probs"] = dict(_snap.regime_probs)
+        _m_ur["unified_allowed_sleeves"] = list(_snap.allowed_sleeves)
+        _m_ur["prefer_defined_risk_spread"] = bool(_snap.prefer_defined_risk_spread)
+
+        # Attach advisory payoff structure for all index alerts (no BS preview / zero latency hit)
+        if (
+            _ur_sym in FNO_INDEX_ROOTS
+            and str(getattr(alert, "alert_type", "") or "").upper()
+            not in ("INDEX_POSITIONAL_SPREAD", "DEFINED_RISK_NEUTRAL")
+            and "optimal_index_payoff" not in _m_ur
+        ):
+            from engine.index_payoff_router import select_optimal_index_payoff
+
+            _vrp_raw = _m_ur.get("vrp")
+            _ts_raw = _m_ur.get("term_structure_slope")
+            _dte_raw = (
+                _m_ur.get("dte") if _m_ur.get("dte") is not None else getattr(alert, "dte", None)
+            )
+            if _dte_raw is None and getattr(alert, "expiry_date", None):
+                try:
+                    _exp_dt = datetime.strptime(str(alert.expiry_date)[:10], "%Y-%m-%d").date()
+                    _dte_raw = max(0, (_exp_dt - datetime.now(IST).date()).days)
+                    _m_ur["dte"] = int(_dte_raw)
+                except ValueError:
+                    _dte_raw = None
+            _payoff = select_optimal_index_payoff(
+                symbol=_ur_sym,
+                direction=str(getattr(alert, "direction", "NEUTRAL") or "NEUTRAL"),
+                alert_type=str(getattr(alert, "alert_type", "") or ""),
+                spot=float(getattr(alert, "underlying_spot", 0.0) or _m_ur.get("spot") or 0.0),
+                vix=_vix_f,
+                vrp=float(_vrp_raw) if isinstance(_vrp_raw, (int, float)) else None,
+                term_structure_slope=float(_ts_raw) if isinstance(_ts_raw, (int, float)) else None,
+                gex_regime=str(_gex_ur or ""),
+                zero_gamma_level=(
+                    float(_m_ur["zero_gamma_level"])
+                    if isinstance(_m_ur.get("zero_gamma_level"), (int, float))
+                    else None
+                ),
+                dte=int(_dte_raw) if isinstance(_dte_raw, (int, float)) else 5,
+                is_event_window=bool(_m_ur.get("event_shield_active", False)),
+                mandate_spread=bool(_snap.prefer_defined_risk_spread),
+                build_spread_preview=False,
+            )
+            _payoff_d = _payoff.to_dict()
+            _payoff_d["dte_provenance"] = (
+                "EXPLICIT" if isinstance(_dte_raw, (int, float)) else "UNAVAILABLE"
+            )
+            _m_ur["optimal_index_payoff"] = _payoff_d
+        alert.metrics = _m_ur
+    except Exception as e_ur:
+        logger.debug(
+            f"[AutoAlertEngine] Unified regime/payoff hydration skipped for {clean_target}: {e_ur}"
+        )
     return True
 
 
@@ -351,7 +460,7 @@ def sanitize_alert_headline_and_summary(alert: Any, *, clean_target: str) -> Non
             try:
                 from engine.position_sizer import get_lot_size
 
-                ls = get_lot_size(alert.symbol)
+                ls = get_lot_size(alert.symbol, expiry_date=getattr(alert, "expiry_date", None))
                 if ls and ls > 1:
                     hl_lot = ls
             except Exception as e_lot:
@@ -464,9 +573,9 @@ def capture_quant_snapshot_and_noise_floor(alert: Any) -> None:
     if not getattr(alert, "quant_snapshot", None):
         vix_val = None
         try:
-            from market.indices import get_vix
+            from market.indices import get_cached_live_vix
 
-            vix_val = get_vix()
+            vix_val = get_cached_live_vix()
         except Exception as e_suppressed:
             logger.debug(f"[AutoAlertEngine] Non-fatal exception suppressed: {e_suppressed}")
         alert.quant_snapshot = {
@@ -478,6 +587,23 @@ def capture_quant_snapshot_and_noise_floor(alert: Any) -> None:
             "feed_provenance": (alert.order_flow_signals or {}).get("provenance", "LIVE_FEED"),
             "recorded_at": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
         }
+        # Mirror verified live VIX & expiry-derived DTE straight into alert.metrics (SSOT)
+        if not isinstance(alert.metrics, dict):
+            alert.metrics = {}
+        if vix_val is not None and float(vix_val) > 0:
+            alert.metrics.setdefault("india_vix", round(float(vix_val), 2))
+            try:
+                from config.quant_policy import classify_vix_regime
+
+                alert.metrics.setdefault("vix_regime", classify_vix_regime(float(vix_val)))
+            except Exception as _e_vr:
+                logger.debug("[AutoAlertEngine] VIX regime classify skipped: %s", _e_vr)
+        if alert.metrics.get("dte") is None and getattr(alert, "expiry_date", None):
+            try:
+                _e_dt = datetime.strptime(str(alert.expiry_date)[:10], "%Y-%m-%d").date()
+                alert.metrics["dte"] = max(0, (_e_dt - datetime.now(IST).date()).days)
+            except ValueError as _e_dte_parse:
+                logger.debug("[AutoAlertEngine] Expiry DTE parse skipped in 00c: %s", _e_dte_parse)
 
     if alert.ltp and alert.ltp > 0 and alert.stop_loss and alert.stop_loss > 0:
         opt_prem = getattr(alert, "option_premium", None)
@@ -943,7 +1069,8 @@ def evaluate_post_stop_and_quarantine_gates(
                     )
                     or (alert.alert_type in ("TREND_DAY_PULLBACK", "ORB_BREAKOUT", "ORB_BREAKDOWN"))
                 )
-                rvol_val = float(metrics_dict.get("rvol") or 1.0)
+                _rv_rs = metrics_dict.get("rvol")
+                rvol_val = float(_rv_rs) if _rv_rs not in (None, "") else 0.0
                 if (is_structural_breakout or is_apex) and (rvol_val >= 1.25 or is_apex):
                     logger.info(
                         f"[AutoAlertEngine] 🚀 Structural Breakout Override: Bypassing same-direction post-stop "

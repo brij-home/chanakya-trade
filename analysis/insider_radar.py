@@ -66,8 +66,8 @@ CANONICAL_INSIDER_LEDGER: dict[str, dict[str, Any]] = {
         "skin_in_the_game_score": 98,
         "actionable_verdict": "💎 COMPLETE DE-PLEDGING TURNAROUND: 100% pledge wiped out, institutional re-rating active",
     },
-    "HBLPOWER": {
-        "name": "HBL Power Systems Ltd",
+    "HBLENGINE": {
+        "name": "HBL Engineering Ltd",
         "promoter_holding_pct": 59.2,
         "pledged_pct": 0.0,
         "pledge_reduction_1y_pct": 0.0,
@@ -110,8 +110,8 @@ CANONICAL_INSIDER_LEDGER: dict[str, dict[str, Any]] = {
         "skin_in_the_game_score": 91,
         "actionable_verdict": "🟢 ZERO PLEDGE WITH CONTINUOUS KEY-EXECUTIVE ESOP EXERCISE & RETENTION",
     },
-    "GMRINFRA": {
-        "name": "GMR Airports Infrastructure Ltd",
+    "GMRAIRPORT": {
+        "name": "GMR Airports Ltd",
         "promoter_holding_pct": 59.1,
         "pledged_pct": 18.5,
         "pledge_reduction_1y_pct": 32.0,  # Dropped from 50%+ to 18.5%

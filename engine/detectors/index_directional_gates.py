@@ -276,9 +276,9 @@ def check_tbt_obi_directional_gate(
                         f"(<= -{_eff_obi_limit:.2f}). Institutional ask wall absorbing buyers; suppressing call setup."
                     )
                     return obi_50_val, False
-                if _has_fortress_ask:
+                if _has_fortress_ask and obi_50_val <= -0.10:
                     logger.info(
-                        f"{tag} TBT Fortress Ask Wall Veto: Immovable sell wall detected on {fut_sym}. Suppressing call."
+                        f"{tag} TBT Fortress Ask Wall Veto: Immovable sell wall corroborated by negative OBI ({obi_50_val:+.2f}) on {fut_sym}. Suppressing call."
                     )
                     return obi_50_val, False
                 if tbt_depth.get("fleeing_bid_wall_detected") or "BID_SPOOF" in str(
@@ -296,9 +296,9 @@ def check_tbt_obi_directional_gate(
                         f"(>= +{_eff_obi_limit:.2f}). Institutional bid wall absorbing sellers; suppressing put setup."
                     )
                     return obi_50_val, False
-                if _has_fortress_bid:
+                if _has_fortress_bid and obi_50_val >= 0.10:
                     logger.info(
-                        f"{tag} TBT Fortress Bid Wall Veto: Immovable buy wall detected on {fut_sym}. Suppressing put."
+                        f"{tag} TBT Fortress Bid Wall Veto: Immovable buy wall corroborated by positive OBI ({obi_50_val:+.2f}) on {fut_sym}. Suppressing put."
                     )
                     return obi_50_val, False
                 if tbt_depth.get("fleeing_ask_wall_detected") or "ASK_SPOOF" in str(

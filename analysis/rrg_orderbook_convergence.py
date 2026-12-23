@@ -89,12 +89,17 @@ def evaluate_rrg_orderbook_convergence(
         rs_ratio = tw.rs_ratio
         rs_momentum = tw.rs_momentum
         tw_score = tw.tailwind_score
-    except Exception:
+    except Exception as exc_tw:
+        logger.warning(
+            "[rrg_orderbook_convergence] Sector RRG tailwind unavailable for %s: %s",
+            clean_sym,
+            exc_tw,
+        )
         sector_name = ob_rep.sector
-        quadrant = rrg_quadrant_override or "LEADING"
-        rs_ratio = 104.5
-        rs_momentum = 102.8
-        tw_score = 75
+        quadrant = rrg_quadrant_override or "UNAVAILABLE"
+        rs_ratio = 0.0
+        rs_momentum = 0.0
+        tw_score = 0
 
     # 3. Compute Convergence Score & Tier
     score = 50

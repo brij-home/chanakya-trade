@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import logging
 import os
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Optional
 
 import pandas as pd
@@ -329,10 +329,41 @@ def detect_index_positional_setup(
     if not spread_d:
         return None
 
-    try:
-        from engine.position_sizer import get_lot_size
+    # Leg-expiry truth invariant: alert expiry_date MUST match actual resolved leg expiries
+    spread_legs = spread_d.get("legs") or []
+    leg_expiries = sorted(
+        {
+            str(lg.get("expiry") or lg.get("expiry_date") or "").strip()[:10]
+            for lg in spread_legs
+            if isinstance(lg, dict) and str(lg.get("expiry") or lg.get("expiry_date") or "").strip()
+        }
+    )
+    if len(leg_expiries) > 1 and str(payoff.structure or "").upper() != "CALENDAR_SPREAD":
+        logger.warning(
+            "[IndexPositional] Rejected mixed-expiry non-calendar spread for %s (%s): %s",
+            clean_sym,
+            payoff.structure,
+            leg_expiries,
+        )
+        return None
+    if len(leg_expiries) == 1:
+        if exp_date and leg_expiries[0] != exp_date:
+            logger.info(
+                "[IndexPositional] Synced alert expiry_date for %s from %s to actual leg expiry %s",
+                clean_sym,
+                exp_date,
+                leg_expiries[0],
+            )
+        exp_date = leg_expiries[0]
+        try:
+            dte_days = max(0, (date.fromisoformat(exp_date) - ref_dt.date()).days)
+        except ValueError as exc_dte:
+            logger.debug("[IndexPositional] Could not parse leg expiry %s: %s", exp_date, exc_dte)
 
-        lot_sz = get_lot_size(clean_sym) or 1
+    try:
+        from market.instruments import get_fno_lot_size
+
+        lot_sz = int(get_fno_lot_size(clean_sym, expiry_date=exp_date) or 1)
     except Exception:
         lot_sz = 1
 
@@ -353,7 +384,6 @@ def detect_index_positional_setup(
     net_cashflow = float(spread_d.get("net_cashflow", 0.0) or 0.0)
     flow_type = str(spread_d.get("flow_type", "") or "").upper()
     net_debit_unit = float(spread_d.get("net_debit_per_unit", 0.0) or 0.0)
-    spread_legs = spread_d.get("legs") or []
     strike_width = 0.0
     if len(spread_legs) >= 2:
         try:

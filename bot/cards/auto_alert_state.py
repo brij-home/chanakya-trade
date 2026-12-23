@@ -132,6 +132,16 @@ class AutoAlertRenderState:
     wait_rule: Any = None
     wait_str: Any = None
     warn_str: Any = None
+    envelope: Optional[Any] = None
+    envelope_violations: tuple[Any, ...] = ()
 
     def __post_init__(self) -> None:
         self.in_market = resolve_alert_in_market(self.alert, self.in_market)
+        try:
+            from bot.cards.envelope_guard import build_card_envelope
+
+            self.envelope, self.envelope_violations = build_card_envelope(self.alert)
+        except Exception as exc:
+            logger.debug(f"[bot.cards] Envelope init skipped: {exc}")
+            self.envelope = None
+            self.envelope_violations = ()

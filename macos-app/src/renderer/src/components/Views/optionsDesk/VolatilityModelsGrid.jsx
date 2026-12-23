@@ -73,16 +73,28 @@ export default function VolatilityModelsGrid({
           <div>
             <span className="text-[11px] text-muted block">Current Gamma Regime</span>
             <span className={`text-[11px] font-bold font-mono flex items-center gap-1 ${
-              decisionMatrix.isPosGamma ? 'text-emerald-400' : 'text-rose-400'
+              decisionMatrix.isTransitionZone
+                ? 'text-amber'
+                : decisionMatrix.isPosGamma
+                ? 'text-emerald-400'
+                : 'text-rose-400'
             }`}>
-              <span>{decisionMatrix.isPosGamma ? '🟢' : '🔴'}</span>{' '}
-              {decisionMatrix.isPosGamma ? 'POSITIVE GAMMA (PINNING)' : 'NEGATIVE GAMMA (EXPANSION)'}
+              <span>{decisionMatrix.isTransitionZone ? '🟡' : decisionMatrix.isPosGamma ? '🟢' : '🔴'}</span>{' '}
+              {decisionMatrix.isTransitionZone
+                ? 'FLIP TRANSITION ZONE (±0.15%)'
+                : decisionMatrix.isPosGamma
+                ? 'POSITIVE GAMMA (PINNING)'
+                : 'NEGATIVE GAMMA (EXPANSION)'}
             </span>
           </div>
           <div className="text-right">
             <span className="text-[11px] text-muted block">Dealer Stance</span>
             <span className="text-[10px] font-bold text-cyan-400 font-mono">
-              {decisionMatrix.isPosGamma ? 'Long Gamma (Mean Reverting)' : 'Short Gamma (Breakout)'}
+              {decisionMatrix.isTransitionZone
+                ? 'Unstable Near Flip'
+                : decisionMatrix.isPosGamma
+                ? 'Long Gamma (Mean Reverting)'
+                : 'Short Gamma (Breakout)'}
             </span>
           </div>
         </div>
@@ -119,17 +131,25 @@ export default function VolatilityModelsGrid({
             : Math.floor(gexProfile.length / 2)
           const windowSlice = gexProfile.slice(Math.max(0, center - 4), Math.min(gexProfile.length, center + 5))
           const maxAbs = Math.max(...windowSlice.map((g) => Math.abs(g.net_gex || 0)), 1)
-          const netTot = data?.total_net_gex_cr != null
+          const windowNetTot = data?.gex_window_net_cr != null
+            ? Number(data.gex_window_net_cr)
+            : Number(windowSlice.reduce((acc, g) => acc + (Number(g.net_gex) || 0), 0).toFixed(1))
+          const chainNetTot = data?.total_net_gex_cr != null
             ? Number(data.total_net_gex_cr)
-            : Number(gexProfile.reduce((acc, g) => acc + (g.net_gex || 0), 0).toFixed(1))
+            : Number(gexProfile.reduce((acc, g) => acc + (Number(g.net_gex) || 0), 0).toFixed(1))
 
           return (
             <div className="bg-surface/70 border border-border/50 rounded-lg p-2 space-y-1">
-              <div className="flex items-center justify-between text-[10px] font-mono">
+              <div className="flex items-center justify-between gap-2 text-[10px] font-mono">
                 <span className="text-muted uppercase font-bold">Net GEX Profile (ATM ±4)</span>
-                <span className={`font-bold ${netTot >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                  Net: {netTot >= 0 ? '+' : ''}₹{netTot.toLocaleString('en-IN')} Cr
-                </span>
+                <div className="flex items-center gap-2">
+                  <span className={`font-bold ${windowNetTot >= 0 ? 'text-emerald-400' : 'text-rose-400'}`} title="Sum of displayed ATM ±4 strike bars">
+                    Win: {windowNetTot >= 0 ? '+' : ''}₹{windowNetTot.toLocaleString('en-IN')} Cr
+                  </span>
+                  <span className={`font-normal opacity-80 ${chainNetTot >= 0 ? 'text-emerald-400' : 'text-rose-400'}`} title="Full-chain net GEX across all strikes">
+                    (Chain: {chainNetTot >= 0 ? '+' : ''}₹{chainNetTot.toLocaleString('en-IN')} Cr)
+                  </span>
+                </div>
               </div>
               <div className="space-y-0.5">
                 {windowSlice.map((g) => {
@@ -162,13 +182,18 @@ export default function VolatilityModelsGrid({
         <p className="text-[10px] text-muted font-ui leading-relaxed bg-surface/50 p-1.5 rounded-lg border border-border/40">
           💡 <strong className="text-text">Trading Insight:</strong> {
             optionsChain.length > 0 && putWallStrike && callWallStrike
-              ? (decisionMatrix.isPosGamma
-                  ? `Dealers are long gamma (selling rallies, buying dips); price tends to mean-revert / pin between ₹${Number(putWallStrike).toLocaleString('en-IN')} (Put Wall) and ₹${Number(callWallStrike).toLocaleString('en-IN')} (Call Wall).`
-                  : `Dealers are short gamma (buying rallies, selling drops); volatility expansion & breakout risk is elevated away from Flip ${data?.zero_gamma ? `₹${Number(data.zero_gamma).toLocaleString('en-IN')}` : 'level'} (walls: ₹${Number(putWallStrike).toLocaleString('en-IN')} – ₹${Number(callWallStrike).toLocaleString('en-IN')}).`)
+              ? (decisionMatrix.isTransitionZone
+                  ? `Spot is within ±0.15% of Flip ${data?.zero_gamma ? `₹${Number(data.zero_gamma).toLocaleString('en-IN')}` : ''}; gamma stance is unstable. Wait for acceptance away from Flip before sizing directionally.`
+                  : decisionMatrix.isPosGamma
+                  ? `Dealers are modeled long gamma (selling rallies, buying dips); price tends to mean-revert between ₹${Number(putWallStrike).toLocaleString('en-IN')} (Put Wall) and ₹${Number(callWallStrike).toLocaleString('en-IN')} (Call Wall).`
+                  : `Dealers are modeled short gamma (buying rallies, selling drops); breakout velocity is elevated away from Flip ${data?.zero_gamma ? `₹${Number(data.zero_gamma).toLocaleString('en-IN')}` : 'level'} (walls: ₹${Number(putWallStrike).toLocaleString('en-IN')} – ₹${Number(callWallStrike).toLocaleString('en-IN')}).`)
               : dataState === 'BROKER_REQUIRED'
               ? `Live ${underlying} spot is active at ₹${Number(spot).toLocaleString('en-IN')}. Connect broker to compute dealer gamma walls and zero flip level.`
               : 'Awaiting real-time option chain data to compute dealer pinning walls.'
           }
+          {optionsChain.length > 0 && putWallStrike && callWallStrike && (
+            <span className="opacity-75"> (Sign inferred from public OI; actual dealer inventory is unobserved.)</span>
+          )}
         </p>
       </div>
 
@@ -183,8 +208,8 @@ export default function VolatilityModelsGrid({
               isLivePortfolioDelta
                 ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-400'
                 : 'bg-sky-500/10 border-sky-500/30 text-sky-400'
-            }`} title={isLivePortfolioDelta ? 'Live portfolio net delta' : 'Simulated 1-lot ATM benchmark (no active position detected)'}>
-              {isLivePortfolioDelta ? 'LIVE BOOK' : 'SIMULATED 1L'}
+            }`} title={isLivePortfolioDelta ? 'Live portfolio net delta' : 'No open position detected — simulated 1-lot ATM benchmark (not a hedge for a proposed spread)'}>
+              {isLivePortfolioDelta ? 'LIVE BOOK' : 'NO LIVE BOOK · SIM 1L'}
             </span>
           </div>
           <div className="flex items-center gap-1">
@@ -233,9 +258,14 @@ export default function VolatilityModelsGrid({
             />
           </div>
           <div className="flex justify-between items-center text-[11px] text-muted font-mono">
-            <span>Net Δ: <strong className="text-text">{scaledDelta >= 0 ? '+' : ''}{scaledDelta.toFixed(2)} Δ ({Math.round(scaledDelta * resolvedLotSize)} shares)</strong></span>
+            <span>Net Δ: <strong className="text-text">{scaledDelta >= 0 ? '+' : ''}{scaledDelta.toFixed(2)} Δ ({Math.round(scaledDelta * resolvedLotSize)} delta-eq)</strong></span>
             <span>₹/1%: <strong className="text-cyan-700 dark:text-cyan-400">₹{lossPer1Pct.toLocaleString('en-IN')}</strong></span>
           </div>
+          {!isLivePortfolioDelta && (
+            <div className="text-[9.5px] text-amber/90 font-ui pt-0.5">
+              Hypothetical 1L ATM benchmark only — do not buy this hedge unless you hold matching live exposure.
+            </div>
+          )}
         </div>
 
         {/* Actionable Hedge Recipes */}

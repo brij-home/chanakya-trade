@@ -460,11 +460,12 @@ def test_45_minute_option_momentum_time_stop_ratchet():
         created_at=created_str,
         triggered_at=created_str,
         option_type="CE",
+        achieved_milestones=["DE_RISK_0_5R"],
         actionable_plan={"target_1": 140.0, "entry_price": 100.0, "is_option": True},
     )
 
-    # Current LTP = 106 (+6 pts = +0.30R, +6.0% PnL)
-    eval_res = evaluate_alert_targets_and_trailing(alert, current_ltp=106.0)
+    # Current LTP = 112 (+12 pts = +0.60R, +12.0% PnL — clears calibrated +0.55R / +8.0% option dead-money threshold)
+    eval_res = evaluate_alert_targets_and_trailing(alert, current_ltp=112.0)
 
     assert eval_res is not None
     assert eval_res.new_milestone == "DEAD_MONEY_BREAKEVEN"

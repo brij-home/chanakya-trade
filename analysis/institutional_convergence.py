@@ -40,7 +40,7 @@ class MasterConvergenceReport:
     symbol: str
     company_name: str
     sector: str
-    ltp: float
+    ltp: Optional[float]
 
     # Pillar Scores (each 0 to 100)
     cfai_score: int
@@ -66,6 +66,7 @@ class MasterConvergenceReport:
 
     institutional_support_floor: Optional[float] = None
     insights: list[str] = field(default_factory=list)
+    data_status: str = "AVAILABLE"  # "AVAILABLE" | "PARTIAL_DATA" | "UNAVAILABLE"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -82,12 +83,15 @@ def evaluate_master_institutional_convergence(
     """
     clean_sym = symbol.upper().replace(".NS", "").replace("NSE:", "").strip()
 
-    # Determine current price
-    price = ltp
-    if price is None and df is not None and len(df) > 0:
-        price = float(df["close"].iloc[-1])
-    if price is None or price <= 0:
-        price = 1000.0  # Safe default baseline if price is unavailable
+    # Determine current price without fabricating synthetic dummy baselines
+    price: Optional[float] = None
+    if ltp is not None and float(ltp) > 0:
+        price = float(ltp)
+    elif df is not None and len(df) > 0:
+        close_px = float(df["close"].iloc[-1])
+        if close_px > 0:
+            price = close_px
+    data_status = "AVAILABLE" if price is not None else "PARTIAL_DATA"
 
     # 1. Pillar 1: CFAI & Delivery Accumulation
     cfai_rep = compute_cfai(clean_sym, df=df, ltp=price)
@@ -122,7 +126,7 @@ def evaluate_master_institutional_convergence(
     p3_summary = f"Gross Block YoY: +{capex_rep.gross_block_growth_1y_pct:.1f}% (CWIP: {capex_rep.cwip_to_gross_block_pct:.1f}%)."
 
     # 4. Pillar 4: Institutional Block Deals
-    block_rep = analyze_block_deal_absorption(clean_sym, current_price=price)
+    block_rep = analyze_block_deal_absorption(clean_sym, current_price=price or 0.0)
     if block_rep.status == "INSTITUTIONAL_ABSORPTION":
         p4_score = 90
         p4_summary = (
@@ -201,7 +205,7 @@ def evaluate_master_institutional_convergence(
         if ob_rep.company_name != clean_sym
         else capex_rep.company_name,
         sector=rrg_rep.sector,
-        ltp=round(price, 2),
+        ltp=round(price, 2) if price is not None else None,
         cfai_score=p1_score,
         order_book_score=p2_score,
         capex_inflection_score=p3_score,
@@ -222,6 +226,7 @@ def evaluate_master_institutional_convergence(
         if block_rep.status == "INSTITUTIONAL_ABSORPTION"
         else None,
         insights=insights,
+        data_status=data_status,
     )
 
 
@@ -242,22 +247,40 @@ def scan_master_institutional_radar() -> list[MasterConvergenceReport]:
         )
     )
 
+    quotes_map: dict[str, Any] = {}
     try:
         from market.quotes import get_quote
 
-        get_quote([f"NSE:{s}" for s in all_symbols])
+        q_res = get_quote([f"NSE:{s}" for s in all_symbols])
+        if isinstance(q_res, dict):
+            quotes_map = q_res
     except Exception as e_suppressed:
         logger.debug(
             f"[analysis.institutional_convergence] Non-fatal exception suppressed: {e_suppressed}"
         )
 
     try:
-        rrg_matrix = {p.sector: p for p in get_sector_rrg_matrix()}
-    except Exception:
+        rrg_matrix = {p.sector: p for p in get_sector_rrg_matrix(use_cache=True)}
+    except Exception as e_rrg:
+        logger.debug(f"[analysis.institutional_convergence] RRG matrix unavailable: {e_rrg}")
         rrg_matrix = None
 
+    def _resolve_ltp(sym: str) -> Optional[float]:
+        q = quotes_map.get(f"NSE:{sym}") or quotes_map.get(sym)
+        if q is None:
+            return None
+        raw = getattr(q, "last_price", None)
+        if raw is None and isinstance(q, dict):
+            raw = q.get("last_price") or q.get("ltp")
+        try:
+            val = float(raw) if raw is not None else 0.0
+            return val if val > 0 else None
+        except (TypeError, ValueError):
+            return None
+
     reports = [
-        evaluate_master_institutional_convergence(sym, rrg_matrix=rrg_matrix) for sym in all_symbols
+        evaluate_master_institutional_convergence(sym, ltp=_resolve_ltp(sym), rrg_matrix=rrg_matrix)
+        for sym in all_symbols
     ]
     return sorted(
         reports,

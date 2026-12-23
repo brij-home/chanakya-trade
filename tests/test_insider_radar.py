@@ -18,8 +18,8 @@ def test_canonical_insider_titans():
     assert cg_rep.skin_in_the_game_score >= 90
     assert cg_rep.insider_buying_3m_cr > 0
 
-    hbl_rep = analyze_insider_activity("HBLPOWER")
-    assert hbl_rep.symbol == "HBLPOWER"
+    hbl_rep = analyze_insider_activity("HBLENGINE")
+    assert hbl_rep.symbol == "HBLENGINE"
     assert hbl_rep.pledged_pct == 0.0
     assert hbl_rep.insider_buying_verdict == "AGGRESSIVE_INSIDER_BUYING"
 

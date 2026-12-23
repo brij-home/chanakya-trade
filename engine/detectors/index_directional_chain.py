@@ -27,10 +27,16 @@ def prepare_directional_index_chain(
 ) -> dict[str, Any]:
     """Resolve lot size, liquidity thresholds, ATM-band options, step width, 0DTE flag, and VIX regime."""
     tag = "[IndexCallSetup]" if opt_type == "CE" else "[IndexPutSetup]"
+    active_expiries = sorted(
+        list(set(str(getattr(c, "expiry", "") or "") for c in chain if getattr(c, "expiry", None)))
+    )
     try:
         from engine.position_sizer import get_lot_size
 
-        lot_sz = get_lot_size(underlying) or 1
+        lot_sz = (
+            get_lot_size(underlying, expiry_date=active_expiries[0] if active_expiries else None)
+            or 1
+        )
     except Exception:
         lot_sz = 1
 
@@ -50,10 +56,6 @@ def prepare_directional_index_chain(
     elif session_minute <= 30:
         min_oi = max(100, int(min_oi * 0.60))
         min_vol = max(100, int(min_vol * 0.60))
-
-    active_expiries = sorted(
-        list(set(str(getattr(c, "expiry", "") or "") for c in chain if getattr(c, "expiry", None)))
-    )
     nearest_exp = None
     filtered_chain = chain
     if active_expiries:

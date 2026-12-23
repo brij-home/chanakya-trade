@@ -212,11 +212,12 @@ def run_options_and_zones_gates(ctx: Tier1Context) -> tuple[bool, str, dict[str,
         # Check if this alert is an intentional breakout/breakdown setup with volume/momentum
         signals_list = metrics_dict.get("signals", []) if isinstance(metrics_dict, dict) else []
         headline_str = (getattr(alert, "headline", "") or "").upper()
-        rvol_val = (
-            float(metrics_dict.get("rvol") or getattr(alert, "rvol", 1.0) or 1.0)
-            if isinstance(metrics_dict, dict)
-            else 1.0
+        _rv_oz = (
+            metrics_dict.get("rvol")
+            if (isinstance(metrics_dict, dict) and metrics_dict.get("rvol") is not None)
+            else getattr(alert, "rvol", None)
         )
+        rvol_val = float(_rv_oz) if _rv_oz not in (None, "") else 0.0
         opt_pchange = float(
             (
                 metrics_dict.get("ce_pchange")

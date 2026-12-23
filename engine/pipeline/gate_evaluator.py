@@ -392,10 +392,13 @@ def evaluate_unified_candidate_gates(
             )
             if _reg_cls.data_status == "AVAILABLE":
                 directional_regime = _reg_cls.directional_regime
+                _raw_rv = (
+                    feats.get("rvol") if feats.get("rvol") is not None else feats.get("tod_rvol")
+                )
                 _reg_ok, _reg_reason, _reg_mult, _reg_veh = evaluate_regime_adaptation(
                     alert_type=str(getattr(alert, "alert_type", "") or ""),
                     regime=_reg_cls,
-                    rvol=float(feats.get("rvol") or feats.get("tod_rvol") or 1.0),
+                    rvol=float(_raw_rv) if _raw_rv not in (None, "") else 0.0,
                     has_structural_sweep=bool(
                         feats.get("has_structural_sweep") or feats.get("is_structural_reversal")
                     ),

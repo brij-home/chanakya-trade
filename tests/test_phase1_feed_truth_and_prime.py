@@ -242,11 +242,19 @@ def test_history_seconds_interval_skips_yfinance_and_reads_tick_warehouse(
     for i in range(6):
         wh.record_tick("NSE:NIFTY 50", ltp=25000.0 + i, volume=100, timestamp_ms=base_ms + i * 5000)
 
+    import threading
+
     monkeypatch.setattr("engine.tick_warehouse.get_tick_warehouse", lambda *a, **k: wh)
+    main_tid = threading.get_ident()
     yf_called = []
-    monkeypatch.setattr(
-        "market.history._yfinance_fallback", lambda *a, **k: yf_called.append(True) or []
-    )
+
+    def _track_yf(*a, **k):
+        # Ignore unrelated background daemon threads leaked by prior tests in the same xdist worker.
+        if threading.get_ident() == main_tid:
+            yf_called.append((a[:3], k.get("interval")))
+        return []
+
+    monkeypatch.setattr("market.history._yfinance_fallback", _track_yf)
 
     df = get_ohlcv("NIFTY 50", exchange="NSE", interval="5s", days=1)
     assert len(df) >= 5

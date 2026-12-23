@@ -56,7 +56,7 @@ def generate_quantitative_fallback(
 
     risk_pts = abs(ltp - sl)
     reward_pts = abs(t1 - ltp)
-    rr = reward_pts / risk_pts if risk_pts > 0 else 2.5
+    rr = reward_pts / risk_pts if risk_pts > 0 else 0.0
 
     # Base quant score anchored to actual setup confidence (capped at 80, never inflating <70 setups)
     raw_conf = getattr(alert, "confidence", None)
@@ -67,12 +67,17 @@ def generate_quantitative_fallback(
     elif rr >= 2.5:
         score += 4
 
-    # Bonus for derivative / volume confirmation if present
-    rvol = float(metrics.get("rvol", 1.0) or 1.0)
-    if rvol >= 2.0:
-        score += 5
-    elif rvol >= 1.2:
-        score += 2
+    # Bonus for verified derivative / volume confirmation only when actually present
+    _rvol_raw = metrics.get("rvol") if isinstance(metrics, dict) else None
+    try:
+        rvol = float(_rvol_raw) if _rvol_raw not in (None, "") else None
+    except (TypeError, ValueError):
+        rvol = None
+    if rvol is not None:
+        if rvol >= 2.0:
+            score += 5
+        elif rvol >= 1.2:
+            score += 2
 
     # Defined-risk option alternative bonus (caps downside tail risk against gap risk)
     if is_option_buy or (isinstance(metrics, dict) and metrics.get("has_options_chain")):

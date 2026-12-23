@@ -152,7 +152,13 @@ def vectorized_compute_gex(
             try:
                 from engine.position_sizer import get_lot_size
 
-                resolved_lot = get_lot_size(underlying) or 1
+                _c0 = chain[0]
+                _chain_exp = (
+                    _c0.get("expiry_date") or _c0.get("expiry")
+                    if isinstance(_c0, dict)
+                    else getattr(_c0, "expiry_date", None) or getattr(_c0, "expiry", None)
+                )
+                resolved_lot = get_lot_size(underlying, expiry_date=_chain_exp) or 1
             except Exception:
                 resolved_lot = 1
         else:

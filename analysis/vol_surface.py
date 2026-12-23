@@ -177,9 +177,19 @@ def calibrate_sabr(
     else:
         w_arr = np.ones_like(k_arr) / len(k_arr)
 
-    # Initial guess: estimate alpha from ATM strike
+    # Initial guess: estimate alpha from ATM strike (fail closed when no positive IVs exist)
     atm_idx = int(np.argmin(np.abs(k_arr - forward_price)))
-    atm_iv_decimal = (iv_arr[atm_idx] or 15.0) / 100.0
+    _pos_ivs = iv_arr[np.isfinite(iv_arr) & (iv_arr > 0)]
+    if _pos_ivs.size == 0:
+        return SABRParameters(
+            alpha=0.0, beta=beta, rho=0.0, nu=0.0, rmse=0.0, mae=0.0, converged=False
+        )
+    _seed_iv = (
+        float(iv_arr[atm_idx])
+        if (np.isfinite(iv_arr[atm_idx]) and iv_arr[atm_idx] > 0)
+        else float(np.median(_pos_ivs))
+    )
+    atm_iv_decimal = _seed_iv / 100.0
     alpha_init = max(0.001, atm_iv_decimal * (forward_price ** (1.0 - beta)))
 
     # Objective function

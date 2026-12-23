@@ -72,10 +72,10 @@ class EagleRegime:
 
     symbol: str
     spot: float
-    chop_index: float  # 0.0 to 100.0 (>=61.8 = severe chop, <=38.2 = strong trend)
-    chop_status: str  # "SEVERE_CHOP" | "TRENDING_EXPANSION" | "NEUTRAL_DRIFT"
-    adx_14: float  # < 20 = non-trending, >= 25 = trending
-    adx_status: str  # "NON_TRENDING" | "MODERATE_TREND" | "STRONG_TREND"
+    chop_index: Optional[float]  # 0.0 to 100.0 (>=61.8 = severe chop, <=38.2 = strong trend)
+    chop_status: str  # "SEVERE_CHOP" | "TRENDING_EXPANSION" | "NEUTRAL_DRIFT" | "UNAVAILABLE"
+    adx_14: Optional[float]  # < 20 = non-trending, >= 25 = trending
+    adx_status: str  # "NON_TRENDING" | "MODERATE_TREND" | "STRONG_TREND" | "UNAVAILABLE"
     multi_tf: MultiTimeframeTrend
     heavyweights_alignment: (
         str  # "STRONG_BULLISH" | "STRONG_BEARISH" | "POLARIZED_DIVIDED" | "NEUTRAL"
@@ -439,17 +439,21 @@ def evaluate_eagle_regime(
     chop = compute_choppiness_index(ohlcv_5m, period=14)
     adx = compute_adx(ohlcv_5m, period=14)
 
-    chop_val = chop if chop is not None else 50.0
-    adx_val = adx if adx is not None else 22.0
+    chop_val = chop
+    adx_val = adx
 
-    if chop_val >= 61.8:
+    if chop_val is None:
+        chop_status = "UNAVAILABLE"
+    elif chop_val >= 61.8:
         chop_status = "SEVERE_CHOP"
     elif chop_val <= 38.2:
         chop_status = "TRENDING_EXPANSION"
     else:
         chop_status = "NEUTRAL_DRIFT"
 
-    if adx_val < 20.0:
+    if adx_val is None:
+        adx_status = "UNAVAILABLE"
+    elif adx_val < 20.0:
         adx_status = "NON_TRENDING"
     elif adx_val >= 30.0:
         adx_status = "STRONG_TREND"
@@ -498,9 +502,11 @@ def evaluate_eagle_regime(
     else:
         overall_env = "BALANCED_RANGE"
 
+    _cs = f"{chop_val:.1f}" if chop_val is not None else "N/A"
+    _as = f"{adx_val:.1f}" if adx_val is not None else "N/A"
     summary = (
-        f"🦅 Eagle Radar: {clean_sym} {overall_env} | CHOP: {chop_val:.1f} ({chop_status}) | "
-        f"ADX: {adx_val:.1f} ({adx_status}) | Phase: {phase} | Multi-TF: {mtf.bias}"
+        f"🦅 Eagle Radar: {clean_sym} {overall_env} | CHOP: {_cs} ({chop_status}) | "
+        f"ADX: {_as} ({adx_status}) | Phase: {phase} | Multi-TF: {mtf.bias}"
     )
 
     with _eagle_regime_lock:
@@ -543,108 +549,8 @@ def evaluate_eagle_regime(
     )
 
 
-# ── Pillar 2: Tiger Stalking Strategy Mandate ────────────────────────────────
-
-
-def evaluate_tiger_mandate(
-    eagle: EagleRegime,
-    is_institutional_thrust: bool = False,
-    is_liquidity_sweep: bool = False,
-) -> TigerStrategyMandate:
-    """
-    Determines the operational trading mandate under the Tiger Stalking discipline.
-
-    Rules:
-      1. Institutional Expansion Thrust: Tiger Pounces immediately regardless of chop.
-      2. Midday Theta Window (11:30 - 13:15 IST) or Severe Chop (CHOP >= 58 or ADX < 18):
-         STALK ONLY. Suppress routine breakout setups to prevent whipsaw bleeding!
-      3. Extreme Range Boundary Sweep (Turtle Soup): Allow boundary fades back to VWAP.
-      4. Strong Trend: Execute Momentum Breakout & Retest cleanly.
-    """
-    # Rule 1: Exceptional Institutional Thrust Override — The Tiger Pounces!
-    if is_institutional_thrust:
-        return TigerStrategyMandate(
-            mandate="MOMENTUM_EXPANSION",
-            allow_routine_breakouts=True,
-            allow_thrust_only=False,
-            suggested_strategy="BUY_MOMENTUM",
-            reason="🚀 Verified Institutional Expansion Thrust: High-velocity volume & ATR expansion ignited.",
-            action_guidance="Tiger Pounce: Instant execution authorized with tight structural invalidation.",
-        )
-
-    # Rule 2: Liquidity Sweep of extreme boundaries in chop — Turtle Soup Reversal
-    if is_liquidity_sweep and (eagle.chop_status == "SEVERE_CHOP" or eagle.is_midday_chop_window):
-        return TigerStrategyMandate(
-            mandate="TURTLE_SOUP_RANGE_FADE",
-            allow_routine_breakouts=False,
-            allow_thrust_only=False,
-            suggested_strategy="FADE_BOUNDARY",
-            reason="⚡ Range Boundary Sweep (Turtle Soup): False breakout rejected with absorption wick.",
-            action_guidance="Execute mean-reversion scalp back to VWAP with stop just beyond the sweep wick.",
-        )
-
-    # Rule 3: Tiger Stalking & Capital Preservation Filter (Midday Lull or Severe Chop)
-    is_severe_chop = eagle.chop_index >= 58.0 or eagle.adx_14 < 18.0
-    if eagle.is_midday_chop_window or is_severe_chop:
-        reason_parts = []
-        if eagle.is_midday_chop_window:
-            reason_parts.append("Midday Lull Window (11:30–13:15 IST) theta sink")
-        if eagle.chop_index >= 58.0:
-            reason_parts.append(f"Choppiness Index elevated ({eagle.chop_index:.1f} >= 58.0)")
-        if eagle.adx_14 < 18.0:
-            reason_parts.append(f"ADX directional strength depleted ({eagle.adx_14:.1f} < 18.0)")
-        if eagle.heavyweights_alignment == "POLARIZED_DIVIDED":
-            reason_parts.append("Heavyweights in tug-of-war polarization")
-
-        combined_reason = "; ".join(reason_parts)
-        return TigerStrategyMandate(
-            mandate="TIGER_STALKING_PRESERVE_CAPITAL",
-            allow_routine_breakouts=False,
-            allow_thrust_only=True,
-            suggested_strategy="WAIT_IN_CASH",
-            reason=combined_reason,
-            action_guidance=(
-                "🐅 Tiger Stalking: Market in non-trending / chop duration. "
-                "Routine breakout entries suspended to prevent whipsaw bleeding. "
-                "Wait patiently for verified institutional expansion thrust or range boundary sweep."
-            ),
-        )
-
-    # Rule 4: Low VIX Mandatory Spreads (when market is active/trending, naked buying is prohibited)
-    if eagle.vix_regime == "LOW_VIX_THETA_BURDEN":
-        return TigerStrategyMandate(
-            mandate="DEFINED_RISK_SPREAD_ONLY",
-            allow_routine_breakouts=True,
-            allow_thrust_only=False,
-            suggested_strategy="HEDGED_SPREAD",
-            reason="🛡️ Low-VIX Regime (India VIX < 13.0): Naked option buying prohibited due to theta decay.",
-            action_guidance="Execute defined-risk vertical debit spread only (Bull Call / Bear Put Spread).",
-        )
-
-    # Rule 5: Healthy Trending Phase
-    if (
-        eagle.chop_status == "TRENDING_EXPANSION"
-        or eagle.adx_14 >= 24.0
-        or eagle.multi_tf.bias in ("BULLISH_ALIGNED", "BEARISH_ALIGNED")
-    ):
-        return TigerStrategyMandate(
-            mandate="MOMENTUM_EXPANSION",
-            allow_routine_breakouts=True,
-            allow_thrust_only=False,
-            suggested_strategy="BUY_MOMENTUM",
-            reason=f"Strong Trending Expansion (CHOP={eagle.chop_index:.1f}, ADX={eagle.adx_14:.1f}, Multi-TF={eagle.multi_tf.bias})",
-            action_guidance="Eagle Eye confirms directional impulse. Execute on OTE pullback with asymmetric targets.",
-        )
-
-    # Rule 6: Normal Adaptive Mode
-    return TigerStrategyMandate(
-        mandate="NORMAL_ADAPTIVE",
-        allow_routine_breakouts=True,
-        allow_thrust_only=False,
-        suggested_strategy="SELECTIVE_SNIPER",
-        reason="Normal market fluidity; standard confluence checks active.",
-        action_guidance="Execute only with verified OTE pullback limit and strict zero-chase discipline.",
-    )
+# ── Pillar 2: Tiger Stalking Strategy Mandate (extracted for <800L hygiene) ──
+from engine.index_adaptive_mandate import evaluate_tiger_mandate  # noqa: E402, F401
 
 
 # ── Pillar 3: Sniper Entry & Execution Planner ───────────────────────────────

@@ -72,11 +72,14 @@ def assess_expiry_vwap_tracking(
             idx_local = idx.tz_convert(IST).tz_localize(None)
         else:
             idx_local = idx
+        from market.rule_schedule import cash_continuous_close
+
         ref_date = ref_dt.date()
+        vwap_end = cash_continuous_close(ref_date, cas_eligible=False)
         mask = (
             (idx_local.date == ref_date)
             & (idx_local.time >= time(15, 0))
-            & (idx_local.time <= min(ref_dt.time(), time(15, 30)))
+            & (idx_local.time <= min(ref_dt.time(), vwap_end))
         )
         sub = bars_intraday.loc[mask]
         if not sub.empty:

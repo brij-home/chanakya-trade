@@ -540,6 +540,7 @@ def calculate_position_size(
     margin_required_per_lot: Optional[float] = None,
     max_risk_rupees: Optional[float] = None,
     payoff_ratio: Optional[float] = None,
+    expiry_date: Optional[Any] = None,
 ) -> PositionSizeResult:
     """
     Calculate optimal position size based on institutional risk parameters.
@@ -570,7 +571,11 @@ def calculate_position_size(
         char.isdigit() for char in raw_body
     )
     if is_fno or clean_sym in INDEX_SYMBOLS or is_derivative_contract:
-        lot_size = get_lot_size(symbol)
+        lot_size = (
+            get_lot_size(symbol, expiry_date=expiry_date)
+            if expiry_date is not None
+            else get_lot_size(symbol)
+        )
     else:
         lot_size = 1
 
@@ -1856,9 +1861,9 @@ def calculate_episodic_kelly_position_size(
     stop_loss: float,
     target_price: Optional[float] = None,
     capital: float = 100000.0,
-    day_archetype: str = "NORMAL_DAY",
-    vix_regime: str = "NORMAL_IV",
-    vpin_regime: str = "LOW_TOXICITY",
+    day_archetype: str = "UNAVAILABLE",
+    vix_regime: str = "UNAVAILABLE",
+    vpin_regime: str = "UNAVAILABLE",
     max_risk_pct: float = 1.5,
     is_fno: bool = False,
     alert_type: str = "MOMENTUM",

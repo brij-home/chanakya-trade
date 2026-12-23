@@ -1228,6 +1228,13 @@ def resolve_active_future(
 
     target_exch = exch or ("BSE" if clean in ("SENSEX", "BANKEX") else "NSE")
 
+    # Fast-path guard: never treat an already-qualified derivative contract as an underlying.
+    # Prevents multi-second full-master miss scans and double-suffix corruption (e.g. NIFTY26DECFUT26DECFUT).
+    if clean.endswith("FUT") and any(ch.isdigit() for ch in clean):
+        return f"{target_exch}:{clean}"
+    if clean.endswith(("CE", "PE")) and any(ch.isdigit() for ch in clean):
+        return ""
+
     # If a historical reference date is explicitly requested (e.g. backtesting or simulated test),
     # live exchange master only holds current/future active contracts; construct historical contract.
     if ref_date is not None and ref_date < dt.datetime.now(IST).date():

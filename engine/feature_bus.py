@@ -287,15 +287,18 @@ def compute_shared_features(
     )
     atr_series = pd.Series(atr_arr, index=df_intraday.index, dtype=float)
     last_atr = atr_arr[-1] if len(atr_arr) else np.nan
-    atr_14 = float(last_atr) if np.isfinite(last_atr) else max(0.01, last_close * 0.005)
+    atr_is_fallback = not bool(np.isfinite(last_atr))
+    atr_14 = float(last_atr) if not atr_is_fallback else max(0.01, last_close * 0.005)
     atr_14 = max(1e-6, atr_14)
     natr_pct = (atr_14 / max(last_close, 1e-6)) * 100.0
 
-    # RSI(14) via analysis.technical SSOT
+    # RSI(14) via analysis.technical SSOT (None when insufficient/non-finite; never fake 50.0)
     from analysis.technical import rsi_array
 
     rsi_arr = rsi_array(close.to_numpy(dtype=np.float64), period=14, min_periods=5)
-    rsi_14 = float(rsi_arr[-1]) if len(rsi_arr) and np.isfinite(rsi_arr[-1]) else 50.0
+    rsi_14: Optional[float] = (
+        float(rsi_arr[-1]) if len(rsi_arr) and np.isfinite(rsi_arr[-1]) else None
+    )
 
     # Session VWAP (today's session isolated; zero-volume indices route through front-month Future volume)
     vwap_source = "SPOT_VOLUME"
@@ -486,8 +489,9 @@ def compute_shared_features(
         "ema_9": round(ema_9, 4),
         "ema_20": round(ema_20, 4),
         "ema_50": round(ema_50, 4),
-        "rsi_14": round(float(rsi_14), 2),
+        "rsi_14": round(float(rsi_14), 2) if rsi_14 is not None else None,
         "atr_14": round(atr_14, 4),
+        "atr_is_fallback": atr_is_fallback,
         "atr_timeframe": tf_norm,
         "natr_pct": round(natr_pct, 4),
         "adx_14": adx_14,

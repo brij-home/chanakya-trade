@@ -84,6 +84,17 @@ class EngineAdmissionDispatchMixin:
                         target = self._get_alert_by_id_unlocked(alert.alert_id)
 
                         if target:
+                            _t_stage_u = str(getattr(target, "stage", "") or "").upper()
+                            _t_ms = set(getattr(target, "achieved_milestones", None) or [])
+                            if (
+                                _t_stage_u in ("CANCELLED", "INVALIDATED", "EXPIRED")
+                                or bool(getattr(target, "is_invalidated", False))
+                                or "SETUP_DISQUALIFIED" in _t_ms
+                            ):
+                                logger.info(
+                                    f"[AutoAlertEngine] Discarding stale async scrutiny for terminal/cancelled alert {alert.alert_id} (stage={_t_stage_u})"
+                                )
+                                return
                             t_details = getattr(target, "details", None) or {}
                             t_ep = t_details.get("_episode_id")
                             t_ver = t_details.get("_decision_version")
