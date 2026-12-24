@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 from research.edge_expansion_lab import _portfolio_stats, run_suppressed_gate_audit
 from scripts.audit_expired_gaps import audit_expired_gaps
+from scripts.clean_eod_weekend_artifacts import clean_eod_weekend_artifacts
 from scripts.prune_backups import prune_backup_snapshots
 
 
@@ -89,3 +90,43 @@ def test_edge_expansion_helpers(tmp_path, monkeypatch):
     st = _portfolio_stats(trades, label="UNIT")
     assert st["pf"] == 2.0
     assert st["trades"] == 10
+
+
+def test_clean_eod_weekend_artifacts_preserves_crypto_and_special_sessions(tmp_path, monkeypatch):
+    from engine.db_pool import open_sqlite_connection
+
+    monkeypatch.setenv("TRADING_PLATFORM_DATA", str(tmp_path))
+    db_path = tmp_path / "eod_bars.db"
+    conn = open_sqlite_connection(db_path, timeout_sec=5.0)
+    conn.execute(
+        "CREATE TABLE ohlcv_daily (symbol TEXT, date TEXT, open REAL, high REAL, low REAL, close REAL, volume REAL)"
+    )
+    rows = [
+        ("NIFTY 50", "2026-01-05", 26300, 26400, 26200, 26250, 338800),  # Mon valid
+        ("NIFTY 50", "2026-01-04", 26300, 26400, 26200, 26250, 338800),  # Sun corrupt clone
+        ("BTCUSDT", "2026-01-04", 90000, 91000, 89000, 90500, 12345),  # Crypto valid
+    ]
+    # Real special weekend session (2026-02-01 Budget Day) with >= 100 symbols -> simulated with threshold 3
+    for i in range(4):
+        rows.append((f"SYM{i}", "2026-02-01", 100, 102, 99, 101, 1000))
+    conn.executemany("INSERT INTO ohlcv_daily VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
+    conn.commit()
+    conn.close()
+
+    dry = clean_eod_weekend_artifacts(apply=False, min_special_session_symbols=3)
+    assert dry["candidate_rows"] == 1
+    assert dry["preserved_special_sessions"] == ["2026-02-01"]
+
+    app = clean_eod_weekend_artifacts(apply=True, min_special_session_symbols=3)
+    assert app["deleted_rows"] == 1
+    assert app["backup_path"] is not None
+
+    conn = open_sqlite_connection(db_path, timeout_sec=5.0)
+    remaining = {
+        (r[0], r[1]) for r in conn.execute("SELECT symbol, date FROM ohlcv_daily").fetchall()
+    }
+    conn.close()
+    assert ("NIFTY 50", "2026-01-05") in remaining
+    assert ("BTCUSDT", "2026-01-04") in remaining
+    assert ("SYM0", "2026-02-01") in remaining
+    assert ("NIFTY 50", "2026-01-04") not in remaining
