@@ -49,36 +49,43 @@ def _normalize_sym_key(
     return (s, exp_iso, int(round(float(strike))), ot)
 
 
-def _match_fyers_symbols(
+def _resolve_tick_source(
     con: duckdb.DuckDBPyConnection,
-    parquet_path: Path,
+    warehouse_dir: Path,
+    session_date: str,
     root: str,
     expiry_iso: str,
     strike_int: int,
     opt_type: str,
-) -> list[str]:
-    """Find matching Fyers option symbol(s) inside a tick parquet file."""
+) -> Optional[tuple[str, Optional[str]]]:
+    """Return `(parquet_glob_or_file, symbol_filter_or_None)` from `bundles/` or `parts/`."""
     exp_d = date.fromisoformat(expiry_iso)
     yy = exp_d.strftime("%y")
     mon3 = exp_d.strftime("%b").upper()
     dd = exp_d.strftime("%d")
-    # Fyers weekly code: 1-9 for Jan-Sep, O/N/D for Oct/Nov/Dec
     m_code = {10: "O", 11: "N", 12: "D"}.get(exp_d.month, str(exp_d.month))
     cands = (
         f"{root}{yy}{mon3}{strike_int}{opt_type}",
         f"{root}{yy}{m_code}{dd}{strike_int}{opt_type}",
         f"{root}{yy}{exp_d.month:02d}{dd}{strike_int}{opt_type}",
     )
-    rows = con.execute(
-        f"SELECT DISTINCT symbol FROM read_parquet('{parquet_path.as_posix()}') ORDER BY symbol ASC"
-    ).fetchall()
-    out: list[str] = []
-    for (raw_sym,) in rows:
-        tail = str(raw_sym).split(":")[-1].upper()
-        if any(tail == c for c in cands):
-            out.append(str(raw_sym))
-    # Strict exact-expiry match only (never mix monthly vs weekly expiries on the same strike).
-    return sorted(out)
+    pq_file = warehouse_dir / f"date={session_date}" / "bundles" / f"{root}_TICKS.parquet"
+    if pq_file.exists():
+        rows = con.execute(
+            f"SELECT DISTINCT symbol FROM read_parquet('{pq_file.as_posix()}') ORDER BY symbol ASC"
+        ).fetchall()
+        for (raw_sym,) in rows:
+            tail = str(raw_sym).split(":")[-1].upper()
+            if any(tail == c for c in cands):
+                return (pq_file.as_posix(), str(raw_sym))
+    parts_dir = warehouse_dir / f"date={session_date}" / "parts"
+    if parts_dir.exists():
+        exch_pfx = "BSE" if root in ("SENSEX", "BANKEX") else "NSE"
+        for cand in cands:
+            sub = parts_dir / f"{exch_pfx}_{cand}"
+            if sub.is_dir() and any(sub.glob("*.parquet")):
+                return ((sub / "*.parquet").as_posix(), None)
+    return None
 
 
 def _parse_ist_epoch_ms(ts_str: Optional[str]) -> Optional[int]:
@@ -328,9 +335,12 @@ def run_replay(
     by_date: dict[str, int] = {}
     by_root: dict[str, int] = {}
     by_type: dict[str, int] = {}
+    by_day_variants: dict[str, dict[str, list[float]]] = {}
+    winner_by_type: dict[str, list[float]] = {}
+    winner_by_sl: dict[str, list[float]] = {}
+    winner_by_hour: dict[str, list[float]] = {}
     per_trade_baseline: list[float] = []
-    symbol_cache: dict[tuple[str, str], list[str]] = {}
-    skip_dirs = {"NEUTRAL", "DELTA_NEUTRAL", "NON_DIRECTIONAL"}
+    symbol_cache: dict[tuple[str, str], Optional[tuple[str, Optional[str]]]] = {}
     skip_types = {
         "DEFINED_RISK_NEUTRAL",
         "IRON_CONDOR",
@@ -343,23 +353,25 @@ def run_replay(
         if tr.alert_type.upper() in skip_types or tr.opt_type not in ("CE", "PE"):
             skipped_non_buyer += 1
             continue
-        _ = skip_dirs
         if tr.planned_entry < 25.0:
             skipped_penny += 1
             continue
-        pq_file = warehouse_dir / f"date={tr.session_date}" / "bundles" / f"{tr.root}_TICKS.parquet"
-        if not pq_file.exists():
-            skipped_no_ticks += 1
-            continue
-        cache_k = (str(pq_file), f"{tr.root}:{tr.expiry_iso}:{tr.strike_int}:{tr.opt_type}")
+        cache_k = (tr.session_date, f"{tr.root}:{tr.expiry_iso}:{tr.strike_int}:{tr.opt_type}")
         if cache_k not in symbol_cache:
-            symbol_cache[cache_k] = _match_fyers_symbols(
-                con, pq_file, tr.root, tr.expiry_iso, tr.strike_int, tr.opt_type
+            symbol_cache[cache_k] = _resolve_tick_source(
+                con,
+                warehouse_dir,
+                tr.session_date,
+                tr.root,
+                tr.expiry_iso,
+                tr.strike_int,
+                tr.opt_type,
             )
-        syms = symbol_cache[cache_k]
-        if not syms:
+        src = symbol_cache[cache_k]
+        if src is None:
             skipped_no_ticks += 1
             continue
+        src_path, sym_filter = src
         entry_after_ms = tr.entry_epoch_ms + delay_sec * 1000
         sess_d = date.fromisoformat(
             f"{tr.session_date[:4]}-{tr.session_date[4:6]}-{tr.session_date[6:8]}"
@@ -368,12 +380,14 @@ def run_replay(
             datetime(sess_d.year, sess_d.month, sess_d.day, 15, 25, 0, tzinfo=IST).timestamp()
             * 1000
         )
-        sym_sql = syms[0].replace("'", "''")
+        where_sym = (
+            f"symbol = '{sym_filter.replace(chr(39), chr(39) * 2)}' AND " if sym_filter else ""
+        )
         qrows = con.execute(
             f"""
             SELECT timestamp, bid, ask, ltp
-            FROM read_parquet('{pq_file.as_posix()}')
-            WHERE symbol = '{sym_sql}' AND timestamp >= {entry_after_ms} AND ltp > 0
+            FROM read_parquet('{src_path}')
+            WHERE {where_sym}timestamp >= {entry_after_ms} AND ltp > 0
             ORDER BY timestamp ASC
             """
         ).fetchall()
@@ -410,10 +424,33 @@ def run_replay(
             net_r = gr - (cost_pts / risk_pts)
             gross_results[v].append(gr)
             results[v].append(net_r)
+            by_day_variants.setdefault(tr.session_date, {}).setdefault(v, []).append(net_r)
             if v == "A_BASELINE_T05_BE":
                 per_trade_baseline.append(net_r)
+            elif v == "C_FIXED_2R_NO_SCALE":
+                winner_by_type.setdefault(tr.alert_type, []).append(net_r)
+                sl_pct = risk_pts / max(1e-6, entry_fill)
+                sl_b = "SL<10%" if sl_pct < 0.10 else ("10-18%" if sl_pct < 0.18 else ">=18%")
+                winner_by_sl.setdefault(sl_b, []).append(net_r)
+                hr = datetime.fromtimestamp(tr.entry_epoch_ms / 1000, tz=IST).hour
+                hr_b = "09-10" if hr < 11 else ("11-12" if hr < 13 else "13-15")
+                winner_by_hour.setdefault(hr_b, []).append(net_r)
 
     con.close()
+
+    def _bucket_stats(mp: dict[str, list[float]]) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for k, vs in sorted(mp.items()):
+            w = [x for x in vs if x > 0.15]
+            l = [x for x in vs if x < -0.15]
+            out[k] = {
+                "n": len(vs),
+                "net_avg_r": round(sum(vs) / len(vs), 4),
+                "tot_r": round(sum(vs), 2),
+                "wr_pct": round(100.0 * len(w) / max(1, len(w) + len(l)), 1),
+            }
+        return out
+
     summary: dict[str, Any] = {
         "matched_trades": matched,
         "total_alerts_loaded": len(alerts),
@@ -423,6 +460,15 @@ def run_replay(
         "by_date": dict(sorted(by_date.items())),
         "by_root": dict(sorted(by_root.items())),
         "by_type": dict(sorted(by_type.items())),
+        "by_day_variants": {
+            d: {v: round(sum(vs) / len(vs), 4) for v, vs in sorted(vm.items()) if vs}
+            for d, vm in sorted(by_day_variants.items())
+        },
+        "c_breakdown": {
+            "detector": _bucket_stats(winner_by_type),
+            "sl_pct": _bucket_stats(winner_by_sl),
+            "hour_ist": _bucket_stats(winner_by_hour),
+        },
         "delay_sec": delay_sec,
         "tariff": tariff,
         "variants": {},
@@ -469,16 +515,28 @@ def run_replay(
     return summary
 
 
+def _default_warehouse_dir() -> Path:
+    local = ROOT / "data" / "warehouse"
+    if local.exists():
+        return local
+    sibling = ROOT.parent / "chanakya-trade" / "data" / "warehouse"
+    if sibling.exists():
+        return sibling
+    return local
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Causal tick-level exit-ladder replay")
     parser.add_argument(
         "--warehouse-dir",
         type=Path,
-        default=Path(r"C:\Users\brije\.gemini\antigravity\scratch\chanakya-trade\data\warehouse"),
+        default=_default_warehouse_dir(),
     )
     parser.add_argument("--delay-sec", type=int, default=5)
     parser.add_argument("--tariff", type=str, default="STANDARD")
     parser.add_argument("--min-date", type=str, default="20261210")
+    parser.add_argument("--breakdown", action="store_true")
+    parser.add_argument("--by-day", action="store_true")
     args = parser.parse_args()
     rep = run_replay(
         warehouse_dir=args.warehouse_dir,
@@ -499,6 +557,24 @@ def main() -> None:
             f"| WR={s['win_rate_pct']:5.1f}% | avgW={s['avg_win_r']:+.2f} avgL={s['avg_loss_r']:+.2f} "
             f"PR={s['payoff_ratio']:.2f} DD={s['max_dd_r']:.2f}R"
         )
+    if args.by_day:
+        print("  [DAILY VARIANT AVG NET R: A / B / C / E]")
+        for d, vm in rep["by_day_variants"].items():
+            n_d = rep["by_date"].get(d, 0)
+            print(
+                f"    {d} (n={n_d:2d}) | A={vm.get('A_BASELINE_T05_BE', 0.0):+.3f}R "
+                f"| B={vm.get('B_HOLD_15R_LOCK05', 0.0):+.3f}R "
+                f"| C={vm.get('C_FIXED_2R_NO_SCALE', 0.0):+.3f}R "
+                f"| E={vm.get('E_TRAIL_125R_075R', 0.0):+.3f}R"
+            )
+    if args.breakdown:
+        for grp, mp in rep["c_breakdown"].items():
+            print(f"  [C BREAKDOWN: {grp}]")
+            for k, st in mp.items():
+                print(
+                    f"    {k:20s}: n={st['n']:2d} | net={st['net_avg_r']:+.4f}R "
+                    f"| tot={st['tot_r']:+.2f}R | WR={st['wr_pct']:5.1f}%"
+                )
 
 
 if __name__ == "__main__":

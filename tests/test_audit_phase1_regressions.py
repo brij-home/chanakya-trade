@@ -36,7 +36,7 @@ def test_f03_alert_economics_sensex_lot_cliff_and_2l_rules():
     """SENSEX lot 20 (Dec 2026) vs lot 25 (Jan 2027+) must shift risk & vehicle recommendation."""
     dec_verdict = evaluate_option_vehicle_economics(
         "SENSEX",
-        option_premium=450.0,
+        option_premium=600.0,
         option_sl_pts=90.0,
         horizon="INTRADAY",
         expiry_date=date(2026, 12, 24),
@@ -52,7 +52,7 @@ def test_f03_alert_economics_sensex_lot_cliff_and_2l_rules():
 
     jan_verdict = evaluate_option_vehicle_economics(
         "SENSEX",
-        option_premium=450.0,
+        option_premium=600.0,
         option_sl_pts=90.0,
         horizon="INTRADAY",
         expiry_date=date(2027, 1, 7),

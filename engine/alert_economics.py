@@ -13,6 +13,7 @@ from typing import Any, Optional
 
 from config.constants import (
     MAX_FRICTION_TO_STOP_RATIO,
+    MAX_NAKED_OPTION_SL_PCT,
     MIN_RR_BY_HORIZON,
     get_alert_broker_tariff,
     get_alert_reference_capital_inr,
@@ -217,10 +218,15 @@ def evaluate_option_vehicle_economics(
             reason=f"{hz} defined-risk index spread (2-10 DTE target window) fits INR {cap:,.0f} capital.",
         )
 
-    # Intraday dual-track: prefer spread whenever low VIX, stop > 1R budget, or friction > 12% of stop.
+    # Intraday dual-track: prefer spread whenever low VIX, wide % SL, stop > 1R budget, or friction > 12% of stop.
     spread_reasons: list[str] = []
+    option_sl_pct = float(option_sl_pts) / max(float(option_premium), 1e-6)
     if vix is not None and vix > 0 and vix < 12.0:
         spread_reasons.append(f"low VIX ({vix:.1f} < 12.0)")
+    if option_sl_pct >= MAX_NAKED_OPTION_SL_PCT:
+        spread_reasons.append(
+            f"wide option SL {option_sl_pct * 100:.1f}% >= {MAX_NAKED_OPTION_SL_PCT * 100:.0f}% (empirical loss bucket)"
+        )
     if single_lot_risk > one_r_budget:
         spread_reasons.append(
             f"1-lot stop risk INR {single_lot_risk:,.0f} > 1R budget INR {one_r_budget:,.0f}"

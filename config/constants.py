@@ -370,6 +370,9 @@ DEFAULT_ALERT_BROKER_TARIFF: str = "STANDARD"
 #: Maximum roundtrip friction (statutory + brokerage + est. slippage) as fraction of 1R stop risk for naked intraday options.
 MAX_FRICTION_TO_STOP_RATIO: float = 0.12
 
+#: Maximum option-premium stop-loss fraction for naked intraday buying (empirical Dec 2026: SL >= 18% routes to spread).
+MAX_NAKED_OPTION_SL_PCT: float = 0.18
+
 #: Canonical minimum reward:risk thresholds by trade horizon & vehicle (single SSOT).
 MIN_RR_BY_HORIZON: dict[str, float] = {
     "INTRADAY_MIN": 1.5,

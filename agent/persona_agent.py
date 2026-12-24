@@ -378,9 +378,11 @@ def _build_prompt(symbol: str, exchange: str, brief: dict[str, Any]) -> str:
 
     news = brief.get("news", [])
     if news:
+        from agent.prompt_security import wrap_untrusted_text
+
         lines.append("--- Recent News ---")
-        for headline in news[:3]:
-            lines.append(f"  • {headline}")
+        news_blob = "\n".join(f"- {headline}" for headline in news[:3])
+        lines.append(wrap_untrusted_text(news_blob, source="persona_news", max_chars=1200))
         lines.append("")
 
     lines += [
