@@ -658,7 +658,7 @@ class TickWarehouse:
         merged_gen, _ = self._latest_merged(parts_dir)
         return len(self._visible_parts(parts_dir, merged_gen))
 
-    def compact_all_symbols(self, date_str: Optional[str] = None) -> int:
+    def compact_all_symbols(self, date_str: Optional[str] = None, *, oc_min_parts: int = 2) -> int:
         """Compacts every symbol and option chain partition with pending segments.
 
         Called by the periodic maintenance scheduler so segment counts stay
@@ -677,18 +677,22 @@ class TickWarehouse:
                     if vis_cnt < 2 and not (merged_path is not None and vis_cnt >= 1):
                         continue
                     total += self._compact_symbol(symbol_dir.name, d_str, lock_timeout_s=0.5)
-            total += self._compact_option_chains_unlocked(date_str=d_str, min_parts=2)
+            total += self._compact_option_chains_unlocked(date_str=d_str, min_parts=oc_min_parts)
             return total
 
     def compact_all_partitions(self, rollup_closed: bool = False) -> int:
         """Compact pending segments across every non-expired date partition on disk."""
         total = 0
+        today_str = self._get_current_date_partition()
         stats = self.get_storage_stats()
         partitions = stats.get("date_partitions") or []
         for part_name in sorted(partitions):
             d_part = str(part_name).replace("date=", "").strip()
             if d_part:
-                total += self.compact_all_symbols(date_str=d_part)
+                # Strictly closed past dates compact single-part option_chains into ZSTD merged files
+                # so cleanup_sidecar_bloat() can reap compact.lock sidecars and zero part- files remain.
+                oc_min = 1 if (len(d_part) == 8 and d_part.isdigit() and d_part < today_str) else 2
+                total += self.compact_all_symbols(date_str=d_part, oc_min_parts=oc_min)
         if not partitions:
             total += self.compact_all_symbols()
         self.cleanup_sidecar_bloat()

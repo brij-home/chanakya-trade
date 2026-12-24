@@ -323,7 +323,11 @@ def resolve_segment_profile(
 
         lot = get_lot_size(symbol, expiry_date=expiry_date)
         if lot <= 1:
-            lot = STANDARD_LOT_SIZES.get(clean, 1)
+            from market.rule_schedule import effective_lot_size
+
+            lot = effective_lot_size(
+                clean, expiry_date=expiry_date, default_lot=STANDARD_LOT_SIZES.get(clean, 1)
+            )
         return "COMMODITY_MCX", lot, True
 
     # 2. Currency check (CDS)
@@ -336,7 +340,11 @@ def resolve_segment_profile(
 
         lot = get_fno_lot_size(clean, expiry_date=expiry_date)
         if lot <= 1:
-            lot = STANDARD_LOT_SIZES.get(clean, 65)
+            from market.rule_schedule import effective_lot_size
+
+            lot = effective_lot_size(
+                clean, expiry_date=expiry_date, default_lot=STANDARD_LOT_SIZES.get(clean, 65)
+            )
         return "INDEX_DERIVATIVE", lot, True
 
     # 4. Stock F&O vs Cash Equity

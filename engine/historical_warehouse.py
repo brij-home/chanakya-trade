@@ -86,7 +86,9 @@ class HistoricalWarehouse:
 
     # ── Paths ────────────────────────────────────────────────────────────────
     def _interval_key(self, interval: str) -> str:
-        return str(interval).lower().replace("minute", "m")
+        from config.constants import normalize_bar_interval
+
+        return normalize_bar_interval(interval)
 
     def _legacy_path(self, symbol: str, interval: str) -> Path:
         """Legacy single-file location (read-only base for pre-segment data)."""

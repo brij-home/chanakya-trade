@@ -17,13 +17,11 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from datetime import datetime, time as dt_time
+from datetime import datetime
 from typing import Any, Optional, Sequence
 
 from config.constants import BSE_INDEX_OPTION_ROOTS, IST
 from config.discovery_policy import allows_context_symbol, get_discovery_policy
-from market.calendar import is_trading_day
-from market.rule_schedule import derivative_close
 
 logger = logging.getLogger("engine.option_chain_archiver")
 
@@ -47,14 +45,9 @@ def reset_all() -> None:
 
 
 def _is_active_derivative_session(now_dt: datetime) -> bool:
-    if now_dt.tzinfo is None:
-        now_dt = now_dt.replace(tzinfo=IST)
-    else:
-        now_dt = now_dt.astimezone(IST)
-    if not is_trading_day(now_dt.date(), exchange="NSE"):
-        return False
-    cur_t = now_dt.time()
-    return dt_time(9, 15) <= cur_t <= derivative_close(now_dt.date())
+    from market.session_guards import is_active_derivative_session
+
+    return is_active_derivative_session(now_dt)
 
 
 def archive_active_index_option_chains(
@@ -119,7 +112,7 @@ def archive_active_index_option_chains(
         if not allows_context_symbol(f"{exch_pref}:{sym}") and policy.fno_only:
             continue
         try:
-            chain = get_options_chain(sym, max_strikes=14)
+            chain = get_options_chain(sym, strikecount=14)
             if not chain:
                 captured[sym] = 0
                 continue

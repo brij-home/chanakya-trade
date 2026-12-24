@@ -415,6 +415,7 @@ class RiskLimits:
         hard_caps: bool = False,
         extra_daily_trades: int = 0,
         record_breach: bool = True,
+        setup_tier: Optional[str] = None,
     ) -> RiskPreflightResult:
         """
         Evaluate an order against risk rules and non-overridable hard circuit breakers.
@@ -534,18 +535,27 @@ class RiskLimits:
                 "Step away for a 15-minute breather or reduce position size to 0.5% capital."
             )
 
-        # 3. Max Daily Trades
+        # 3. Max Daily Trades (explicit A+ setups are NEVER capped by daily trade count;
+        # capital/loss/drawdown/notional/kill-switch protections remain strictly enforced).
+        _tier_u = str(setup_tier or "").upper().strip()
+        is_a_plus_setup = _tier_u in ("A+", "A_PLUS", "A-PLUS", "APEX")
         trades = self._trades_today(account_id=account_id, mode=mode) + max(
             0, int(extra_daily_trades or 0)
         )
         if trades >= self.max_daily_trades:
-            flags.append("MAX_DAILY_TRADES")
-            disclaimers.append(
-                f"Overtrading alert: {trades} trades executed today (limit: {self.max_daily_trades}). High frequency increases brokerage drag."
-            )
-            recs.append("Wait for A+ high-conviction setups only.")
-            if strict_hard:
-                non_overridable.append("MAX_DAILY_TRADES")
+            if is_a_plus_setup:
+                recs.append(
+                    f"A+ setup exempt from MAX_DAILY_TRADES count ({trades}/{self.max_daily_trades}); "
+                    "daily loss, drawdown, notional, and kill-switch gates remain strictly active."
+                )
+            else:
+                flags.append("MAX_DAILY_TRADES")
+                disclaimers.append(
+                    f"Overtrading alert: {trades} trades executed today (limit: {self.max_daily_trades}). High frequency increases brokerage drag."
+                )
+                recs.append("Wait for A+ high-conviction setups only.")
+                if strict_hard:
+                    non_overridable.append("MAX_DAILY_TRADES")
 
         # 4. Max Trades per Symbol
         sym_trades = self._trades_today_for_symbol(sym, account_id=account_id, mode=mode)
@@ -676,6 +686,7 @@ class RiskLimits:
         hard_caps: bool = False,
         extra_daily_trades: int = 0,
         record_breach: bool = True,
+        setup_tier: Optional[str] = None,
     ) -> RiskPreflightResult:
         """
         Validate an order against hard caps and advisory rules.

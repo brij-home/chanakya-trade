@@ -98,6 +98,7 @@ EXECUTION_OMS_TOOLS: set[str] = {
     "get_holdings",
     "get_orders",
     "get_fyers_smart_orders",
+    "get_fyers_tx_audit",
     "get_deployment_qualification",
     "build_defined_risk_spread",
     "analyze_order_book",

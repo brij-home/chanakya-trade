@@ -1306,6 +1306,24 @@ MANIFEST: dict = {
             "output_description": "Filtered list of Fyers Smart Orders.",
         },
         {
+            "name": "fyers_tx_audit",
+            "path": "/skills/fyers_tx_audit",
+            "method": "POST",
+            "description": "Read-only Fyers Prime TX_AUX historical order and trade execution audit lookup (zero mutations).",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "from_date": {"type": "string", "default": ""},
+                    "to_date": {"type": "string", "default": ""},
+                    "symbol": {"type": "string", "default": ""},
+                    "page_no": {"type": "integer", "default": 1},
+                    "page_size": {"type": "integer", "default": 100},
+                },
+                "required": [],
+            },
+            "output_description": "Read-only Fyers historical order and trade audit records.",
+        },
+        {
             "name": "iv_surface",
             "path": "/skills/iv_surface",
             "method": "POST",

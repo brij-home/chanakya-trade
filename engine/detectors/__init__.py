@@ -41,6 +41,10 @@ from engine.detectors.initial_balance import detect_initial_balance_setups
 from engine.detectors.liquidity_inversion import detect_liquidity_inversion
 from engine.detectors.breakout_retest import detect_breakout_retest_setups
 from engine.detectors.institutional_reversal import detect_institutional_reversals
+from engine.detectors.tournament_winners import (
+    detect_game_theory_trap_fade,
+    detect_vwap_pullback,
+)
 from engine.detectors.chart_pattern_detector import detect_chart_pattern_setups
 from engine.detectors.strat_scalper import detect_strat_scalp_setups
 from engine.detectors.darvas_box import detect_darvas_box_setups, DarvasBoxDetector
@@ -106,6 +110,8 @@ __all__ = [
     "detect_liquidity_inversion",
     "detect_breakout_retest_setups",
     "detect_institutional_reversals",
+    "detect_vwap_pullback",
+    "detect_game_theory_trap_fade",
     "detect_chart_pattern_setups",
     "detect_strat_scalp_setups",
     "detect_darvas_box_setups",

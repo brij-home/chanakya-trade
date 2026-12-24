@@ -335,11 +335,36 @@ def _evaluate_s2_pm_pullback_credit(
     if eff_iv is not None and rv20 is not None:
         vrp_trace = round(eff_iv - float(rv20), 4)
     if eff_iv is None or rv20 is None or eff_iv <= float(rv20):
+        from alpha.vrp import recommend_vrp_vehicle
+
+        vrp_adv = recommend_vrp_vehicle(
+            vrp_trace,
+            is_monthly_only=(clean_sym not in ("NIFTY", "SENSEX")),
+        )
+        debit_twin_tag = (
+            "|SHADOW_TWIN:S2_PM_PB_DR" if vrp_adv.get("bias") == "DEBIT_OR_CONVEX_FAVORED" else ""
+        )
         _trace_s2(
-            f"VRP_NON_POSITIVE:{vrp_trace:.2f}"
+            f"VRP_NON_POSITIVE:{vrp_trace:.2f}{debit_twin_tag}"
             if vrp_trace is not None
             else f"VRP_UNAVAILABLE:iv={eff_iv},rv20={rv20}"
         )
+        if vrp_adv.get("bias") == "DEBIT_OR_CONVEX_FAVORED" and exp_date_str:
+            from engine.detectors.s2_debit_twin import evaluate_s2_pm_pb_dr_shadow
+
+            return evaluate_s2_pm_pb_dr_shadow(
+                clean_sym=clean_sym,
+                spot=spot,
+                df_today=df_today,
+                ib_data=ib_data,
+                chain_list=chain_list,
+                eff_iv=eff_iv,
+                rv20=rv20,
+                dte_val=int(dte_val),
+                exp_date_str=exp_date_str,
+                now_dt=now_dt,
+                slot=slot,
+            )
         return None
 
     col_o = "open" if "open" in df_today.columns else "Open"
@@ -409,7 +434,7 @@ def _evaluate_s2_pm_pullback_credit(
         verify_spread_l2_quotes,
     )
 
-    lot_sz = max(1, int(get_lot_size(clean_sym) or 1))
+    lot_sz = max(1, int(get_lot_size(clean_sym, expiry_date=exp_date_str) or 1))
     num_lots = 3
     spread = None
     credit_tot = 0.0

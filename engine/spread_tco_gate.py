@@ -14,6 +14,7 @@ from config.constants import IST
 from config.quant_policy import (
     MIN_SPREAD_SHORT_LEG_PREMIUM,
     get_min_spread_credit_to_tco_ratio,
+    get_min_spread_long_wing_premium,
 )
 from engine.charges import calculate_transaction_charges
 from market.instruments import round_to_tick
@@ -76,20 +77,33 @@ def evaluate_credit_spread_tco_gate(
     broker_plan: str = "PRIME",
     min_ratio: Optional[float] = None,
     min_short_prem: float = MIN_SPREAD_SHORT_LEG_PREMIUM,
+    min_long_prem: Optional[float] = None,
     short_leg_labels: Optional[Sequence[str]] = None,
 ) -> tuple[bool, Optional[str], float, float]:
     """Return ``(passed, skip_reason_or_none, est_rt_tco_inr, credit_to_tco_ratio)``."""
     eff_ratio = float(get_min_spread_credit_to_tco_ratio() if min_ratio is None else min_ratio)
+    eff_long_floor = float(
+        get_min_spread_long_wing_premium() if min_long_prem is None else min_long_prem
+    )
     for idx, (raw_px, _qty, raw_side) in enumerate(legs):
-        if str(raw_side).upper() == "SELL" and float(raw_px) < float(min_short_prem):
-            lbl = (
-                str(short_leg_labels[idx])
-                if short_leg_labels is not None and idx < len(short_leg_labels)
-                else f"LEG{idx + 1}"
-            )
+        side_u = str(raw_side).upper()
+        px_f = float(raw_px)
+        lbl = (
+            str(short_leg_labels[idx])
+            if short_leg_labels is not None and idx < len(short_leg_labels)
+            else f"LEG{idx + 1}"
+        )
+        if side_u == "SELL" and px_f < float(min_short_prem):
             return (
                 False,
-                f"SHORT_LEG_BELOW_FLOOR:{lbl}@{float(raw_px):.2f}<{float(min_short_prem):.2f}",
+                f"SHORT_LEG_BELOW_FLOOR:{lbl}@{px_f:.2f}<{float(min_short_prem):.2f}",
+                0.0,
+                0.0,
+            )
+        if side_u == "BUY" and eff_long_floor > 0.0 and px_f < eff_long_floor:
+            return (
+                False,
+                f"LONG_WING_BELOW_FLOOR:{lbl}@{px_f:.2f}<{eff_long_floor:.2f}",
                 0.0,
                 0.0,
             )

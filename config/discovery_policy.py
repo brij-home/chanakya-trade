@@ -261,11 +261,9 @@ def _persist_profile(prof: str) -> None:
 
 
 def _is_testing_env() -> bool:
-    return bool(
-        os.environ.get("CHANAKYA_TESTING") == "1"
-        or os.environ.get("DEPLOY_MODE") == "test"
-        or "PYTEST_CURRENT_TEST" in os.environ
-    )
+    from config.env_flags import is_testing_env
+
+    return is_testing_env()
 
 
 def get_discovery_policy() -> DiscoveryPolicy:

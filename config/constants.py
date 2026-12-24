@@ -416,3 +416,87 @@ def is_legacy_brokers_enabled() -> bool:
         "yes",
         "on",
     )
+
+
+class BarInterval(StrEnum):
+    """Canonical OHLCV bar interval keys used across warehouses, replay, and history."""
+
+    S5 = "5s"
+    S10 = "10s"
+    S15 = "15s"
+    S30 = "30s"
+    S45 = "45s"
+    M1 = "1m"
+    M2 = "2m"
+    M3 = "3m"
+    M5 = "5m"
+    M10 = "10m"
+    M15 = "15m"
+    M20 = "20m"
+    M30 = "30m"
+    M60 = "60m"
+    DAY = "day"
+    WEEK = "week"
+
+
+EXCHANGE_TOKENS: frozenset[str] = frozenset(
+    {"nse", "bse", "nfo", "bfo", "mcx", "cds", "nse_cm", "nse_fo", "bse_fo"}
+)
+
+_BAR_INTERVAL_ALIASES: dict[str, str] = {
+    "minute": BarInterval.M1.value,
+    "1minute": BarInterval.M1.value,
+    "1m": BarInterval.M1.value,
+    "m": BarInterval.M1.value,
+    "2minute": BarInterval.M2.value,
+    "2m": BarInterval.M2.value,
+    "3minute": BarInterval.M3.value,
+    "3m": BarInterval.M3.value,
+    "5minute": BarInterval.M5.value,
+    "5m": BarInterval.M5.value,
+    "5": BarInterval.M5.value,
+    "10minute": BarInterval.M10.value,
+    "10m": BarInterval.M10.value,
+    "15minute": BarInterval.M15.value,
+    "15m": BarInterval.M15.value,
+    "20minute": BarInterval.M20.value,
+    "20m": BarInterval.M20.value,
+    "30minute": BarInterval.M30.value,
+    "30m": BarInterval.M30.value,
+    "60minute": BarInterval.M60.value,
+    "60m": BarInterval.M60.value,
+    "1h": BarInterval.M60.value,
+    "day": BarInterval.DAY.value,
+    "1d": BarInterval.DAY.value,
+    "d": BarInterval.DAY.value,
+    "week": BarInterval.WEEK.value,
+    "1w": BarInterval.WEEK.value,
+    "w": BarInterval.WEEK.value,
+    "5s": BarInterval.S5.value,
+    "5second": BarInterval.S5.value,
+    "5seconds": BarInterval.S5.value,
+    "10s": BarInterval.S10.value,
+    "10second": BarInterval.S10.value,
+    "10seconds": BarInterval.S10.value,
+    "15s": BarInterval.S15.value,
+    "15second": BarInterval.S15.value,
+    "15seconds": BarInterval.S15.value,
+    "30s": BarInterval.S30.value,
+    "30second": BarInterval.S30.value,
+    "30seconds": BarInterval.S30.value,
+    "45s": BarInterval.S45.value,
+    "45second": BarInterval.S45.value,
+    "45seconds": BarInterval.S45.value,
+}
+
+
+def normalize_bar_interval(interval: str) -> str:
+    """Normalize bar interval aliases to canonical BarInterval keys; reject exchange tokens."""
+    raw = str(interval or "").strip().lower()
+    if not raw or raw in EXCHANGE_TOKENS:
+        raise ValueError(
+            f"Invalid bar interval '{interval}' (exchange name or empty value rejected)"
+        )
+    if raw in _BAR_INTERVAL_ALIASES:
+        return _BAR_INTERVAL_ALIASES[raw]
+    return raw.replace("minute", "m")

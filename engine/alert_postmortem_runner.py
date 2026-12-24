@@ -218,9 +218,28 @@ def generate_session_scorecard(
         "who_trapped_counterparty": {},
     }
 
+    def _is_mock_token(val: Any) -> bool:
+        # Block persisted string mock artifacts (e.g. "<MagicMock ...>") without
+        # discarding unit-test MagicMock alert objects whose string fields are genuine.
+        return isinstance(val, str) and "MAGICMOCK" in val.upper()
+
+    all_r_vals: list[float] = []
+    win_r_vals: list[float] = []
+    loss_r_vals: list[float] = []
+    outlier_alerts: list[dict[str, Any]] = []
+    skipped_mock_alerts = 0
+
     for alert in today_alerts:
-        sym = getattr(alert, "contract_symbol", None) or getattr(alert, "symbol", "") or "UNKNOWN"
-        archetype = str(getattr(alert, "alert_type", "MOMENTUM") or "MOMENTUM").upper()
+        raw_id = getattr(alert, "alert_id", None)
+        raw_sym = (
+            getattr(alert, "contract_symbol", None) or getattr(alert, "symbol", "") or "UNKNOWN"
+        )
+        raw_arch = getattr(alert, "alert_type", "MOMENTUM") or "MOMENTUM"
+        if _is_mock_token(raw_id) or _is_mock_token(raw_sym) or _is_mock_token(raw_arch):
+            skipped_mock_alerts += 1
+            continue
+        sym = str(raw_sym)
+        archetype = str(raw_arch).upper()
         if archetype not in archetype_stats:
             archetype_stats[archetype] = {"total": 0, "wins": 0, "losses": 0, "net_r": 0.0}
 
@@ -328,6 +347,10 @@ def generate_session_scorecard(
 
         # Extract 5W Hierarchical Dimensions defensively across Level 2 structures
         why_dim, when_dim, where_dim, who_dim = extract_5w_dimensions(alert)
+        why_dim = "UNSPECIFIED_THESIS" if _is_mock_token(why_dim) else why_dim
+        when_dim = "UNSPECIFIED_WINDOW" if _is_mock_token(when_dim) else when_dim
+        where_dim = "UNSPECIFIED_ANCHOR" if _is_mock_token(where_dim) else where_dim
+        who_dim = "UNSPECIFIED_COUNTERPARTY" if _is_mock_token(who_dim) else who_dim
 
         dims_to_track = [
             ("why_alpha_thesis", why_dim),
@@ -356,6 +379,12 @@ def generate_session_scorecard(
         elif t1_reached or r_val > 0.3:
             wins += 1
             pos_r_sum += max(0.0, r_val)
+            all_r_vals.append(r_val)
+            win_r_vals.append(r_val)
+            if abs(r_val) >= 5.0:
+                outlier_alerts.append(
+                    {"symbol": sym, "archetype": archetype, "r_multiple": round(r_val, 2)}
+                )
             stat["wins"] += 1
             stat["net_r"] = round(stat["net_r"] + r_val, 2)
             if r_val > best_trade_r:
@@ -379,6 +408,12 @@ def generate_session_scorecard(
         elif is_inv or r_val < -0.3:
             losses += 1
             neg_r_sum += abs(min(0.0, r_val))
+            all_r_vals.append(r_val)
+            loss_r_vals.append(r_val)
+            if abs(r_val) >= 5.0:
+                outlier_alerts.append(
+                    {"symbol": sym, "archetype": archetype, "r_multiple": round(r_val, 2)}
+                )
             stat["losses"] += 1
             stat["net_r"] = round(stat["net_r"] + r_val, 2)
 
@@ -541,9 +576,23 @@ def generate_session_scorecard(
     except Exception as exc_ops:
         logger.debug(f"[AlertPostMortem] Ops telemetry snapshot skipped: {exc_ops}")
 
+    # Robust / outlier-transparent summary metrics (prevents single +56R print distortion)
+    sorted_r = sorted(all_r_vals)
+    n_closed_r = len(sorted_r)
+    if n_closed_r == 0:
+        median_r = 0.0
+    elif n_closed_r % 2 == 1:
+        median_r = round(sorted_r[n_closed_r // 2], 2)
+    else:
+        median_r = round(0.5 * (sorted_r[n_closed_r // 2 - 1] + sorted_r[n_closed_r // 2]), 2)
+    winsorized_net_r = round(sum(max(-2.0, min(5.0, x)) for x in all_r_vals), 2)
+    avg_win_r = round(sum(win_r_vals) / len(win_r_vals), 2) if win_r_vals else 0.0
+    avg_loss_r = round(sum(loss_r_vals) / len(loss_r_vals), 2) if loss_r_vals else 0.0
+    expectancy_r = round(net_r / n_closed_r, 3) if n_closed_r > 0 else 0.0
+
     return {
         "session_date": session_date,
-        "total_alerts": len(today_alerts),
+        "total_alerts": len(today_alerts) - skipped_mock_alerts,
         "wins": wins,
         "losses": losses,
         "unfulfilled": unfulfilled,
@@ -551,6 +600,15 @@ def generate_session_scorecard(
         "win_rate_pct": win_rate,
         "profit_factor": profit_factor,
         "net_realized_r": net_r,
+        "winsorized_net_r": winsorized_net_r,
+        "median_r": median_r,
+        "avg_win_r": avg_win_r,
+        "avg_loss_r": avg_loss_r,
+        "expectancy_r": expectancy_r,
+        "outlier_count_ge_5r": len(outlier_alerts),
+        "outlier_alerts": outlier_alerts[:10],
+        "skipped_mock_alerts": skipped_mock_alerts,
+        "r_provenance": "ALERT_FORWARD_PATH_ESTIMATE_NOT_VERIFIED_FILLS",
         "gross_gain_r": round(pos_r_sum, 2),
         "gross_loss_r": round(neg_r_sum, 2),
         "best_trade": best_trade,
@@ -1267,10 +1325,29 @@ def run_eod_alert_postmortems(
 
             direction = str(getattr(alert, "direction", "BULLISH")).upper()
             risk = abs(entry_p - sl_p)
-            realized_r = round(
+            mark_r = round(
                 ((cur_p - entry_p) if is_long else (entry_p - cur_p)) / max(0.01, risk),
                 2,
             )
+            # Align winning/runner terminal exits with recorded milestone/runner r_multiple
+            # instead of overwriting a +3.07R runner exit with a stale EOD option decay quote.
+            # Never clamp invalidated stop-outs: preserve observed loss slippage!
+            _stage_ep = str(getattr(alert, "stage", "") or "").upper()
+            _tstat_ep = str(getattr(alert, "target_status", "") or "").upper()
+            _recorded_r = getattr(alert, "r_multiple", None)
+            _is_terminal_win_exit = (not is_inv) and (
+                _stage_ep in WINNING_STAGES
+                or _tstat_ep
+                in ("RUNNER_CLOSED", "T1_ACHIEVED", "T2_ACHIEVED", "TARGET_ACHIEVED", "COMPLETED")
+            )
+            realized_r = mark_r
+            if _is_terminal_win_exit and _recorded_r is not None:
+                try:
+                    _rec_rf = float(_recorded_r)
+                    if -10.0 <= _rec_rf <= 10.0 and _rec_rf != 0.0:
+                        realized_r = round(_rec_rf, 2)
+                except (TypeError, ValueError):
+                    realized_r = mark_r
 
             milestones = getattr(alert, "achieved_milestones", []) or []
             t1_reached = any("T1" in str(m) for m in milestones) or any(
@@ -1330,28 +1407,7 @@ def run_eod_alert_postmortems(
                         _raw_arch = _ib_arch
                 except Exception as exc_ib_arch:
                     logger.debug("[AlertPostMortem] IB archetype lookup skipped: %s", exc_ib_arch)
-            if (not _raw_arch or str(_raw_arch).upper() in ("", "UNKNOWN", "FORMING")) and dl:
-                try:
-                    _d_hi = float(getattr(dl, "day_high", 0.0) or getattr(dl, "high", 0.0) or 0.0)
-                    _d_lo = float(getattr(dl, "day_low", 0.0) or getattr(dl, "low", 0.0) or 0.0)
-                    _d_op = float(getattr(dl, "day_open", 0.0) or getattr(dl, "open", 0.0) or 0.0)
-                    _d_cl = float(
-                        getattr(dl, "day_close", 0.0) or getattr(dl, "close", 0.0) or cur_p
-                    )
-                    if _d_hi > _d_lo > 0 and _d_op > 0:
-                        _rng = _d_hi - _d_lo
-                        _body = abs(_d_cl - _d_op) / _rng
-                        _rng_pct = (_rng / _d_op) * 100.0
-                        if _body >= 0.65 and _rng_pct >= 0.9:
-                            _raw_arch = "TREND_DAY"
-                        elif _rng_pct >= 1.2:
-                            _raw_arch = "NORMAL_VARIATION_DAY"
-                        else:
-                            _raw_arch = "NORMAL_DAY"
-                except (TypeError, ValueError) as exc_dl_arch:
-                    logger.debug(
-                        "[AlertPostMortem] Daily-level archetype parse skipped: %s", exc_dl_arch
-                    )
+            # Never fabricate NORMAL_DAY/NORMAL_VARIATION_DAY from bare OHLC without IB evidence.
             day_arch = str(_raw_arch or "UNAVAILABLE").upper()
 
             _raw_vix_reg = getattr(alert, "regime", None) or _metrics_d.get("vix_regime")
@@ -1397,10 +1453,13 @@ def run_eod_alert_postmortems(
                 _t_start_raw = getattr(alert, "triggered_at", None) or getattr(
                     alert, "created_at", None
                 )
-                _t_end_raw = (
-                    getattr(alert, "closed_at", None)
-                    or getattr(alert, "invalidated_at", None)
-                    or getattr(alert, "updated_at", None)
+                _explicit_end_raw = getattr(alert, "closed_at", None) or getattr(
+                    alert, "invalidated_at", None
+                )
+                _t_end_raw = _explicit_end_raw or (
+                    getattr(alert, "updated_at", None)
+                    if (is_inv or _stage_ep in WINNING_STAGES)
+                    else None
                 )
                 if _t_start_raw and _t_end_raw:
                     try:
@@ -1413,7 +1472,9 @@ def run_eod_alert_postmortems(
                         if _dt_e.tzinfo is None:
                             _dt_e = _dt_e.replace(tzinfo=IST)
                         _diff_m = (_dt_e - _dt_s).total_seconds() / 60.0
-                        if 0.0 < _diff_m <= 480.0:
+                        # Only trust updated_at fallback when >= 1.0m elapsed (avoids 5s write-bump artifacts).
+                        _min_ok = 0.0 if _explicit_end_raw else 1.0
+                        if _min_ok <= _diff_m <= 480.0 and _diff_m > 0.0:
                             _hold_mins = round(_diff_m, 1)
                     except (TypeError, ValueError) as exc_hm:
                         logger.debug("[AlertPostMortem] Hold-minutes parse skipped: %s", exc_hm)

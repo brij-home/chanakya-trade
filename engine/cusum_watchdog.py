@@ -529,19 +529,20 @@ class CusumWatchdog:
             notional = arrival * qty
             slip_inr = float(row.get("slippage_inr") or 0.0)
             if notional > 0:
-                slip_bps = max(0.0, (slip_inr / notional) * 10_000.0)
+                if 0.0 < arrival < 15.0 and str(row.get("segment") or "").upper() == "OPTIONS":
+                    ref_q = max(1, qty)
+                    slip_bps = (
+                        max(0.0, slip_inr - 0.05 * ref_q) / max(notional, 15.0 * ref_q)
+                    ) * 10_000.0
+                else:
+                    slip_bps = max(0.0, (slip_inr / notional) * 10_000.0)
             else:
                 slip_bps = float(row.get("total_tco_bps") or 0.0)
-            # Route slippage strictly to asset-class stream (GG4_INDEX vs NON_GG4_STOCK) + underlying.
-            # Never key CUSUM by expiring option contract symbols (causes orphan keys & <warmup blindness).
+            # Key by asset group + underlying (never expiring option contract symbols).
             import re as _re_cusum
 
             self.update(
-                grp,
-                STREAM_EXECUTION_SLIPPAGE_DRAG,
-                slip_bps,
-                record_id=rec_id,
-                _persist=False,
+                grp, STREAM_EXECUTION_SLIPPAGE_DRAG, slip_bps, record_id=rec_id, _persist=False
             )
             _is_option_contract = bool(
                 det and _re_cusum.search(r"\d{2}[A-Z0-9]{2,}\d+(?:CE|PE)$", det)

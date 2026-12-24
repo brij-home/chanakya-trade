@@ -184,6 +184,30 @@ def is_meta_artifact_skill_qualified(
     return True, "Meta artifact skill-qualified"
 
 
+def is_sleeve_meta_qualified(
+    artifact: Optional[LGBMPurgedMetaArtifact],
+    sleeve: str,
+    *,
+    min_bss_causal: float = 0.0,
+) -> tuple[bool, str]:
+    """Per-sleeve causal Brier-skill gate: bypass ML resizing on sleeves where BSS_causal < 0."""
+    slv_u = str(sleeve or "").upper().strip()
+    if artifact is None or artifact.status != "CALIBRATED":
+        return False, f"Meta artifact unavailable/uncalibrated for {slv_u or 'UNKNOWN'}"
+    sc = (artifact.sleeve_calibration or {}).get(slv_u)
+    if not isinstance(sc, dict):
+        return False, f"No per-sleeve OOS calibration entry for {slv_u}"
+    bss_c = sc.get("brier_skill_score_causal")
+    if bss_c is None or not math.isfinite(float(bss_c)):
+        return False, f"Missing causal BSS for {slv_u}"
+    if float(bss_c) < float(min_bss_causal):
+        return (
+            False,
+            f"Sleeve {slv_u} causal BSS {float(bss_c):+.4f} < {min_bss_causal:+.4f}: bypass ML resizing",
+        )
+    return True, f"Sleeve {slv_u} causal BSS {float(bss_c):+.4f} qualified"
+
+
 @dataclass(frozen=True)
 class LGBMScoreResult:
     status: str  # "CALIBRATED" | "UNCALIBRATED"
@@ -243,6 +267,24 @@ def score_sleeve_with_lgbm(
     if artifact._means is not None:
         vec = np.where(np.isfinite(vec), vec, artifact._means)
     sv_name = str(sleeve or _extract_sleeve_name(features)).upper().strip() or "GLOBAL"
+    # Wire per-sleeve causal BSS gate: if a sleeve has a persisted OOS calibration entry with
+    # negative causal Brier skill (e.g. S3/S4), bypass ML resizing rather than degrading sizing.
+    if sv_name in (artifact.sleeve_calibration or {}):
+        _slv_ok, _slv_why = is_sleeve_meta_qualified(artifact, sv_name)
+        if not _slv_ok:
+            return LGBMScoreResult(
+                status="CALIBRATED",
+                calibrated_win_probability=None,
+                expected_net_r=None,
+                cost_r=0.0,
+                half_kelly_fraction=0.0,
+                recommended_lots=max(0, int(budget_lots)),
+                cost_gate_passed=True,
+                oos_brier_lgbm=artifact.oos_brier_lgbm,
+                beats_baseline=artifact.beats_baseline,
+                reason=f"ML_RESIZING_BYPASSED: {_slv_why}",
+                abstain_recommended=False,
+            )
     if isinstance(artifact._calibrator, dict) and (
         artifact._calibrator.get("kind") == "stratified_platt_shrinkage_v1"
     ):

@@ -160,6 +160,22 @@ S2_SL_CREDIT_MULT: float = 0.70
 # brokerage + Apr-2026 STT + tick spread consumes >12.5% of gross credit (credit / TCO < 8x).
 MIN_SPREAD_CREDIT_TO_TCO_RATIO: float = 8.0
 MIN_SPREAD_SHORT_LEG_PREMIUM: float = 5.0
+MIN_SPREAD_LONG_WING_PREMIUM: float = 2.0
+
+
+def get_min_spread_long_wing_premium() -> float:
+    """Return minimum acceptable protective BUY-wing premium (INR) to block dust-wing brokerage drag."""
+    import os
+
+    raw = os.environ.get("GG4_MIN_LONG_WING_PREMIUM", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val >= 0.0:
+                return val
+        except ValueError:
+            pass
+    return MIN_SPREAD_LONG_WING_PREMIUM
 
 
 def get_min_spread_credit_to_tco_ratio() -> float:

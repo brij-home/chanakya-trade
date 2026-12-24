@@ -752,9 +752,21 @@ class FyersTbtManager:
                             for w in self._workers
                             if getattr(w, "connected", False)
                             and getattr(w, "subscribed", None)
-                            and float(getattr(w, "last_packet_at", 0.0) or 0.0) > 0
-                            and (now_wd - float(getattr(w, "last_packet_at", 0.0) or 0.0))
-                            > per_worker_limit
+                            and (
+                                (
+                                    float(getattr(w, "last_packet_at", 0.0) or 0.0) > 0
+                                    and (now_wd - float(getattr(w, "last_packet_at", 0.0) or 0.0))
+                                    > per_worker_limit
+                                )
+                                or (
+                                    float(getattr(w, "last_packet_at", 0.0) or 0.0) <= 0.0
+                                    and float(getattr(w, "last_connected_at", 0.0) or 0.0) > 0
+                                    and (
+                                        now_wd - float(getattr(w, "last_connected_at", 0.0) or 0.0)
+                                    )
+                                    > per_worker_limit
+                                )
+                            )
                         ]
                         if silence_duration > self._silence_watchdog_threshold or stale_workers:
                             connected_workers = [
@@ -1199,10 +1211,9 @@ class FyersTbtManager:
                 if b_list or a_list:
                     get_depth_book(clean_sym or symbol, max_depth=50).batch_update(b_list, a_list)
                     # Throttled archival of live 50-depth top-of-book & microstate to TickWarehouse
-                    if (
-                        os.environ.get("CHANAKYA_TESTING") != "1"
-                        and "PYTEST_CURRENT_TEST" not in os.environ
-                    ):
+                    from market.session_guards import should_persist_tick as _tbt_should_persist
+
+                    if _tbt_should_persist(symbol):
                         now_arch = time.time()
                         last_arch = getattr(self, "_tbt_archive_ts", None)
                         if last_arch is None:
@@ -2163,6 +2174,50 @@ class FyersTbtManager:
         self._last_sector_scouts_refresh = now
         return [s for s in self._sector_scouts if s not in self._evicted_cooldowns]
 
+    def _get_default_tbt_index_option_fill(self) -> list[str]:
+        """Non-blocking RAM-only fill of paired NSE NIFTY/BANKNIFTY ATM+/-1 CE/PE for spare TBT slots.
+
+        Strictly NSE/NFO only (never BSE SENSEX/BANKEX, never FINNIFTY, never equities).
+        Uses fresh WS spot quotes only (zero REST calls under _slots_lock).
+        """
+        if self._current_session != "EQUITY_NFO" or os.environ.get("PYTEST_CURRENT_TEST"):
+            return []
+        now_m = time.monotonic()
+        cached = getattr(self, "_idx_opt_fill_cache", None)
+        if isinstance(cached, tuple) and len(cached) == 2 and (now_m - float(cached[0])) < 30.0:
+            return list(cached[1])
+        filled: list[str] = []
+        try:
+            from config.constants import IST as _IST_TBT
+            from market.contract_selection import (
+                fresh_underlying_price,
+                get_subscription_option_grid,
+            )
+            from market.quotes import get_quote
+
+            now_dt = datetime.now(_IST_TBT)
+            roots = [("NIFTY", "NSE:NIFTY50-INDEX"), ("BANKNIFTY", "NSE:NIFTYBANK-INDEX")]
+            for und, spot_sym in roots:
+                q_map = get_quote([spot_sym], ws_only=True, auto_subscribe=False) or {}
+                q_obj = q_map.get(spot_sym) or q_map.get(und)
+                spot = fresh_underlying_price(q_obj, as_of=now_dt, max_age_seconds=120.0)
+                if spot is None:
+                    continue
+                for opt_sym in get_subscription_option_grid(
+                    und, strikes_per_side=1, max_expiries=1, as_of=now_dt, spot=spot
+                ):
+                    if (
+                        opt_sym
+                        and opt_sym.startswith("NSE:")
+                        and opt_sym not in filled
+                        and is_tbt_eligible_symbol(opt_sym)
+                    ):
+                        filled.append(opt_sym)
+        except Exception as exc_fill:
+            logger.debug(f"[TbtManager] Spare index option TBT fill skipped: {exc_fill}")
+        self._idx_opt_fill_cache = (now_m, filled)
+        return list(filled)
+
     def compute_desired_subscriptions(
         self, fill_sector_leaders: Optional[bool] = None
     ) -> list[str]:
@@ -2270,18 +2325,42 @@ class FyersTbtManager:
                 if fill_sector_leaders is None
                 else fill_sector_leaders
             )
-            if remaining_for_sector > 0 and fill_sector and not _get_tbt_policy().index_gg4_desk:
-                sector_candidates = self._get_cached_sector_scouts()
-                for s in sector_candidates:
-                    if len(desired) >= MAX_TBT_SYMBOLS:
-                        break
-                    if (
-                        s
-                        and s not in desired
-                        and s not in self._evicted_cooldowns
-                        and is_tbt_eligible_symbol(s)
-                    ):
-                        desired.append(s)
+            if remaining_for_sector > 0 and fill_sector:
+                if _get_tbt_policy().index_gg4_desk:
+                    idx_opt_fill = self._get_default_tbt_index_option_fill()
+                    for s in idx_opt_fill:
+                        if len(desired) >= MAX_TBT_SYMBOLS:
+                            break
+                        if (
+                            s
+                            and s not in desired
+                            and s not in self._evicted_cooldowns
+                            and is_tbt_eligible_symbol(s)
+                        ):
+                            desired.append(s)
+                else:
+                    sector_candidates = self._get_cached_sector_scouts()
+                    for s in sector_candidates:
+                        if len(desired) >= MAX_TBT_SYMBOLS:
+                            break
+                        if (
+                            s
+                            and s not in desired
+                            and s not in self._evicted_cooldowns
+                            and is_tbt_eligible_symbol(s)
+                        ):
+                            desired.append(s)
+                    if len(desired) < MAX_TBT_SYMBOLS:
+                        for s in self._get_default_tbt_index_option_fill():
+                            if len(desired) >= MAX_TBT_SYMBOLS:
+                                break
+                            if (
+                                s
+                                and s not in desired
+                                and s not in self._evicted_cooldowns
+                                and is_tbt_eligible_symbol(s)
+                            ):
+                                desired.append(s)
 
             return desired[:MAX_TBT_SYMBOLS]
 

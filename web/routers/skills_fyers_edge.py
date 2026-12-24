@@ -116,6 +116,23 @@ async def skill_fyers_smart_orders(req: Optional[dict[str, Any]] = None):
     return {"status": "unavailable", "data": {"status": "UNAVAILABLE", "orders": []}}
 
 
+@router.post("/fyers_tx_audit")
+async def skill_fyers_tx_audit(req: Optional[dict[str, Any]] = None):
+    """Read-only Fyers Prime TX_AUX historical order & trade audit lookup (zero mutations)."""
+    from engine.fyers_tx_audit import fetch_fyers_tx_audit_snapshot
+
+    body = req or {}
+    res = await asyncio.to_thread(
+        fetch_fyers_tx_audit_snapshot,
+        from_date=str(body.get("from_date") or "").strip(),
+        to_date=str(body.get("to_date") or "").strip(),
+        symbol=str(body.get("symbol") or "").strip(),
+        page_no=max(1, int(body.get("page_no", 1))),
+        page_size=max(1, min(200, int(body.get("page_size", 100)))),
+    )
+    return {"status": res.get("status", "UNAVAILABLE"), "data": res}
+
+
 @router.post("/iv_surface")
 async def skill_iv_surface(req: Optional[dict[str, Any]] = None):
     """As-of option IV surface & VRP strategy envelope from TickWarehouse snapshots."""

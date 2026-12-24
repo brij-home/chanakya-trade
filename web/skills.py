@@ -467,6 +467,7 @@ from web.routers.skills_fyers_edge import (
     skill_fyers_focus_shortlist as skill_fyers_focus_shortlist,
     skill_fyers_killswitch_status as skill_fyers_killswitch_status,
     skill_fyers_smart_orders as skill_fyers_smart_orders,
+    skill_fyers_tx_audit as skill_fyers_tx_audit,
     skill_fyers_telemetry as skill_fyers_telemetry,
     skill_iv_surface as skill_iv_surface,
 )

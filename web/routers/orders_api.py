@@ -109,6 +109,7 @@ class RiskPreflightRequest(BaseModel):
     price: float = 0.0
     current_position: Optional[dict] = None
     allow_override: bool = False
+    setup_tier: Optional[str] = None
 
 
 class ReconciliationBaselineRequest(BaseModel):
@@ -369,6 +370,7 @@ async def api_risk_preflight(req: RiskPreflightRequest):
         price=max(0.0, req.price),
         current_position=req.current_position,
         allow_override=req.allow_override,
+        setup_tier=req.setup_tier,
     )
     return JSONResponse(res.to_dict())
 

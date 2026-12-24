@@ -390,11 +390,29 @@ def evaluate_alert_invalidation(
                             and drawdown_pct <= 4.0
                             and elapsed_sec < 4500
                         )
-                        if (is_dead_fade or elapsed_sec >= 2700) and not is_morning_healthy_coil:
+                        from engine.synthetic_sl import extract_dte as _extract_dte_stag
+
+                        _dte_stag = _extract_dte_stag(alert)
+                        _hz_stag = str(getattr(alert, "time_horizon", "") or "").upper().strip()
+                        _is_non_0dte_intact = (
+                            (_dte_stag is not None and _dte_stag >= 1)
+                            and drawdown_pct <= 3.0
+                            and elapsed_sec < 5400
+                            and not is_dead_fade
+                            and (
+                                _hz_stag in ("SWING", "POSITIONAL")
+                                or (rvol is not None and rvol >= 1.15)
+                            )
+                        )
+                        if (
+                            (is_dead_fade or elapsed_sec >= 2700)
+                            and not is_morning_healthy_coil
+                            and not _is_non_0dte_intact
+                        ):
                             is_afternoon_decay = (
                                 now_ist.hour >= 13
                                 or elapsed_sec >= 3600
-                                or rvol < 0.90
+                                or (rvol is not None and rvol < 0.90)
                                 or is_dead_fade
                             )
                             if is_afternoon_decay:

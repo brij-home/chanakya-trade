@@ -50,6 +50,7 @@ class DataSyncScheduler:
         self._last_fno_ban_sync_date: Optional[str] = None
         self._last_eod_fno_ban_sync_date: Optional[str] = None
         self._last_participant_oi_sync_date: Optional[str] = None
+        self._last_udiff_sync_date: Optional[str] = None
         self._last_offpeak_fno_sync_date: Optional[str] = None
         self._last_matrix_warmup_date: Optional[str] = None
         self._last_events_sync_date: Optional[str] = None
@@ -70,6 +71,7 @@ class DataSyncScheduler:
                 "last_fno_ban_sync_date": self._last_fno_ban_sync_date,
                 "last_eod_fno_ban_sync_date": self._last_eod_fno_ban_sync_date,
                 "last_participant_oi_sync_date": self._last_participant_oi_sync_date,
+                "last_udiff_sync_date": self._last_udiff_sync_date,
                 "last_matrix_warmup_date": self._last_matrix_warmup_date,
                 "last_events_sync_date": self._last_events_sync_date,
                 "last_tick_compact_date": self._last_tick_compact_date,
@@ -270,6 +272,37 @@ class DataSyncScheduler:
             "market_bias": getattr(summary, "market_bias", "NEUTRAL"),
         }
 
+    def sync_daily_udiff_bhavcopy(self, force: bool = False) -> Dict[str, Any]:
+        """Synchronize official free NSE/BSE UDiFF CM & FO bhavcopies into the Parquet lake."""
+        from data.exchange_udiff_sync import ExchangeUDiFFSync
+        from market.calendar import is_trading_day
+
+        now_ist = datetime.now(IST)
+        today_str = now_ist.strftime("%Y-%m-%d")
+        if not force and not is_trading_day(now_ist.date(), exchange="NSE"):
+            return {"status": "SKIPPED", "reason": f"{today_str} is not an NSE trading day"}
+
+        try:
+            res = ExchangeUDiFFSync().sync_all(today_str)
+            ok_count = sum(1 for v in (res or {}).values() if getattr(v, "status", "") == "OK")
+            if ok_count > 0:
+                with self._lock:
+                    self._last_udiff_sync_date = today_str
+            return {
+                "status": "SUCCESS"
+                if ok_count == len(res or {}) and ok_count > 0
+                else ("PARTIAL" if ok_count > 0 else "UNAVAILABLE"),
+                "session_date": today_str,
+                "segments_ok": ok_count,
+                "segments_total": len(res or {}),
+                "total_rows": sum(
+                    int(getattr(v, "rows_written", 0) or 0) for v in (res or {}).values()
+                ),
+            }
+        except Exception as exc:
+            logger.warning(f"[DataSync] UDiFF bhavcopy sync failed: {exc}")
+            return {"status": "ERROR", "session_date": today_str, "error": str(exc)[:180]}
+
     # ── 1. Daily EOD Bar Sync ────────────────────────────────────────
 
     def sync_daily_eod(self, force: bool = False, universe: str = "NIFTY500") -> Dict[str, Any]:
@@ -299,18 +332,24 @@ class DataSyncScheduler:
             self._is_syncing = True
 
         try:
-            # 1. Resolve symbols from universe
-            symbols = self._resolve_universe_symbols(universe)
+            # 1. Resolve symbols from universe (always include canonical 10y benchmark indices & INDIAVIX)
+            symbols = list(self._resolve_universe_symbols(universe) or [])
             if not symbols:
                 symbols = [
-                    "NIFTY 50",
-                    "NIFTY BANK",
+                    "NIFTY",
+                    "BANKNIFTY",
+                    "SENSEX",
+                    "INDIAVIX",
                     "RELIANCE",
                     "TCS",
                     "HDFCBANK",
                     "INFY",
                     "ICICIBANK",
                 ]
+            else:
+                for _must in ("NIFTY", "BANKNIFTY", "SENSEX", "INDIAVIX"):
+                    if _must not in symbols:
+                        symbols.append(_must)
 
             # 2. Delta-sync EOD bars
             res = sync_universe_eod(symbols, force=force, exchange="NSE")
@@ -660,10 +699,24 @@ class DataSyncScheduler:
         now_ist = datetime.now(IST)
         today_str = now_ist.strftime("%Y-%m-%d")
 
-        # Check -1: Daily Morning Broker Token Refresh (Runs between 06:15 and 07:30 IST on trading days)
-        if 6 <= now_ist.hour < 8:
-            if now_ist.weekday() < 5 and self._last_token_refresh_date != today_str:
-                await asyncio.to_thread(self.sync_broker_tokens)
+        # Check -1: Daily Morning Broker Token Refresh (post-06:35 IST after Fyers 06:30 reset)
+        if ((now_ist.hour == 6 and now_ist.minute >= 35) or now_ist.hour == 7) and (
+            now_ist.weekday() < 5 and self._last_token_refresh_date != today_str
+        ):
+            await asyncio.to_thread(self.sync_broker_tokens)
+
+        # Check -0.5: Pre-open Fyers Prime auth watchdog (06:35-09:14 IST, Telegram alert once at >=08:45 IST)
+        if now_ist.weekday() < 5 and (
+            (now_ist.hour == 6 and now_ist.minute >= 35)
+            or now_ist.hour in (7, 8)
+            or (now_ist.hour == 9 and now_ist.minute < 15)
+        ):
+            try:
+                from engine.fyers_preopen_watchdog import check_preopen_fyers_auth
+
+                await asyncio.to_thread(check_preopen_fyers_auth, now_dt=now_ist)
+            except Exception as exc_pw:
+                logger.debug(f"[DataSync] Pre-open Fyers auth watchdog note: {exc_pw}")
 
         # Check 0: Pre-Market Priming & Trading Hours Level Integrity (Weekdays)
         # If pre-market (08:30+) or active trading hours (up to derivative_close), ensure today's levels & F&O ban list are fresh
@@ -734,8 +787,9 @@ class DataSyncScheduler:
             if self._last_eod_sync_date != today_str:
                 await asyncio.to_thread(self.sync_daily_eod)
 
-        # Check 1c: Evening/Night TickWarehouse Compaction Sweep (handles restarts outside 16-19 IST)
-        if now_ist.hour >= 16 and self._last_tick_compact_date != today_str:
+        # Check 1c: Evening/Night TickWarehouse Compaction Sweep (re-checks per 3h slot to absorb late writes)
+        _compact_slot = f"{today_str}:{now_ist.hour // 3}"
+        if now_ist.hour >= 16 and self._last_tick_compact_date != _compact_slot:
 
             def _compact_ticks() -> None:
                 from engine.tick_warehouse import get_tick_warehouse
@@ -750,9 +804,9 @@ class DataSyncScheduler:
                 except Exception as e_hw:
                     logger.debug(f"[DataSync] HistoricalWarehouse compaction note: {e_hw}")
                 with self._lock:
-                    self._last_tick_compact_date = today_str
+                    self._last_tick_compact_date = _compact_slot
                 logger.info(
-                    f"[DataSync] Off-market TickWarehouse compaction sweep absorbed {compacted} segment(s)."
+                    f"[DataSync] Off-market TickWarehouse compaction sweep absorbed {compacted} segment(s) (slot={_compact_slot})."
                 )
 
             await asyncio.to_thread(_compact_ticks)
@@ -766,6 +820,8 @@ class DataSyncScheduler:
                         self._last_eod_fno_ban_sync_date = today_str
             if self._last_participant_oi_sync_date != today_str:
                 await asyncio.to_thread(self.sync_daily_participant_oi)
+            if self._last_udiff_sync_date != today_str:
+                await asyncio.to_thread(self.sync_daily_udiff_bhavcopy)
 
         # Check 1b: Off-Peak Fyers Prime F&O Intraday + Seconds + Expired Archive Backfill
         # Runs off-market (16:00-20:00 or 07:30-08:55 IST) so zero live-market DATA budget is impacted.

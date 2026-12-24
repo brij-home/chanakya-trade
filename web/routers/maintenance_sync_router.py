@@ -573,3 +573,12 @@ async def get_multibagger_analysis(symbol: str):
     clean_sym = canonical_symbol(symbol)
     report = await asyncio.to_thread(scan_multibagger_opportunity, clean_sym)
     return JSONResponse(report.to_dict())
+
+
+@router.get("/api/system/data-health", tags=["Observability", "Maintenance"])
+async def get_system_data_health_endpoint():
+    """Read-only 9-point DataHealthContract manifest auditing silent drift across stores."""
+    from engine.data_health_contract import evaluate_data_health_contract
+
+    manifest = await asyncio.to_thread(evaluate_data_health_contract)
+    return JSONResponse(manifest)
