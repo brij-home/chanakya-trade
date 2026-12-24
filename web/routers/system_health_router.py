@@ -771,18 +771,17 @@ async def get_system_regime():
 
 @router.get("/api/system/foundation-integrity", tags=["System"])
 async def get_foundation_integrity(request: Request) -> JSONResponse:
-    """Read-only Foundation Integrity Sentinel verdict across L1–L6 (30s cached, zero mutations)."""
-    from engine.foundation_integrity import run_foundation_integrity_audit
-    from market.single_flight_cache import BoundedTTLCache
+    """Read-only Foundation Integrity Sentinel verdict across L1-L6 (single-flight + SWR)."""
+    from web.services.health_summary_service import get_cached_foundation_integrity
 
-    cache = getattr(get_foundation_integrity, "_cache", None)
-    if cache is None:
-        cache = BoundedTTLCache(ttl_seconds=30.0, max_size=2, name="foundation_integrity_api")
-        get_foundation_integrity._cache = cache  # type: ignore[attr-defined]
     refresh = request.query_params.get("refresh") in ("1", "true")
-    cached = None if refresh else cache.get("latest")
-    if isinstance(cached, dict):
-        return JSONResponse(cached)
-    report = await asyncio.to_thread(run_foundation_integrity_audit)
-    cache.set("latest", report)
-    return JSONResponse(report)
+    return JSONResponse(await get_cached_foundation_integrity(refresh=refresh))
+
+
+@router.get("/api/system/status", tags=["System"])
+@router.get("/api/system/health-summary", tags=["System"])
+async def get_system_health_summary() -> JSONResponse:
+    """Compact (<2 KB) status & health summary (also serves /api/system/status)."""
+    from web.services.health_summary_service import build_health_summary_payload
+
+    return JSONResponse(await asyncio.to_thread(build_health_summary_payload))

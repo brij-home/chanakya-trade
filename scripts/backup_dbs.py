@@ -66,7 +66,30 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def run_backup(*, retain: int = 14) -> Path:
+def _prune_backups(backups_root: Path, *, retain: int, max_total_mb: int) -> int:
+    """Enforce snapshot-count AND total byte-budget retention (always keeps newest snapshot)."""
+    snaps = sorted([p for p in backups_root.glob("snap-*") if p.is_dir()], reverse=True)
+    removed = 0
+    keep_min = max(1, int(retain))
+    for old_snap in snaps[keep_min:]:
+        shutil.rmtree(old_snap, ignore_errors=True)
+        removed += 1
+
+    remaining = snaps[:keep_min]
+    if max_total_mb > 0 and len(remaining) > 1:
+        budget_bytes = int(max_total_mb) * 1024 * 1024
+        used_bytes = 0
+        for idx, snap in enumerate(remaining):
+            sz = sum(f.stat().st_size for f in snap.rglob("*") if f.is_file())
+            if idx == 0 or (used_bytes + sz) <= budget_bytes:
+                used_bytes += sz
+            else:
+                shutil.rmtree(snap, ignore_errors=True)
+                removed += 1
+    return removed
+
+
+def run_backup(*, retain: int = 7, max_total_mb: int = 500) -> Path:
     data_root = app_data_dir()
     backups_root = data_root / "backups"
     backups_root.mkdir(parents=True, exist_ok=True)
@@ -106,10 +129,10 @@ def run_backup(*, retain: int = 14) -> Path:
     manifest["databases"] = db_entries
     (dest_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
-    # Retention pruning (never prune below retain count)
-    snaps = sorted([p for p in backups_root.glob("snap-*") if p.is_dir()], reverse=True)
-    for old_snap in snaps[max(1, retain) :]:
-        shutil.rmtree(old_snap, ignore_errors=True)
+    # Retention pruning (count + byte budget; always keeps newest verified snapshot)
+    pruned = _prune_backups(backups_root, retain=retain, max_total_mb=max_total_mb)
+    if pruned:
+        print(f"Pruned {pruned} old backup snapshot(s) (retain={retain}, max_mb={max_total_mb})")
 
     print(f"Backed up {len(db_entries)} databases -> {dest_dir}")
     return dest_dir
@@ -206,7 +229,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="ChanakyaTrade online SQLite backup & DR tool")
     sub = parser.add_subparsers(dest="cmd", required=True)
     p_bak = sub.add_parser("backup")
-    p_bak.add_argument("--retain", type=int, default=14)
+    p_bak.add_argument("--retain", type=int, default=7)
+    p_bak.add_argument("--max-total-mb", type=int, default=500)
     p_ver = sub.add_parser("verify")
     p_ver.add_argument("backup_dir", type=Path)
     p_res = sub.add_parser("restore")
@@ -217,7 +241,7 @@ def main() -> None:
     p_drl.add_argument("backup_dir", type=Path, nargs="?", default=None)
     args = parser.parse_args()
     if args.cmd == "backup":
-        run_backup(retain=args.retain)
+        run_backup(retain=args.retain, max_total_mb=args.max_total_mb)
     elif args.cmd == "verify":
         verify_backup(args.backup_dir)
     elif args.cmd == "restore":

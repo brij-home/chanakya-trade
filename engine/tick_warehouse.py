@@ -291,7 +291,8 @@ class TickWarehouse:
     ) -> None:
         """Write a table durably: temp file -> fsync -> atomic rename."""
         target.parent.mkdir(parents=True, exist_ok=True)
-        temp = target.with_name(f"{target.name}.{os.getpid()}.{time.time_ns()}.tmp")
+        # Compact unique temp suffix avoids tripping Windows MAX_PATH (260) on nested partitions.
+        temp = target.with_name(f".{os.getpid()}.{time.time_ns() & 0xFFFFFFFF:x}.tmp")
         try:
             with open(temp, "wb") as fh:
                 pq.write_table(table, fh, compression=compression)

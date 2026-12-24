@@ -301,6 +301,7 @@ class RuntimeProfile:
     enable_windows_wakelock: bool
     pytest_workers: int
     overrides_active: tuple[str, ...] = ()
+    combined_rss_warn_mb: int = 2048
 
     @classmethod
     def detect(
@@ -348,6 +349,8 @@ class RuntimeProfile:
         lgbm_device_type = "cpu"
         ram_warn_pct = 85.0
         process_rss_warn_mb = int(round(_clamp(total_ram_mb * 0.25, 1024.0, 8192.0)))
+        # Combined Control + Compute ceiling avoids OOM/swap on laptops with browsers/Electron open.
+        combined_rss_warn_mb = int(round(_clamp(total_ram_mb * 0.18, 1024.0, 4096.0)))
         default_headless_ui = bool(is_headless_env or total_ram_gb < 12.0)
         enable_battery_watchdog = bool(has_battery)
         enable_windows_wakelock = bool(os_name == "Windows")
@@ -484,6 +487,7 @@ class RuntimeProfile:
             lgbm_device_type=lgbm_device_type,
             ram_warn_pct=ram_warn_pct,
             process_rss_warn_mb=process_rss_warn_mb,
+            combined_rss_warn_mb=combined_rss_warn_mb,
             default_headless_ui=default_headless_ui,
             enable_battery_watchdog=enable_battery_watchdog,
             enable_windows_wakelock=enable_windows_wakelock,
@@ -518,6 +522,7 @@ class RuntimeProfile:
             "lgbm_device_type": self.lgbm_device_type,
             "ram_warn_pct": self.ram_warn_pct,
             "process_rss_warn_mb": self.process_rss_warn_mb,
+            "combined_rss_warn_mb": self.combined_rss_warn_mb,
             "process_rss_mb": process_rss_mb,
             "default_headless_ui": self.default_headless_ui,
             "enable_battery_watchdog": self.enable_battery_watchdog,
@@ -734,3 +739,51 @@ def should_run_compute_plane() -> bool:
 def is_broker_ws_delegated_to_compute() -> bool:
     """Return True when control plane delegates broker WebSocket/TBT ownership to compute."""
     return get_process_role() == "control"
+
+
+def check_host_readiness(
+    *,
+    min_free_ram_gb: float = 3.0,
+    min_free_disk_gb: float = 20.0,
+    data_root: Path | None = None,
+) -> dict[str, Any]:
+    """Portable pre-session host check (AC power, free RAM, free disk, CPU topology)."""
+    profile = RuntimeProfile.detect(mode="LIVE", data_root=data_root)
+    free_ram_gb: Optional[float] = None
+    on_ac_power: Optional[bool] = None
+    battery_pct: Optional[float] = None
+    ps = _import_psutil()
+    if ps is not None:
+        try:
+            vm = ps.virtual_memory()
+            free_ram_gb = round(float(vm.available) / (1024**3), 2)
+        except Exception as exc_vm:
+            logger.debug("[runtime_profile] Host readiness RAM probe skipped: %s", exc_vm)
+        try:
+            bat = ps.sensors_battery()
+            if bat is not None:
+                on_ac_power = bool(bat.power_plugged)
+                battery_pct = round(float(bat.percent), 1)
+        except Exception as exc_bat:
+            logger.debug("[runtime_profile] Host readiness battery probe skipped: %s", exc_bat)
+
+    warnings: list[str] = []
+    if free_ram_gb is not None and free_ram_gb < float(min_free_ram_gb):
+        warnings.append(f"LOW_FREE_RAM: {free_ram_gb:.2f} GB < {min_free_ram_gb:.1f} GB")
+    if profile.disk_free_gb < float(min_free_disk_gb):
+        warnings.append(f"LOW_FREE_DISK: {profile.disk_free_gb:.1f} GB < {min_free_disk_gb:.1f} GB")
+    if on_ac_power is False and (battery_pct is None or battery_pct < 50.0):
+        warnings.append(f"ON_BATTERY: {battery_pct}% (plug in AC to avoid sleep/throttle)")
+    return {
+        "ok": len(warnings) == 0,
+        "warnings": warnings,
+        "os_name": profile.os_name,
+        "total_ram_gb": profile.total_ram_gb,
+        "free_ram_gb": free_ram_gb,
+        "combined_rss_warn_mb": profile.combined_rss_warn_mb,
+        "physical_cores": profile.physical_cores,
+        "logical_cpus": profile.logical_cpus,
+        "disk_free_gb": profile.disk_free_gb,
+        "on_ac_power": on_ac_power,
+        "battery_pct": battery_pct,
+    }

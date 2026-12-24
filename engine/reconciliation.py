@@ -262,25 +262,23 @@ def reconcile_ledger(
 
     cash_diff = round(float(internal_cash) - float(broker_cash), 2)
 
-    # Determine overall status
+    # Determine overall status (plain-text machine-safe verdict; no emojis in API JSON)
     if len(discrepancies) == 0 and abs(cash_diff) < 1.0:
         status: ReconciliationStatus = "COMPLETE"
-        verdict = f"🟢 RECONCILED: All {len(all_symbols)} positions and cash balances match broker perfectly."
+        verdict = f"[RECONCILED] All {len(all_symbols)} positions and cash balances match broker."
     elif any(d.severity == "HIGH" for d in discrepancies):
         status = "DISPUTED"
-        verdict = f"🔴 DISPUTED: {len([d for d in discrepancies if d.severity == 'HIGH'])} critical position quantity mismatch(es) detected."
+        verdict = f"[DISPUTED] {len([d for d in discrepancies if d.severity == 'HIGH'])} critical position quantity mismatch(es) detected."
     elif abs(cash_diff) > 500.0:
         # Large cash disparity is DISPUTED, never allowed to trade
         status = "DISPUTED"
-        verdict = (
-            f"🔴 DISPUTED: Severe cash balance discrepancy detected (Cash diff: ₹{cash_diff:,.2f})."
-        )
+        verdict = f"[DISPUTED] Severe cash balance discrepancy detected (Cash diff: INR {cash_diff:,.2f})."
     elif len(discrepancies) > 0 or abs(cash_diff) >= 1.0:
         status = "PARTIAL"
-        verdict = f"🟡 PARTIAL: Minor pricing/cash difference (Cash diff: ₹{cash_diff:,.2f}) within operational bounds."
+        verdict = f"[PARTIAL] Minor pricing/cash difference (Cash diff: INR {cash_diff:,.2f}) within operational bounds."
     else:
         status = "RECONCILING"
-        verdict = "🔄 RECONCILING: Position sync in progress."
+        verdict = "[RECONCILING] Position sync in progress."
 
     _hash_pos_payload = [
         (

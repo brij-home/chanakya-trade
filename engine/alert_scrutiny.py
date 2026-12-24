@@ -200,9 +200,18 @@ class AlertScrutinyAuditor:
     and Tier-2 AI Chief Risk Officer scrutiny.
     """
 
-    def __init__(self, min_rr_ratio: float = 1.5, max_intraday_risk_pct: float = 8.0) -> None:
+    def __init__(
+        self, min_rr_ratio: Optional[float] = None, max_intraday_risk_pct: float = 8.0
+    ) -> None:
+        from config.constants import MIN_RR_BY_HORIZON
+
+        base_rr = (
+            float(min_rr_ratio)
+            if min_rr_ratio is not None
+            else float(MIN_RR_BY_HORIZON["INTRADAY_MIN"])
+        )
         drift_rr = _active_drift_min_rr_override()
-        self.min_rr_ratio = max(min_rr_ratio, drift_rr) if drift_rr > 0 else min_rr_ratio
+        self.min_rr_ratio = max(base_rr, drift_rr) if drift_rr > 0 else base_rr
         self.max_intraday_risk_pct = max_intraday_risk_pct
         self._cache: dict[str, tuple[float, ScrutinyResult]] = {}
         self._cache_lock = threading.Lock()

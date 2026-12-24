@@ -295,8 +295,12 @@ def _try_auto_restore_sessions() -> None:
         except Exception as e_suppressed:
             logger.debug(f"[brokers.session] Non-fatal exception suppressed: {e_suppressed}")
 
-    # 1. m.Stock (only if explicitly enabled in environment)
-    if os.environ.get("ENABLE_MSTOCK", "0") == "1" and "mstock" not in _brokers:
+    from config.constants import is_legacy_brokers_enabled
+
+    _legacy_ok = is_legacy_brokers_enabled()
+
+    # 1. m.Stock (only if legacy brokers explicitly opted in AND ENABLE_MSTOCK=1)
+    if _legacy_ok and os.environ.get("ENABLE_MSTOCK", "0") == "1" and "mstock" not in _brokers:
         try:
             from brokers.mstock import MStockAPI, TOKEN_FILE as _MT
 
@@ -321,8 +325,8 @@ def _try_auto_restore_sessions() -> None:
         except Exception as e_suppressed:
             logger.debug(f"[brokers.session] Non-fatal exception suppressed: {e_suppressed}")
 
-    # 2. Shoonya
-    if "shoonya" not in _brokers:
+    # 2. Shoonya (gated behind CHANAKYA_ENABLE_LEGACY_BROKERS=1)
+    if _legacy_ok and "shoonya" not in _brokers:
         try:
             from brokers.shoonya import ShoonyaAPI, TOKEN_FILE as _ST
 
@@ -345,8 +349,8 @@ def _try_auto_restore_sessions() -> None:
         except Exception as e_suppressed:
             logger.debug(f"[brokers.session] Non-fatal exception suppressed: {e_suppressed}")
 
-    # 3. Kotak Neo
-    if "kotak" not in _brokers:
+    # 3. Kotak Neo (gated behind CHANAKYA_ENABLE_LEGACY_BROKERS=1)
+    if _legacy_ok and "kotak" not in _brokers:
         try:
             from brokers.kotak import KotakNeoAPI, TOKEN_FILE as _KT
 
