@@ -12,8 +12,8 @@ from engine.alert_economics import evaluate_option_vehicle_economics
 from scripts.replay_exit_ladders import _resolve_tick_source
 
 
-def test_wide_option_sl_routes_to_defined_risk_spread():
-    """Empirical 7-day tick replay (n=94) + alerts.db show SL >= 18% loses across all exit variants."""
+def test_wide_option_sl_downgrades_to_stalk_pullback():
+    """Real 10-day multi-leg replay (Dec 10-23, n=25) shows SL >= 18% loses across ALL structures."""
     wide_sl = evaluate_option_vehicle_economics(
         "NIFTY",
         option_premium=120.0,
@@ -26,10 +26,10 @@ def test_wide_option_sl_routes_to_defined_risk_spread():
         broker_tariff="STANDARD",
         estimated_slippage_pts_rt=2.0,
     )
-    assert wide_sl.viable is True
+    assert wide_sl.viable is False
     assert wide_sl.single_lot_risk_inr == 1560.0
-    assert wide_sl.recommended_vehicle == "DEFINED_RISK_SPREAD"
-    assert "wide option SL" in wide_sl.reason and "18%" in wide_sl.reason
+    assert wide_sl.recommended_vehicle == "STALK_PULLBACK"
+    assert "18%" in wide_sl.reason and "stalk pullback" in wide_sl.reason.lower()
 
     sweet_spot = evaluate_option_vehicle_economics(
         "NIFTY",

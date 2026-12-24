@@ -370,7 +370,7 @@ DEFAULT_ALERT_BROKER_TARIFF: str = "STANDARD"
 #: Maximum roundtrip friction (statutory + brokerage + est. slippage) as fraction of 1R stop risk for naked intraday options.
 MAX_FRICTION_TO_STOP_RATIO: float = 0.12
 
-#: Maximum option-premium stop-loss fraction for naked intraday buying (empirical Dec 2026: SL >= 18% routes to spread).
+#: Maximum option-premium stop-loss fraction for intraday entries (empirical Dec 2026: SL >= 18% loses across naked, debit, credit & ratio -> STALK_PULLBACK).
 MAX_NAKED_OPTION_SL_PCT: float = 0.18
 
 #: Canonical minimum reward:risk thresholds by trade horizon & vehicle (single SSOT).

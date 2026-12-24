@@ -36,7 +36,9 @@ class AlertEconomicsVerdict:
     total_friction_inr: float
     friction_to_stop_ratio: float
     min_required_rr: float
-    recommended_vehicle: str  # NAKED_OPTION | DEFINED_RISK_SPREAD | NO_TRADE_ECONOMICS
+    recommended_vehicle: (
+        str  # NAKED_OPTION | DEFINED_RISK_SPREAD | STALK_PULLBACK | NO_TRADE_ECONOMICS
+    )
     viable: bool
     reason: str
     exit_policy: str = "FIXED_2R_NO_SCALE"
@@ -168,6 +170,32 @@ def evaluate_option_vehicle_economics(
             ),
         )
 
+    # Wide-SL intraday guard (>= 18% of option premium): real 10-day multi-leg replay (Dec 10-23,
+    # n=25) showed negative expectancy across naked, debit, credit & ratio structures. Downgrade
+    # to STALK_PULLBACK instead of converting losing entries into spreads.
+    option_sl_pct = float(option_sl_pts) / max(float(option_premium), 1e-6)
+    if hz == "INTRADAY" and option_sl_pct >= MAX_NAKED_OPTION_SL_PCT:
+        return AlertEconomicsVerdict(
+            symbol=clean,
+            horizon=hz,
+            capital_inr=cap,
+            broker_tariff=tariff,
+            lot_size=lot_size,
+            one_r_budget_inr=one_r_budget,
+            single_lot_risk_inr=single_lot_risk,
+            roundtrip_charges_inr=charges_1leg,
+            estimated_slippage_inr=slip_inr,
+            total_friction_inr=total_friction,
+            friction_to_stop_ratio=friction_ratio,
+            min_required_rr=MIN_RR_BY_HORIZON["INTRADAY_NAKED"],
+            recommended_vehicle="STALK_PULLBACK",
+            viable=False,
+            reason=(
+                f"Wide option SL {option_sl_pct * 100:.1f}% >= {MAX_NAKED_OPTION_SL_PCT * 100:.0f}%: "
+                "negative expectancy across naked & spread structures; stalk pullback into 10-18% SL."
+            ),
+        )
+
     # Swing / Positional lane (2-10 DTE preferred) defaults to defined-risk spreads at 2L INR.
     if hz in ("SWING", "POSITIONAL"):
         min_rr = (
@@ -218,15 +246,10 @@ def evaluate_option_vehicle_economics(
             reason=f"{hz} defined-risk index spread (2-10 DTE target window) fits INR {cap:,.0f} capital.",
         )
 
-    # Intraday dual-track: prefer spread whenever low VIX, wide % SL, stop > 1R budget, or friction > 12% of stop.
+    # Intraday dual-track: prefer spread whenever low VIX, stop > 1R budget, or friction > 12% of stop.
     spread_reasons: list[str] = []
-    option_sl_pct = float(option_sl_pts) / max(float(option_premium), 1e-6)
     if vix is not None and vix > 0 and vix < 12.0:
         spread_reasons.append(f"low VIX ({vix:.1f} < 12.0)")
-    if option_sl_pct >= MAX_NAKED_OPTION_SL_PCT:
-        spread_reasons.append(
-            f"wide option SL {option_sl_pct * 100:.1f}% >= {MAX_NAKED_OPTION_SL_PCT * 100:.0f}% (empirical loss bucket)"
-        )
     if single_lot_risk > one_r_budget:
         spread_reasons.append(
             f"1-lot stop risk INR {single_lot_risk:,.0f} > 1R budget INR {one_r_budget:,.0f}"

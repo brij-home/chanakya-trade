@@ -80,7 +80,11 @@ def _aa_render_badges_and_headline(state: Any) -> Optional[str]:
         _eco_tar = str(_eco.get("broker_tariff") or "STANDARD")
         _eco_exit = str(_eco.get("exit_policy") or "FIXED_2R_NO_SCALE")
         _eco_exit_short = "1L -1R/+2R" if _eco_exit == "FIXED_2R_NO_SCALE" else _eco_exit
-        _eco_badge = "[SKIP]" if _eco.get("viable") is False else "[PLAN]"
+        _eco_badge = (
+            "[STALK]"
+            if _eco_veh == "STALK_PULLBACK"
+            else ("[SKIP]" if _eco.get("viable") is False else "[PLAN]")
+        )
         eco_line = (
             f"<b>{_eco_badge} ₹{_eco_cap_l:.1f}L:</b> <code>{_eco_veh}</code> · "
             f"Lot <code>{_eco_lot}</code> · 1R <code>₹{_eco_1r:,.0f}</code> · "
