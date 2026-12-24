@@ -1158,6 +1158,36 @@ class StageTelemetryStore:
         }
 
 
+def is_meta_model_skill_qualified(
+    model: Optional[PurgedMetaModel],
+    *,
+    min_bss: float = 0.0,
+) -> tuple[bool, str]:
+    """Return (qualified, reason) verifying the model beats the naive constant base-rate Brier score."""
+    if model is None or model.status != "CALIBRATED":
+        return False, "Meta-model missing or UNCALIBRATED"
+    if (
+        model.sample_count < MIN_META_CALIBRATION_TRADES
+        or model.win_count < MIN_SIDE_COUNT
+        or model.loss_count < MIN_SIDE_COUNT
+        or int(getattr(model, "oos_folds_evaluated", 0) or 0) < 1
+    ):
+        return False, f"Insufficient OOS samples/folds (n={model.sample_count})"
+    total = model.win_count + model.loss_count
+    win_p = model.win_count / float(max(1, total))
+    base_brier = win_p * (1.0 - win_p)
+    brier = float(model.oos_brier_score)
+    if not math.isfinite(brier) or base_brier <= 0:
+        return False, "Invalid Brier score"
+    bss = 1.0 - (brier / base_brier)
+    if bss <= float(min_bss):
+        return (
+            False,
+            f"Negative/zero Brier skill vs constant base rate (Brier={brier:.4f} >= {base_brier:.4f}, BSS={bss:+.4f})",
+        )
+    return True, f"Skill-qualified (Brier={brier:.4f} < {base_brier:.4f}, BSS={bss:+.4f})"
+
+
 def evaluate_meta_promotion_gate(
     model: Optional[PurgedMetaModel] = None,
     *,

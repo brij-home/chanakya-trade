@@ -901,6 +901,35 @@ STANDARD_TICK_SIZES: dict[str, float] = {
     "CURRENCY": 0.0025,
 }
 
+
+def round_to_tick(
+    price: float,
+    tick_size: float = 0.05,
+    *,
+    mode: str = "nearest",
+    min_tick: bool = True,
+) -> float:
+    """Round a price onto the exact exchange tick grid (Decimal-safe, zero sub-tick drift).
+
+    ``mode``: ``"nearest"`` (arrival/mid), ``"up"`` (conservative BUY), or ``"down"`` (conservative SELL).
+    """
+    from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
+
+    t = float(tick_size)
+    if t <= 0:
+        t = 0.05
+    p = float(price)
+    if p <= 0:
+        return t if min_tick else 0.0
+    d_p = Decimal(str(p))
+    d_t = Decimal(str(t))
+    rounding = ROUND_CEILING if mode == "up" else (ROUND_FLOOR if mode == "down" else ROUND_HALF_UP)
+    steps = (d_p / d_t).to_integral_value(rounding=rounding)
+    if min_tick and steps < 1:
+        steps = Decimal(1)
+    return float(steps * d_t)
+
+
 from config.market_universes import (
     CDS_CURRENCY_SYMBOLS,
     CRYPTO_SYMBOLS as _UNIVERSE_CRYPTO_SYMBOLS,

@@ -156,6 +156,27 @@ def interpret_oi_pcr(
 # DSR-L/LS (0.435/0.447), portfolio DSR-L (0.907), and LightGBM BSS_causal (+0.0091).
 S2_SL_CREDIT_MULT: float = 0.70
 
+# Multi-leg net-credit TCO discipline: block penny-wing condors/flies whose total round-trip
+# brokerage + Apr-2026 STT + tick spread consumes >12.5% of gross credit (credit / TCO < 8x).
+MIN_SPREAD_CREDIT_TO_TCO_RATIO: float = 8.0
+MIN_SPREAD_SHORT_LEG_PREMIUM: float = 5.0
+
+
+def get_min_spread_credit_to_tco_ratio() -> float:
+    """Return minimum acceptable net_credit / est_roundtrip_tco ratio for credit spreads."""
+    import os
+
+    raw = os.environ.get("GG4_MIN_CREDIT_TO_TCO_RATIO", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return MIN_SPREAD_CREDIT_TO_TCO_RATIO
+
+
 # ── Orthogonal DTE>=1 GAMMA_BLAST 30m Carry Sleeve (Default-OFF SHADOW Flag) ──
 # Deduplicated 280-expiry check (GG4=356 exact; t=4, w=0.35 cuts DD 10.5% -> 6.49%, PF 1.556,
 # Sharpe 3.00, 1.5x stress PF 1.544; DSR-L 0.932-0.944 / DSR-LS 0.876-0.890 vs M=4).

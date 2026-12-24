@@ -508,9 +508,13 @@ class CusumWatchdog:
                 if len(self._ingested_tco_ids) > 2000:
                     self._ingested_tco_ids = set(list(self._ingested_tco_ids)[-1000:])
             det = str(row.get("symbol") or "GLOBAL").upper().strip()
+            row_mode = str(row.get("mode") or "").upper().strip()
+            row_rm = str(row.get("routing_mode") or "").upper().strip()
+            if row_mode == "REPLAY" or "REPLAY" in row_rm:
+                continue
             grp = classify_cusum_asset_group(
                 det,
-                routing_mode=str(row.get("routing_mode") or ""),
+                routing_mode=row_rm,
                 sleeve_group=str(row.get("sleeve_group") or ""),
             )
             if grp == "LEGACY_NON_GG4":

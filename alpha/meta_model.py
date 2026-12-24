@@ -146,6 +146,44 @@ def load_persisted_meta_artifact(
         return None
 
 
+def is_meta_artifact_skill_qualified(
+    artifact: Optional[LGBMPurgedMetaArtifact],
+    *,
+    max_ece: float = 0.05,
+    min_bss_causal: float = 0.0,
+) -> tuple[bool, str]:
+    """Return (qualified, reason) rejecting overfitted or miscalibrated OOS artifacts."""
+    if artifact is None or artifact.status != "CALIBRATED":
+        return False, "Meta artifact missing or UNCALIBRATED"
+    if (
+        int(artifact.oos_folds_evaluated or 0) < 1
+        or int(artifact.sample_count or 0) < MIN_META_CALIBRATION_TRADES
+    ):
+        return (
+            False,
+            f"Insufficient OOS samples/folds (n={artifact.sample_count}, folds={artifact.oos_folds_evaluated})",
+        )
+    if not bool(artifact.beats_baseline):
+        return (
+            False,
+            f"Model Brier {artifact.oos_brier_lgbm:.4f} does not beat baseline {artifact.oos_brier_baseline:.4f}",
+        )
+    bss_causal = getattr(artifact, "brier_skill_score_causal", None)
+    if (
+        bss_causal is not None
+        and math.isfinite(float(bss_causal))
+        and float(bss_causal) < float(min_bss_causal)
+    ):
+        return False, f"Negative causal BSS ({float(bss_causal):+.4f} < {min_bss_causal:+.4f})"
+    bss_full = getattr(artifact, "brier_skill_score", None)
+    if bss_full is not None and math.isfinite(float(bss_full)) and float(bss_full) < 0.0:
+        return False, f"Negative BSS vs full base rate ({float(bss_full):+.4f})"
+    ece = getattr(artifact, "expected_calibration_error", None)
+    if ece is not None and math.isfinite(float(ece)) and float(ece) > float(max_ece):
+        return False, f"Miscalibrated ECE ({float(ece):.4f} > {max_ece:.4f})"
+    return True, "Meta artifact skill-qualified"
+
+
 @dataclass(frozen=True)
 class LGBMScoreResult:
     status: str  # "CALIBRATED" | "UNCALIBRATED"
@@ -419,6 +457,7 @@ __all__ = [
     "_predict_stratified_raw",
     "_prob_to_logit",
     "default_calibration_artifact_path",
+    "is_meta_artifact_skill_qualified",
     "load_persisted_meta_artifact",
     "save_calibration_artifact",
     "score_sleeve_with_lgbm",

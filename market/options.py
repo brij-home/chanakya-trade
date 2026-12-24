@@ -224,7 +224,7 @@ def _archive_live_chain_snapshot(
             timestamp_ms=int(now_ts * 1000),
         )
     except Exception as e_arch:
-        logger.debug(f"[market.options] Chain snapshot archive note for {clean_sym}: {e_arch}")
+        logger.warning(f"[market.options] Chain snapshot archive failed for {clean_sym}: {e_arch}")
 
 
 def _schedule_chain_snapshot_archive(
