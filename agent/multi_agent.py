@@ -1045,7 +1045,11 @@ class NewsMacroAnalyst(BaseAnalyst):
         if not headlines:
             return self._keyword_sentiment([]) + ([],)
 
-        headlines_text = "\n".join(headlines[:12])
+        from agent.prompt_security import wrap_untrusted_text
+
+        headlines_text = wrap_untrusted_text(
+            "\n".join(headlines[:12]), source="news_headlines", max_chars=2500
+        )
 
         # Build macro context
         macro_parts = []
@@ -1074,12 +1078,16 @@ class NewsMacroAnalyst(BaseAnalyst):
         # Append Perplexity Finance results (licensed India data — preferred)
         finance_text = data.get("finance_search_text", "")
         if finance_text:
-            macro_text += f"\n\nPerplexity Finance (NSE/BSE licensed data):\n{finance_text[:2000]}"
+            wrapped_fin = wrap_untrusted_text(
+                finance_text, source="perplexity_finance", max_chars=2000
+            )
+            macro_text += f"\n\nPerplexity Finance (NSE/BSE licensed data):\n{wrapped_fin}"
 
         # Append generic web search results if available (#149)
         web_text = data.get("web_search_text", "")
         if web_text:
-            macro_text += f"\n\nLive web search results:\n{web_text[:1500]}"
+            wrapped_web = wrap_untrusted_text(web_text, source="web_search", max_chars=1500)
+            macro_text += f"\n\nLive web search results:\n{wrapped_web}"
         if self._context_hint:
             macro_text += f"\n\nUser focus: {self._context_hint}"
 

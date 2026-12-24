@@ -56,7 +56,8 @@ def _compute_tod_rvol_series(bars: pd.DataFrame) -> pd.Series:
     vol_arr = bars["volume"].to_numpy(dtype=float)
     vol = pd.Series(vol_arr, index=bars.index)
     ma20 = vol.rolling(20, min_periods=5).mean().replace(0.0, np.nan)
-    base_arr = (vol / ma20).fillna(1.0).to_numpy(dtype=float)
+    # Never fill missing volume ratio with neutral 1.0x; preserve NaN honestly.
+    base_arr = (vol / ma20).to_numpy(dtype=float)
     if not isinstance(bars.index, pd.DatetimeIndex):
         return pd.Series(base_arr, index=bars.index)
     times = bars.index.time
@@ -71,7 +72,7 @@ def _compute_tod_rvol_series(bars: pd.DataFrame) -> pd.Series:
             mid = m // 2
             med = pos[mid] if (m & 1) else 0.5 * (pos[mid - 1] + pos[mid])
             ratio = float(v_val / med)
-            tod_vals[i] = ratio if ratio > b_i else b_i
+            tod_vals[i] = ratio if (not np.isfinite(b_i) or ratio > b_i) else b_i
         else:
             tod_vals[i] = b_i
         if v_val > 0:
@@ -107,7 +108,7 @@ def _signals_orb_breakout(bars: pd.DataFrame, *, direction: str = "BULLISH") -> 
             t_j = times[j]
             if t_j.hour >= 15 or (t_j.hour == 14 and t_j.minute >= 30):
                 continue
-            if has_vol and tod_rvol[j] < 1.2:
+            if has_vol and (not np.isfinite(tod_rvol[j]) or tod_rvol[j] < 1.2):
                 continue
             buf = 0.1 * max(float(atr[j]), 1e-6)
             if direction == "BULLISH" and close[j] > (orh + buf) and close[j - 1] <= orh:
@@ -130,7 +131,7 @@ def _signals_squeeze_breakout(bars: pd.DataFrame, *, direction: str = "BULLISH")
     atr_s = _compute_atr14(bars)
     vwap_arr = _compute_session_vwap(bars).to_numpy(dtype=float)
     rvol_arr = _compute_tod_rvol_series(bars).to_numpy(dtype=float)
-    chop_arr = choppiness_index(bars, period=14).fillna(50.0).to_numpy(dtype=float)
+    chop_arr = choppiness_index(bars, period=14).to_numpy(dtype=float)
     has_vol = "volume" in bars.columns and float(bars["volume"].sum()) > 0
     bb_mid = close_s.rolling(20, min_periods=15).mean()
     bb_std = close_s.rolling(20, min_periods=15).std(ddof=0)
@@ -161,9 +162,9 @@ def _signals_squeeze_breakout(bars: pd.DataFrame, *, direction: str = "BULLISH")
             t_i = bars.index[i].time()
             if (t_i.hour == 12) or (t_i.hour == 13 and t_i.minute < 30) or t_i.hour >= 15:
                 continue
-        if chop_arr[i] >= 55.0:
+        if not np.isfinite(chop_arr[i]) or chop_arr[i] >= 55.0:
             continue
-        if has_vol and rvol_arr[i] < 1.45:
+        if has_vol and (not np.isfinite(rvol_arr[i]) or rvol_arr[i] < 1.45):
             continue
         c_i = close_arr[i]
         # Require clean directional body impulse & prior bar breakout against HTF EMA50 trend
@@ -202,7 +203,7 @@ def _signals_gamma_blast(bars: pd.DataFrame, *, direction: str = "BULLISH") -> l
     atr_arr = _compute_atr14(bars).to_numpy(dtype=float)
     vwap_arr = _compute_session_vwap(bars).to_numpy(dtype=float)
     rvol_arr = _compute_tod_rvol_series(bars).to_numpy(dtype=float)
-    chop_arr = choppiness_index(bars, period=14).fillna(50.0).to_numpy(dtype=float)
+    chop_arr = choppiness_index(bars, period=14).to_numpy(dtype=float)
     ema20_arr = close_s.ewm(span=20, adjust=False).mean().to_numpy(dtype=float)
     has_vol = "volume" in bars.columns and float(bars["volume"].sum()) > 0
     has_dt = isinstance(bars.index, pd.DatetimeIndex)
@@ -228,9 +229,9 @@ def _signals_gamma_blast(bars: pd.DataFrame, *, direction: str = "BULLISH") -> l
             )
             if not (in_am or in_pm):
                 continue
-        if chop_arr[i] >= 56.0:
+        if not np.isfinite(chop_arr[i]) or chop_arr[i] >= 56.0:
             continue
-        if has_vol and rvol_arr[i] < 1.45:
+        if has_vol and (not np.isfinite(rvol_arr[i]) or rvol_arr[i] < 1.45):
             continue
         atr_i = max(atr_arr[i], 1e-6)
         body = (close_arr[i] - open_arr[i]) if is_bull else (open_arr[i] - close_arr[i])
@@ -502,7 +503,7 @@ def _signals_institutional_reversal_v2(
     dir_u = "BEARISH" if str(direction).upper() == "BEARISH" else "BULLISH"
     want_type = "BOTTOM_REVERSAL" if dir_u == "BULLISH" else "TOP_REVERSAL"
     close_s = bars["close"].astype(float)
-    rsi_vals = rsi(close_s, period=14).fillna(50.0).values
+    rsi_vals = rsi(close_s, period=14).to_numpy(dtype=float)
     highs = bars["high"].astype(float).values
     lows = bars["low"].astype(float).values
     opens = bars["open"].astype(float).values
@@ -510,6 +511,8 @@ def _signals_institutional_reversal_v2(
     entries: list[int] = []
     start_bar = max(26, len(bars) - 350)
     for i in range(start_bar, len(bars)):
+        if not np.isfinite(rsi_vals[i]):
+            continue
         if dir_u == "BULLISH":
             if rsi_vals[i] > 42.0 or (closes[i] <= opens[i] and closes[i] <= closes[i - 1]):
                 continue
@@ -1026,7 +1029,7 @@ def run_detector_tournament(
         close_s = df["close"].astype(float)
         ema20_s = close_s.ewm(span=20, adjust=False).mean()
         ema20_slope_s = ((ema20_s - ema20_s.shift(3)) / atr_s).fillna(0.0)
-        chop_s = choppiness_index(df, period=14).fillna(50.0)
+        chop_s = choppiness_index(df, period=14)
 
         if str(risk_mode).upper() == "STRUCTURAL_SWING":
             risk_s = np.maximum(atr_s * 2.5, close_s * 0.0022)

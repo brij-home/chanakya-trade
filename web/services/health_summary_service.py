@@ -50,6 +50,19 @@ def build_health_summary_payload() -> dict[str, Any]:
     except Exception as exc_cusum:
         logger.debug("[health_summary] CUSUM status unavailable: %s", exc_cusum)
 
+    e_proc_brief: dict[str, Any] = {"detectors_tracked": 0, "decay_alert_count": 0}
+    try:
+        from engine.e_process_monitor import get_e_process_monitor
+
+        ep = get_e_process_monitor().get_summary()
+        e_proc_brief = {
+            "detectors_tracked": int(ep.get("detectors_tracked", 0) or 0),
+            "decay_alert_count": int(ep.get("decay_alert_count", 0) or 0),
+            "candidate_edge_count": int(ep.get("candidate_edge_count", 0) or 0),
+        }
+    except Exception as exc_ep:
+        logger.debug("[health_summary] E-process summary unavailable: %s", exc_ep)
+
     providers_brief: dict[str, dict[str, Any]] = {}
     overall_provider_health = "UNKNOWN"
     try:
@@ -103,6 +116,7 @@ def build_health_summary_payload() -> dict[str, Any]:
             "alarmed_count": cusum_alarm,
             "warmup_drift_count": cusum_warmup_drift,
         },
+        "e_process": e_proc_brief,
     }
 
 
