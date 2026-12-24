@@ -78,11 +78,13 @@ def _aa_render_badges_and_headline(state: Any) -> Optional[str]:
         _eco_1r = float(_eco.get("one_r_budget_inr") or 0.0)
         _eco_fr_pct = float(_eco.get("friction_to_stop_ratio") or 0.0) * 100.0
         _eco_tar = str(_eco.get("broker_tariff") or "STANDARD")
+        _eco_exit = str(_eco.get("exit_policy") or "FIXED_2R_NO_SCALE")
+        _eco_exit_short = "1L -1R/+2R" if _eco_exit == "FIXED_2R_NO_SCALE" else _eco_exit
         _eco_badge = "[SKIP]" if _eco.get("viable") is False else "[PLAN]"
         eco_line = (
             f"<b>{_eco_badge} ₹{_eco_cap_l:.1f}L:</b> <code>{_eco_veh}</code> · "
             f"Lot <code>{_eco_lot}</code> · 1R <code>₹{_eco_1r:,.0f}</code> · "
-            f"Cost <code>{_eco_fr_pct:.1f}%</code> SL ({_eco_tar})"
+            f"Cost <code>{_eco_fr_pct:.1f}%</code> SL ({_eco_tar}) · <code>{_eco_exit_short}</code>"
         )
         if _has_hedge_box:
             _pre_action_meta.append(eco_line)

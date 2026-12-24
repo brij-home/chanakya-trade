@@ -38,6 +38,8 @@ class AlertEconomicsVerdict:
     recommended_vehicle: str  # NAKED_OPTION | DEFINED_RISK_SPREAD | NO_TRADE_ECONOMICS
     viable: bool
     reason: str
+    exit_policy: str = "FIXED_2R_NO_SCALE"
+    exit_target_r: float = 2.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -295,6 +297,8 @@ def evaluate_option_vehicle_economics(
         viable=True,
         reason=(
             f"Naked option viable: 1-lot risk INR {single_lot_risk:,.0f} <= 1R INR {one_r_budget:,.0f}, "
-            f"friction {friction_ratio * 100:.1f}% of stop."
+            f"friction {friction_ratio * 100:.1f}% of stop; 1-lot exit: hold full lot for -1R/+2R (no partial scale)."
         ),
+        exit_policy="FIXED_2R_NO_SCALE",
+        exit_target_r=MIN_RR_BY_HORIZON["INTRADAY_NAKED"],
     )
