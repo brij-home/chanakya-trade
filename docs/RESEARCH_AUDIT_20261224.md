@@ -167,6 +167,22 @@ Per `docs/SAFETY_CONTRACTS.md`, historical production files were **not** silentl
 4. **Wave 2 Zero-Break Domain Barrels:**
    - Added `engine/data_ops/__init__.py` and `engine/calibration/__init__.py` re-exporting existing canonical modules cleanly without moving files or breaking monkeypatches; disabled legacy brokers remain untouched per safety rules.
 
+---
+
+## 11. Baseline Commit (`efa56c0`) & Wave 3 Facade Extraction (24 Dec 2026)
+
+1. **Shift-Left Gate Fixes & Baseline Commit `efa56c0`:**
+   - The full 3,994-test pre-commit Shift-Left Gate surfaced 7 failures (now fixed): replaced raw `sqlite3.connect` in `engine/data_health_contract.py` with `engine.db_pool.open_sqlite_connection`; narrowed `alert_postmortem_runner.py` mock-leak filter to string tokens so unit-test `MagicMock` alerts survive; tightened `alert_evaluator.py` non-0DTE stagnation protection to `SWING`/`POSITIONAL` or healthy `rvol >= 1.15`; updated 2 legacy test assertions (`test_eod_review_p0_fixes.py`, `test_operational_readiness_and_calibration.py`) to honor zero-fabrication `UNAVAILABLE` and the base-rate Brier skill gate.
+   - Committed locally on `feat/profit-edge-calibration-and-hygiene` as **`efa56c0`** (**`3,994 passed, 2 skipped, 0 failed`** across 358 suites).
+2. **Self-Healing Reaper & Evening `DataHealthContract` (`engine/tick_warehouse.py`, `engine/data_sync_scheduler.py`):**
+   - `cleanup_sidecar_bloat()` now retries unlinking already-absorbed closed-date `part-*.parquet` files listed in readable `merged-*.manifest.json` before pruning manifests and `compact.lock`.
+   - `data_sync_scheduler.py` Check `1c` now runs `evaluate_data_health_contract()` after each evening compaction sweep and logs any non-OK checks.
+3. **Cohesive Monolith Split — `market/tbt_depth_parser.py`:**
+   - Extracted pure DOM parsing, OBI-50, wall classification, and durability/spoof math from `market/fyers_tbt_manager.py` (**`3,944L → 3,495L`**, `-449L`) into [tbt_depth_parser.py](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/market/tbt_depth_parser.py) behind thin facade delegators (zero broken callers or monkeypatches).
+4. **Signature-Safe `_safe_float` Deduplication:**
+   - Replaced duplicate `(val, default=0.0) -> float` definitions in [smt_scanner.py](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/analysis/smt_scanner.py) and [fyers_screener_funnel.py](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/market/fyers_screener_funnel.py) with `from config.env_flags import safe_float as _safe_float`.
+
+
 
 
 

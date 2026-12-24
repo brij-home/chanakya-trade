@@ -214,13 +214,7 @@ def reset_all() -> None:
     clear_screener_funnel_cache()
 
 
-def _safe_float(val: Any, default: float = 0.0) -> float:
-    if val is None or val == "":
-        return default
-    try:
-        return float(val)
-    except (TypeError, ValueError):
-        return default
+from config.env_flags import safe_float as _safe_float
 
 
 def _extract_candidate_rows(payload: Any) -> list[dict[str, Any]]:

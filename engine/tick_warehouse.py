@@ -862,7 +862,7 @@ class TickWarehouse:
                                     f"[engine.tick_warehouse] Temp reap skipped for {tmp_f.name}: {exc_tmp}"
                                 )
 
-                        # 2. Prune bloated .manifest.json when none of its absorbed parts exist on disk
+                        # 2. Prune bloated .manifest.json (and retry unlinking absorbed parts on closed dates)
                         existing_parts = {p.name for p in sub_dir.glob("part-*.parquet")}
                         for mf in sub_dir.glob("merged-*.manifest.json"):
                             try:
@@ -870,6 +870,25 @@ class TickWarehouse:
                                 absorbed_list = (
                                     raw.get("absorbed") if isinstance(raw, dict) else None
                                 )
+                                merged_parquet = mf.with_name(
+                                    mf.name.replace(".manifest.json", ".parquet")
+                                )
+                                if (
+                                    is_closed_session
+                                    and isinstance(absorbed_list, list)
+                                    and merged_parquet.exists()
+                                    and self._read_parquet_with_retry(merged_parquet) is not None
+                                ):
+                                    for abs_name in absorbed_list:
+                                        ap = sub_dir / str(abs_name)
+                                        if ap.exists() and ap.name.startswith("part-"):
+                                            try:
+                                                ap.unlink(missing_ok=True)
+                                                existing_parts.discard(ap.name)
+                                            except OSError as exc_ap:
+                                                logger.debug(
+                                                    f"[engine.tick_warehouse] Deferred absorbed part unlink {ap.name}: {exc_ap}"
+                                                )
                                 still_present = (
                                     [str(x) for x in absorbed_list if str(x) in existing_parts]
                                     if isinstance(absorbed_list, list)

@@ -101,3 +101,65 @@ def test_data_health_contract_structure_read_only():
     assert "eod_bars" in res["checks"]
     assert "jan2027_sensex_lot" in res["checks"]
     assert res["checks"]["jan2027_sensex_lot"]["status"] == "OK"
+
+
+def test_cleanup_sidecar_bloat_reaps_absorbed_closed_part(tmp_path):
+    import json
+    from datetime import datetime
+    from engine.tick_warehouse import TickWarehouse
+
+    wh = TickWarehouse(base_dir=tmp_path)
+    ts_closed = int(datetime(2026, 12, 11, 11, 0, tzinfo=IST).timestamp() * 1000)
+    wh.record_option_chain_snapshot(
+        underlying="NIFTY",
+        contracts=[
+            {
+                "symbol": "NSE:NIFTY26D1525000CE",
+                "expiry": "2026-12-15",
+                "strike": 25000.0,
+                "option_type": "CE",
+                "last_price": 100.0,
+                "oi": 1000,
+                "volume": 500,
+            }
+        ],
+        spot=25000.0,
+        timestamp_ms=ts_closed,
+    )
+    oc_dir = tmp_path / "date=20261211" / "option_chains" / "NIFTY"
+    part_file = next(oc_dir.glob("part-*.parquet"))
+    # Simulate crashed unlink: merged file exists and manifest lists the stuck absorbed part
+    merged_file = oc_dir / "merged-01797010971650842900.parquet"
+    merged_file.write_bytes(part_file.read_bytes())
+    (oc_dir / "merged-01797010971650842900.manifest.json").write_text(
+        json.dumps({"merged_gen": 1797010971650842900, "absorbed": [part_file.name]}),
+        encoding="utf-8",
+    )
+    (oc_dir / "compact.lock").write_bytes(b"")
+
+    reaped = wh.cleanup_sidecar_bloat()
+    assert not part_file.exists()
+    assert reaped["manifests"] == 1
+    assert reaped["closed_locks"] == 1
+
+
+def test_tbt_depth_parser_module_ceiling_and_facade_parity():
+    from market.fyers_tbt_manager import FyersTbtManager
+    from types import SimpleNamespace
+
+    assert len(Path("market/tbt_depth_parser.py").read_text(encoding="utf-8").splitlines()) < 800
+    mgr = FyersTbtManager()
+    mgr.reset_for_testing()
+    depth = SimpleNamespace(
+        bidprice=[100.0, 99.5, 99.0],
+        askprice=[100.5, 101.0, 101.5],
+        bidqty=[100, 150, 200],
+        askqty=[100, 100, 100],
+        bidordn=[2, 2, 2],
+        askordn=[2, 2, 2],
+        ltp=100.25,
+    )
+    parsed = mgr._parse_depth_object("NSE:NIFTY26DECFUT", depth)
+    assert parsed["status"] == "LIVE"
+    assert parsed["obi_50"] > 0
+    assert parsed["spread"] == 0.5

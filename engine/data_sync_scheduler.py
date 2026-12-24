@@ -808,6 +808,26 @@ class DataSyncScheduler:
                 logger.info(
                     f"[DataSync] Off-market TickWarehouse compaction sweep absorbed {compacted} segment(s) (slot={_compact_slot})."
                 )
+                try:
+                    from engine.data_health_contract import evaluate_data_health_contract
+
+                    dh = evaluate_data_health_contract()
+                    if dh.get("status") == "OK":
+                        logger.info(
+                            f"[DataSync] DataHealthContract: OK {dh.get('checks_ok')}/{dh.get('checks_total')}"
+                        )
+                    else:
+                        bad_checks = [
+                            k
+                            for k, v in (dh.get("checks") or {}).items()
+                            if (v or {}).get("status") != "OK"
+                        ]
+                        logger.warning(
+                            f"[DataSync] DataHealthContract: {dh.get('status')} "
+                            f"{dh.get('checks_ok')}/{dh.get('checks_total')} (non-OK={bad_checks})"
+                        )
+                except Exception as exc_dh:
+                    logger.debug(f"[DataSync] DataHealthContract check skipped: {exc_dh}")
 
             await asyncio.to_thread(_compact_ticks)
 
