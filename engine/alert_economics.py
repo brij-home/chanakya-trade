@@ -141,6 +141,30 @@ def evaluate_option_vehicle_economics(
     total_friction = round(charges_1leg + slip_inr, 2)
     friction_ratio = round(total_friction / max(single_lot_risk, 1e-6), 4)
 
+    # Penny option floor (< INR 25): empirical 790-episode audit showed 69% of all historical loss
+    # (-40.6R / -58.5R, -0.259R avg) originated from sub-INR-25 option premiums.
+    if hz == "INTRADAY" and option_premium < 25.0:
+        return AlertEconomicsVerdict(
+            symbol=clean,
+            horizon=hz,
+            capital_inr=cap,
+            broker_tariff=tariff,
+            lot_size=lot_size,
+            one_r_budget_inr=one_r_budget,
+            single_lot_risk_inr=single_lot_risk,
+            roundtrip_charges_inr=charges_1leg,
+            estimated_slippage_inr=slip_inr,
+            total_friction_inr=total_friction,
+            friction_to_stop_ratio=friction_ratio,
+            min_required_rr=MIN_RR_BY_HORIZON["INTRADAY_NAKED"],
+            recommended_vehicle="NO_TRADE_ECONOMICS",
+            viable=False,
+            reason=(
+                f"Penny option premium INR {option_premium:.1f} below INR 25.0 viability floor "
+                "(empirical loss cluster; shadow-track only)."
+            ),
+        )
+
     # Swing / Positional lane (2-10 DTE preferred) defaults to defined-risk spreads at 2L INR.
     if hz in ("SWING", "POSITIONAL"):
         min_rr = (

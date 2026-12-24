@@ -65,6 +65,30 @@ def _aa_render_badges_and_headline(state: Any) -> Optional[str]:
         )
         plan_str = (verdict_line + plan_str) if plan_str else verdict_line.strip()
 
+    # ── Manual-Alert Capital & Friction Economics Badge (SSOT: alert_economics) ──
+    _eco = (
+        alert.metrics.get("alert_economics")
+        if isinstance(getattr(alert, "metrics", None), dict)
+        else None
+    )
+    if isinstance(_eco, dict) and _eco.get("recommended_vehicle"):
+        _eco_veh = str(_eco.get("recommended_vehicle"))
+        _eco_cap_l = float(_eco.get("capital_inr") or 0.0) / 100_000.0
+        _eco_lot = int(_eco.get("lot_size") or 0)
+        _eco_1r = float(_eco.get("one_r_budget_inr") or 0.0)
+        _eco_fr_pct = float(_eco.get("friction_to_stop_ratio") or 0.0) * 100.0
+        _eco_tar = str(_eco.get("broker_tariff") or "STANDARD")
+        _eco_badge = "[SKIP]" if _eco.get("viable") is False else "[PLAN]"
+        eco_line = (
+            f"<b>{_eco_badge} ₹{_eco_cap_l:.1f}L:</b> <code>{_eco_veh}</code> · "
+            f"Lot <code>{_eco_lot}</code> · 1R <code>₹{_eco_1r:,.0f}</code> · "
+            f"Cost <code>{_eco_fr_pct:.1f}%</code> SL ({_eco_tar})"
+        )
+        if _has_hedge_box:
+            _pre_action_meta.append(eco_line)
+        else:
+            plan_str = (f"{eco_line}\n" + plan_str) if plan_str else eco_line
+
     # 0DTE Intraday Phase Tag
     z_phase = actionable_plan.get("zero_dte_phase") or (
         alert.metrics.get("zero_dte_phase")

@@ -1288,9 +1288,15 @@ def run_eod_alert_postmortems(
             mae_r = float(getattr(alert, "peak_mae_r", 0.0) or 0.0)
             # Never fabricate mfe_r or mae_r when excursion telemetry was not observed.
 
-            if outcome_str == "WIN" and mae_r <= 0.30:
+            if outcome_str == "WIN" and realized_r >= 1.0 and mae_r <= 0.30:
                 grade = "A+"
                 lesson = "Institutional sniper execution: clean momentum expansion with minimal adverse excursion."
+            elif outcome_str == "WIN" and mfe_r >= 1.50 and realized_r < 0.70:
+                grade = "B+"
+                lesson = (
+                    f"Choked winner: reached +{mfe_r:.2f}R MFE but exited at +{realized_r:.2f}R; "
+                    "review premature BE lock or early scale-out."
+                )
             elif outcome_str == "WIN":
                 grade = "A"
                 lesson = "Target achieved according to trade blueprint. Adhered to profit milestone scaling."
