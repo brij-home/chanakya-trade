@@ -282,20 +282,40 @@ def evaluate_unified_candidate_gates(
         and meta_res.status == "CALIBRATED"
         and not meta_res.cost_gate_passed
     ):
-        accepted = False
-        lots = 0
-        reason = meta_res.reason
+        from engine.meta_labeler import is_meta_model_skill_qualified, load_meta_model
+
+        _m_ok, _m_why = is_meta_model_skill_qualified(load_meta_model())
+        if _m_ok:
+            accepted = False
+            lots = 0
+            reason = meta_res.reason
+        else:
+            if isinstance(metrics, dict):
+                metrics["meta_gate_bypassed"] = _m_why
     elif (
         enforce_calibrated_meta_gate
         and research_meta_res is not None
         and research_meta_res.status == "CALIBRATED"
         and not research_meta_res.cost_gate_passed
     ):
-        accepted = False
-        lots = 0
-        reason = f"Shadow MetaModel Veto: {research_meta_res.reason}"
+        from engine.meta_labeler import is_meta_model_skill_qualified, load_meta_model
+
+        _m_ok, _m_why = is_meta_model_skill_qualified(load_meta_model())
+        if _m_ok:
+            accepted = False
+            lots = 0
+            reason = f"Shadow MetaModel Veto: {research_meta_res.reason}"
+        else:
+            if isinstance(metrics, dict):
+                metrics["meta_gate_bypassed"] = _m_why
     elif meta_res.status == "CALIBRATED":
-        lots = meta_res.recommended_lots
+        from engine.meta_labeler import is_meta_model_skill_qualified, load_meta_model
+
+        _m_ok, _m_why = is_meta_model_skill_qualified(load_meta_model())
+        if _m_ok:
+            lots = meta_res.recommended_lots
+        elif isinstance(metrics, dict):
+            metrics["meta_gate_bypassed"] = _m_why
 
     staged_rr: Optional[dict[str, Any]] = None
     try:

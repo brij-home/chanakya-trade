@@ -21,9 +21,10 @@ from alpha.meta_model import LGBMPurgedMetaArtifact
 from alpha.vrp import compute_realized_vol_20d
 from config.constants import IST_ZONE, NSE_INDEX_OPTION_ROOTS
 from config.quant_policy import S2_SL_CREDIT_MULT
+from engine.spread_tco_gate import evaluate_credit_spread_tco_gate
 from engine.feature_store import ema_values
 from engine.order_lifecycle import record_execution_tco
-from market.instruments import get_fno_lot_size
+from market.instruments import get_fno_lot_size, round_to_tick
 from market.rule_schedule import intraday_squareoff_cutoff
 from research.accelerated_replay import (
     ReplayTradeRecord,
@@ -137,6 +138,28 @@ def _spread_mark_per_unit(
     return max(0.05, signed) if flow_type == "NET_CREDIT" else max(0.05, -signed)
 
 
+def _passes_credit_tco_parity_gate(
+    legs: Sequence[tuple[dict[str, Any], str]],
+    *,
+    credit_per_unit: float,
+    quantity: int,
+    opt_exchange: str,
+    session_date: date,
+    cfg: GG4ReplayConfig,
+) -> bool:
+    """Delegate to SSOT `engine.spread_tco_gate.evaluate_credit_spread_tco_gate`."""
+    leg_tuples = [(float(c["ltp"]), quantity, side) for c, side in legs]
+    ok, _r, _tco, _rat = evaluate_credit_spread_tco_gate(
+        leg_tuples,
+        gross_credit_inr=float(credit_per_unit) * float(quantity),
+        exchange=opt_exchange,
+        trade_date=session_date,
+        broker=cfg.broker,
+        broker_plan=cfg.broker_plan,
+    )
+    return ok
+
+
 def _settle_spread_trade(
     *,
     sleeve: str,
@@ -167,14 +190,16 @@ def _settle_spread_trade(
 
     for idx_l, (c_meta, open_side) in enumerate(legs):
         sym = str(c_meta["symbol"])
-        p_in = max(0.05, float(entry_marks[sym]))
-        p_out = max(0.05, float(exit_marks[sym]))
+        p_in = round_to_tick(float(entry_marks[sym]), 0.05, mode="nearest", min_tick=True)
+        p_out = round_to_tick(float(exit_marks[sym]), 0.05, mode="nearest", min_tick=True)
         if open_side == "BUY":
-            f_in, f_out = p_in * (1.0 + slip_frac), max(0.01, p_out * (1.0 - slip_frac))
+            f_in = round_to_tick(p_in * (1.0 + slip_frac), 0.05, mode="up", min_tick=True)
+            f_out = round_to_tick(p_out * (1.0 - slip_frac), 0.05, mode="down", min_tick=True)
             leg_gross, leg_after_slip = (p_out - p_in) * quantity, (f_out - f_in) * quantity
             close_side = "SELL"
         else:
-            f_in, f_out = max(0.01, p_in * (1.0 - slip_frac)), p_out * (1.0 + slip_frac)
+            f_in = round_to_tick(p_in * (1.0 - slip_frac), 0.05, mode="down", min_tick=True)
+            f_out = round_to_tick(p_out * (1.0 + slip_frac), 0.05, mode="up", min_tick=True)
             leg_gross, leg_after_slip = (p_in - p_out) * quantity, (f_in - f_out) * quantity
             close_side = "BUY"
         total_slip += max(0.0, leg_gross - leg_after_slip)
@@ -536,8 +561,15 @@ def evaluate_gg4_session(
                 if sc and sp and lc and lp:
                     legs = [(sc, "SELL"), (lc, "BUY"), (sp, "SELL"), (lp, "BUY")]
                     cred = (sc["ltp"] + sp["ltp"]) - (lc["ltp"] + lp["ltp"])
-                    if cred > 2.0:
-                        qty = lot_sz * 2
+                    qty = lot_sz * 2
+                    if cred > 2.0 and _passes_credit_tco_parity_gate(
+                        legs,
+                        credit_per_unit=cred,
+                        quantity=qty,
+                        opt_exchange=opt_exchange,
+                        session_date=session_date,
+                        cfg=cfg,
+                    ):
                         ex_ts, ex_marks = _simulate_exit_walk(
                             legs=legs,
                             flow_type="NET_CREDIT",
@@ -591,6 +623,15 @@ def evaluate_gg4_session(
                             legs = [(sc, "SELL"), (lc, "BUY"), (sp, "SELL"), (lp, "BUY")]
                             cred = (sc["ltp"] + sp["ltp"]) - (lc["ltp"] + lp["ltp"])
                             qty = lot_sz * 3
+                            if not _passes_credit_tco_parity_gate(
+                                legs,
+                                credit_per_unit=cred,
+                                quantity=qty,
+                                opt_exchange=opt_exchange,
+                                session_date=session_date,
+                                cfg=cfg,
+                            ):
+                                continue
                             ex_ts, ex_marks = _simulate_exit_walk(
                                 legs=legs,
                                 flow_type="NET_CREDIT",
@@ -671,6 +712,15 @@ def evaluate_gg4_session(
                         ):
                             legs = [(short_leg, "SELL"), (long_leg, "BUY")]
                             qty = lot_sz * 3
+                            if not _passes_credit_tco_parity_gate(
+                                legs,
+                                credit_per_unit=cred,
+                                quantity=qty,
+                                opt_exchange=opt_exchange,
+                                session_date=session_date,
+                                cfg=cfg,
+                            ):
+                                continue
                             sl_mult = max(0.25, float(cfg.s2_sl_credit_mult))
                             ex_ts, ex_marks = _simulate_exit_walk(
                                 legs=legs,

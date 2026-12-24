@@ -718,6 +718,17 @@ class DataSyncScheduler:
                     )
                     await asyncio.to_thread(self.sync_premarket_levels)
 
+            # Active-session index option-chain snapshot archival (builds real L2/IV replay lake)
+            if now_ist.time().hour >= 9 and (
+                now_ist.time().hour > 9 or now_ist.time().minute >= 15
+            ):
+                try:
+                    from engine.option_chain_archiver import archive_active_index_option_chains
+
+                    await asyncio.to_thread(archive_active_index_option_chains)
+                except Exception as exc_oc:
+                    logger.debug(f"[DataSync] Option-chain archive sweep skipped: {exc_oc}")
+
         # Check 1: Post-Market EOD sync (Runs between 16:00 and 19:00 IST on trading days)
         if 16 <= now_ist.hour < 19:
             if self._last_eod_sync_date != today_str:

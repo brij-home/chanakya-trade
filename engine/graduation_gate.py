@@ -139,6 +139,16 @@ def evaluate_live_graduation_scorecard(
             "db_file": db_file.name,
             "hanging_inflight_orders": hang,
         }
+        try:
+            from config.paths import app_data_path as _adp
+
+            if db_file.name != "oms.db" and _adp("oms.db").exists():
+                oms_details["split_brain_warning"] = (
+                    "Consolidated oms.db exists in DATA_ROOT while CHANAKYA_USE_CONSOLIDATED_DBS!=1; "
+                    "reading legacy orders.db may hide real reconciliation/TCO counts."
+                )
+        except Exception as _exc_sb:
+            logger.debug("[graduation_gate] Split-brain check skipped: %s", _exc_sb)
         if not oms_ok:
             blockers.append(f"OMS not clean: schema_v={ver}, hanging_inflight={hang}")
     except Exception as exc:
