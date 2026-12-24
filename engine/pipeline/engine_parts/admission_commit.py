@@ -263,6 +263,46 @@ class EngineAdmissionCommitMixin:
                     actor="RECORD_ALERT",
                 )
 
+            # Stamp manual-alert capital-aware economics (SSOT: reference capital + tariff + lot size).
+            try:
+                from datetime import date as _date_eco
+                from engine.alert_economics import evaluate_option_vehicle_economics
+                from engine.alert_expiry import is_alert_option_premium_level
+
+                if is_alert_option_premium_level(alert):
+                    _m_eco = alert.metrics if isinstance(alert.metrics, dict) else {}
+                    _prem_eco = float(
+                        getattr(alert, "trigger_level", 0.0) or getattr(alert, "ltp", 0.0) or 0.0
+                    )
+                    _sl_lvl_eco = float(getattr(alert, "stop_loss", 0.0) or 0.0)
+                    _sl_pts_eco = abs(_prem_eco - _sl_lvl_eco)
+                    _exp_raw_eco = getattr(alert, "expiry_date", None)
+                    _exp_d_eco = (
+                        _date_eco.fromisoformat(str(_exp_raw_eco)[:10]) if _exp_raw_eco else None
+                    )
+                    if _prem_eco > 0 and _sl_pts_eco > 0:
+                        _hz_eco = str(
+                            getattr(alert, "time_horizon", None)
+                            or _m_eco.get("horizon")
+                            or "INTRADAY"
+                        ).upper()
+                        _vix_raw_eco = _m_eco.get("india_vix") or _m_eco.get("vix")
+                        _vix_eco = float(_vix_raw_eco) if _vix_raw_eco else None
+                        _eco_verdict = evaluate_option_vehicle_economics(
+                            symbol=str(getattr(alert, "symbol", "")),
+                            option_premium=_prem_eco,
+                            option_sl_pts=_sl_pts_eco,
+                            horizon=_hz_eco,
+                            expiry_date=_exp_d_eco,
+                            vix=_vix_eco,
+                            dte=_m_eco.get("dte"),
+                        )
+                        if not isinstance(alert.metrics, dict):
+                            alert.metrics = {}
+                        alert.metrics["alert_economics"] = _eco_verdict.to_dict()
+            except Exception as _eco_exc:
+                logger.debug("[AutoAlertEngine] Alert economics stamp skipped: %s", _eco_exc)
+
             # Commit any deferred Directional Supremacy Reversals only now that the incoming alert passed all gates
             for (
                 _sup_a,

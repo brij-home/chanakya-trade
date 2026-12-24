@@ -1760,12 +1760,50 @@ class AutoAlert:
                     f"Micro-Risk Noise Trap: Stop-loss distance (₹{risk_dist:,.2f}) is < 0.05% of entry (₹{entry_ref:,.2f})",
                 )
 
-            # Cash Equity Daily Circuit Limit Guard (NSE/BSE max 20% single-day bands)
+            # Cash Equity Daily Circuit Limit Guard (NSE/BSE max 20% single-day bands).
+            # Exclude index underlyings, neutral/multi-leg option structures, and F&O contracts.
             exch_str = str(self.exchange or "NSE").upper()
+            _sym_root = (
+                str(self.symbol or "")
+                .upper()
+                .replace("NSE:", "")
+                .replace("BSE:", "")
+                .replace("NFO:", "")
+                .replace("BFO:", "")
+                .strip()
+            )
+            _is_index_root = _sym_root in (
+                "NIFTY",
+                "NIFTY 50",
+                "NIFTY50",
+                "BANKNIFTY",
+                "NIFTY BANK",
+                "FINNIFTY",
+                "MIDCPNIFTY",
+                "SENSEX",
+                "BSE SENSEX",
+                "BANKEX",
+            )
+            _dir_u = str(getattr(self, "direction", "") or "").upper()
+            _atype_u = str(getattr(self, "alert_type", "") or "").upper()
+            _is_neutral_or_spread = (
+                _dir_u in ("NEUTRAL", "DELTA_NEUTRAL", "NON_DIRECTIONAL")
+                or _atype_u
+                in (
+                    "IRON_CONDOR_PINNING",
+                    "IRON_CONDOR",
+                    "DEFINED_RISK_NEUTRAL",
+                    "STRADDLE",
+                    "STRANGLE",
+                )
+                or bool(getattr(self, "is_multileg", False))
+            )
             is_cash_equity = (
                 not is_opt
+                and not _is_index_root
+                and not _is_neutral_or_spread
                 and exch_str in ("NSE", "BSE")
-                and not str(self.symbol).endswith("FUT")
+                and not _sym_root.endswith("FUT")
                 and getattr(self, "time_horizon", "INTRADAY") == "INTRADAY"
             )
             if is_cash_equity and entry_ref > 0 and not is_test:

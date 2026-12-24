@@ -64,14 +64,16 @@ class FinanceSearchResult:
         return not self.error
 
     def as_prompt_text(self, max_chars: int = MAX_SUMMARY_CHARS) -> str:
-        """Return compact text for injecting into LLM prompts."""
+        """Return compact untrusted-data-enveloped text for injecting into LLM prompts."""
         if self.error:
             return ""
+        from agent.prompt_security import wrap_untrusted_text
+
         text = self.summary.strip()[:max_chars]
         if self.citations:
-            sources = "\n".join(f"  • {u}" for u in self.citations[:3])
+            sources = "\n".join(f"  - {u}" for u in self.citations[:3])
             text += f"\n\nSources:\n{sources}"
-        return text
+        return wrap_untrusted_text(text, source="perplexity_finance", max_chars=max_chars + 400)
 
 
 # ── Core API call ─────────────────────────────────────────────────

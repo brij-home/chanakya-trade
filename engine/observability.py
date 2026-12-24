@@ -240,7 +240,9 @@ class ProviderFreshnessRecord:
     provider: str
     last_success_at: Optional[float] = None  # epoch seconds
     last_failure_at: Optional[float] = None  # epoch seconds
+    last_tick_at: Optional[float] = None  # epoch seconds (WS streaming liveness)
     total_requests: int = 0
+    total_ticks: int = 0
     stale_count: int = 0
     error_count: int = 0
     consecutive_errors: int = 0
@@ -319,6 +321,7 @@ class ProviderFreshnessRecord:
             "age_seconds": self.age_seconds,
             "is_stale": self.is_stale,
             "total_requests": self.total_requests,
+            "total_ticks": self.total_ticks,
             "stale_count": self.stale_count,
             "stale_rate_pct": self.stale_rate_pct,
             "error_count": self.error_count,
@@ -675,6 +678,20 @@ class ObservabilityRegistry:
             return {"error": str(exc), "status": "ERROR"}
 
     # ── Provider Freshness ────────────────────────────────────────────────────
+
+    def record_provider_tick(self, provider: str) -> None:
+        """Record a live WebSocket tick without inflating REST total_requests/error_rate_pct."""
+        try:
+            now_ts = time.time()
+            with self._lock:
+                rec = self._provider_freshness.setdefault(
+                    provider, ProviderFreshnessRecord(provider=provider)
+                )
+                rec.last_success_at = now_ts
+                rec.last_tick_at = now_ts
+                rec.total_ticks += 1
+        except Exception as e_suppressed:
+            logger.debug(f"[engine.observability] Non-fatal exception suppressed: {e_suppressed}")
 
     def record_provider_success(self, provider: str) -> None:
         """Record a successful data fetch from a provider."""

@@ -90,7 +90,8 @@ VALID_CUSUM_STATES: tuple[str, ...] = (
 
 DEFAULT_STREAM_BASELINES: dict[str, dict[str, Any]] = {
     STREAM_REALIZED_NET_R: {
-        "mu_0": 0.35,
+        # Breakeven null baseline until positive OOS DSR edge is empirically established.
+        "mu_0": 0.0,
         "sigma_0": 1.00,
         "k": 0.5,
         "h": 4.5,
@@ -216,6 +217,9 @@ class CusumStreamState:
             "monitored_stat": round(self.monitored_stat, 4),
             "sample_count": int(self.sample_count),
             "warmup_complete": bool(self.sample_count >= self.min_warmup),
+            "warmup_drift_alert": bool(
+                self.sample_count < self.min_warmup and self.monitored_stat >= float(self.h)
+            ),
             "last_z": round(float(self.last_z), 4),
             "last_value": round(float(self.last_value), 4) if self.last_value is not None else None,
             "state": self.state,
@@ -400,6 +404,7 @@ class CusumWatchdog:
             warn_thr = st.h * st.warn_ratio
 
             if st.sample_count < st.min_warmup:
+                # Preserve NORMAL state until min_warmup completes; severe drift is surfaced via warmup_drift_alert.
                 st.state = "NORMAL"
                 st.cooldown_remaining = 0
             elif stat >= st.h:
@@ -527,8 +532,10 @@ class CusumWatchdog:
                 slip_bps = max(0.0, (slip_inr / notional) * 10_000.0)
             else:
                 slip_bps = float(row.get("total_tco_bps") or 0.0)
-            # Route slippage strictly to asset-class stream (GG4_INDEX vs NON_GG4_STOCK) + symbol,
-            # preventing illiquid stock-option slippage from triggering GLOBAL halts on GG4.
+            # Route slippage strictly to asset-class stream (GG4_INDEX vs NON_GG4_STOCK) + underlying.
+            # Never key CUSUM by expiring option contract symbols (causes orphan keys & <warmup blindness).
+            import re as _re_cusum
+
             self.update(
                 grp,
                 STREAM_EXECUTION_SLIPPAGE_DRAG,
@@ -536,7 +543,10 @@ class CusumWatchdog:
                 record_id=rec_id,
                 _persist=False,
             )
-            if det and det not in ("GLOBAL", grp):
+            _is_option_contract = bool(
+                det and _re_cusum.search(r"\d{2}[A-Z0-9]{2,}\d+(?:CE|PE)$", det)
+            )
+            if det and not _is_option_contract and det not in ("GLOBAL", grp):
                 self.update(
                     det,
                     STREAM_EXECUTION_SLIPPAGE_DRAG,
@@ -606,6 +616,7 @@ class CusumWatchdog:
             alarmed = [s for s in states_list if s["state"] == "ALARM_THROTTLED"]
             cooldown = [s for s in states_list if s["state"] == "COOLDOWN"]
             warnings = [s for s in states_list if s["state"] == "WARNING"]
+            warmup_drift = [s for s in states_list if s.get("warmup_drift_alert")]
             overall_state = (
                 "ALARM_THROTTLED"
                 if alarmed
@@ -617,12 +628,30 @@ class CusumWatchdog:
                 "alarmed_count": len(alarmed),
                 "cooldown_count": len(cooldown),
                 "warning_count": len(warnings),
+                "warmup_drift_count": len(warmup_drift),
+                "warmup_drift_detectors": sorted({s["detector"] for s in warmup_drift}),
                 "alarmed_detectors": sorted({s["detector"] for s in alarmed}),
                 "cooldown_detectors": sorted({s["detector"] for s in cooldown}),
                 "warning_detectors": sorted({s["detector"] for s in warnings}),
                 "streams": states_list,
                 "canonical_streams": list(CANONICAL_CUSUM_STREAMS),
             }
+
+    def prune_orphan_contract_keys(self) -> int:
+        """Remove persisted CUSUM streams keyed by expiring option contract symbols."""
+        import re as _re_cusum
+
+        removed = 0
+        with self._lock:
+            keys = [
+                k for k in self._states if _re_cusum.search(r"\d{2}[A-Z0-9]{2,}\d+(?:CE|PE)$", k[0])
+            ]
+            for k in keys:
+                del self._states[k]
+                removed += 1
+            if removed > 0:
+                self._maybe_persist()
+        return removed
 
     def reset_stream(self, detector: str, stream: Optional[str] = None) -> int:
         """Reset a single detector/stream (or all streams for a detector) cleanly."""

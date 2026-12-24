@@ -181,7 +181,7 @@ class MarketDataStreamRegistry:
             except Exception as e_suppressed:
                 logger.debug(f"[market.streaming] Non-fatal exception suppressed: {e_suppressed}")
         else:
-            get_registry().record_provider_success(event.provider)
+            get_registry().record_provider_tick(event.provider)
         try:
             from market.tick_store import tick_archive
 

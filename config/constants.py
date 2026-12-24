@@ -357,3 +357,62 @@ def is_bearish_direction(direction: Any, option_type: Any = None) -> bool:
     if str(option_type or "").upper().strip() == OptionSide.PE:
         return True
     return str(direction or "").upper().strip() in BEARISH_DIRECTIONS
+
+
+# ── Manual-Alert Reference Capital, Tariff & RR SSOT (Dec 2026 Audit) ────────
+
+#: Default reference capital for manual-alert sizing across Zerodha/Fyers/etc. (ignores live broker balance).
+DEFAULT_ALERT_REFERENCE_CAPITAL_INR: float = 200_000.0
+
+#: Conservative flat-fee tariff so alert economics remain valid on Zerodha (INR 20) as well as Fyers Prime (INR 15).
+DEFAULT_ALERT_BROKER_TARIFF: str = "STANDARD"
+
+#: Maximum roundtrip friction (statutory + brokerage + est. slippage) as fraction of 1R stop risk for naked intraday options.
+MAX_FRICTION_TO_STOP_RATIO: float = 0.12
+
+#: Maximum option-premium stop-loss fraction for intraday entries (empirical Dec 2026: SL >= 18% loses across naked, debit, credit & ratio -> STALK_PULLBACK).
+MAX_NAKED_OPTION_SL_PCT: float = 0.18
+
+#: Canonical minimum reward:risk thresholds by trade horizon & vehicle (single SSOT).
+MIN_RR_BY_HORIZON: dict[str, float] = {
+    "INTRADAY_MIN": 1.5,
+    "INTRADAY_NAKED": 2.0,
+    "INTRADAY_SPREAD": 1.25,
+    "SWING_SPREAD": 1.5,
+    "POSITIONAL_SPREAD": 1.5,
+    "CREDIT_SPREAD": 0.25,
+}
+
+#: Core active brokers enabled by default; remaining 9 legacy adapters stay gated behind env flag.
+ACTIVE_CORE_BROKERS: frozenset[str] = frozenset({"fyers", "flattrade", "mock"})
+
+
+def get_alert_reference_capital_inr() -> float:
+    """Return validated reference capital (INR) for alert sizing (ignores empty/unfunded broker accounts)."""
+    raw = os.environ.get("ALERT_REFERENCE_CAPITAL_INR", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_ALERT_REFERENCE_CAPITAL_INR
+
+
+def get_alert_broker_tariff() -> str:
+    """Return configured alert cost-basis tariff ('STANDARD' | 'PRIME' | 'FLATTRADE')."""
+    raw = os.environ.get("ALERT_BROKER_TARIFF", DEFAULT_ALERT_BROKER_TARIFF).strip().upper()
+    if raw in ("STANDARD", "PRIME", "FLATTRADE"):
+        return raw
+    return DEFAULT_ALERT_BROKER_TARIFF
+
+
+def is_legacy_brokers_enabled() -> bool:
+    """Return True only when owner explicitly opts into non-core legacy broker adapters."""
+    return os.environ.get("CHANAKYA_ENABLE_LEGACY_BROKERS", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )

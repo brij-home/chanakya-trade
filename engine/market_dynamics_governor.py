@@ -161,8 +161,30 @@ def get_volatility_regime_strict(vix: Optional[float] = None) -> tuple[str, Opti
     return "CRISIS_VIX", vix, False
 
 
+def _is_symbol_expiring_today(symbol: str, ref_dt: Optional[datetime] = None) -> bool:
+    """Resolve whether `symbol` has an active expiry on `ref_dt`'s IST date via SSOT `market.calendar.is_expiry_day`."""
+    clean = canonical_symbol(symbol).upper()
+    if clean not in BENCHMARK_INDICES and not is_derivative_eligible(clean):
+        return False
+    dt_ist = ref_dt or datetime.now(IST)
+    if dt_ist.tzinfo is None:
+        dt_ist = dt_ist.replace(tzinfo=IST)
+    else:
+        dt_ist = dt_ist.astimezone(IST)
+    exch = "BSE" if clean in ("SENSEX", "BANKEX") else "NSE"
+    try:
+        from market.calendar import is_expiry_day
+
+        return bool(is_expiry_day(clean, ref_date=dt_ist.date(), exchange=exch))
+    except Exception as exc_exp:
+        logger.debug(
+            "[MarketDynamicsGovernor] Expiry-day lookup unavailable for %s: %s", clean, exc_exp
+        )
+        return False
+
+
 def get_volatility_regime(vix: Optional[float] = None) -> tuple[str, float]:
-    """Classify the macro volatility environment using India VIX via `get_volatility_regime_strict`."""
+    """Legacy compatibility wrapper — prefer `get_volatility_regime_strict()` for fail-closed logic."""
     tier, val, unavailable = get_volatility_regime_strict(vix)
     if unavailable or val is None:
         return "NORMAL_VIX", 14.0
@@ -366,7 +388,10 @@ class MarketDynamicsGovernor:
             else:
                 phase = "LATE_SESSION_EXTENSION"
         else:
-            phase = get_intraday_phase(as_of_time, is_expiry_session=False)
+            phase = get_intraday_phase(
+                as_of_time,
+                is_expiry_session=_is_symbol_expiring_today(clean_sym, as_of_time),
+            )
 
         # 2. Evaluate Volatility Regime
         vix_val = vix_override if vix_override is not None else self._fetch_live_vix()
@@ -423,8 +448,12 @@ class MarketDynamicsGovernor:
             min_rvol *= 1.25  # Require even higher volume to trust a breakout on a wide-CPR day
 
         # Stop-Loss ATR Multiplier: SL = 1.0 * (VIX / 14.0)^0.65
-        vix_factor = (safe_vix / 14.0) ** 0.65
-        base_sl_atr = 1.0 * vix_factor
+        # Never tighten stops to 0.8x floor when VIX is unavailable; hold neutral 1.0x and fail closed below.
+        if vix_unavail:
+            base_sl_atr = 1.0
+        else:
+            vix_factor = (safe_vix / 14.0) ** 0.65
+            base_sl_atr = 1.0 * vix_factor
 
         if tier == "INDEX":
             sl_atr = max(0.8, min(2.0, base_sl_atr))
@@ -456,7 +485,13 @@ class MarketDynamicsGovernor:
 
         # ── 5. Vehicle & Mandate Selection ────────────────────────────────────
 
-        if delivery_quarantine:
+        if vix_unavail:
+            mandate = "SUPPRESS_NEW_ENTRIES"
+            is_breakout_allowed = False
+            is_mean_rev_favored = False
+            preferred_vehicle = "NO_TRADE_VIX_UNAVAILABLE"
+            rationale = "India VIX unavailable or stale: breakout entries suppressed fail-closed (no synthetic default)."
+        elif delivery_quarantine:
             mandate = "POUNCE_MOMENTUM"
             is_breakout_allowed = True
             is_mean_rev_favored = False
@@ -584,7 +619,7 @@ class MarketDynamicsGovernor:
                 "cas_phase": cas_phase(now_ist),
             },
             "sample_index_calibration": self.get_calibration(
-                "NIFTY", vix_override=(float(current_vix) if has_live_vix else 0.0)
+                "NIFTY", vix_override=(float(current_vix) if has_live_vix else None)
             ).to_dict(),
         }
 
