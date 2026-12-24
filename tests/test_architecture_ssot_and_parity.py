@@ -163,3 +163,47 @@ def test_tbt_depth_parser_module_ceiling_and_facade_parity():
     assert parsed["status"] == "LIVE"
     assert parsed["obi_50"] > 0
     assert parsed["spread"] == 0.5
+
+
+def test_wave4_extracted_modules_ceiling_and_facade_parity():
+    for rel in (
+        "brokers/flattrade_parsers.py",
+        "bot/telegram_formatting.py",
+        "engine/alert_model_integrity.py",
+        "engine/alert_model_expiry.py",
+        "engine/alert_evaluator_drc.py",
+    ):
+        assert len(Path(rel).read_text(encoding="utf-8").splitlines()) < 800, rel
+
+    from brokers.flattrade import (
+        _compute_flattrade_ws_backoff,
+        _encode_jdata_form,
+        extract_noren_depth_levels,
+    )
+    from bot.telegram_bot import (
+        _md_to_html,
+        build_alert_execution_keyboard,
+        format_telegram_push_payload,
+        sanitize_reply_markup,
+        sanitize_telegram_html,
+    )
+    from engine.alert_evaluator_drc import evaluate_dynamic_risk_compression
+    from engine.alert_model_expiry import is_alert_expired
+    from engine.alert_model_integrity import (
+        normalize_alert_target_hierarchy,
+        validate_alert_data_integrity,
+    )
+
+    assert callable(_compute_flattrade_ws_backoff)
+    assert callable(_encode_jdata_form)
+    bids, asks = extract_noren_depth_levels({"bp1": "100.5", "bq1": "10", "sp1": "101", "sq1": "5"})
+    assert bids[0]["price"] == 100.5 and asks[0]["qty"] == 5
+    assert "<b>hi</b>" in _md_to_html("**hi**")
+    assert "&lt; 0.5%" in sanitize_telegram_html("<b>x</b> < 0.5%")
+    assert callable(build_alert_execution_keyboard)
+    assert callable(sanitize_reply_markup)
+    assert callable(format_telegram_push_payload)
+    assert callable(validate_alert_data_integrity)
+    assert callable(normalize_alert_target_hierarchy)
+    assert callable(is_alert_expired)
+    assert callable(evaluate_dynamic_risk_compression)

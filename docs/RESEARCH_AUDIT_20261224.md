@@ -182,6 +182,18 @@ Per `docs/SAFETY_CONTRACTS.md`, historical production files were **not** silentl
 4. **Signature-Safe `_safe_float` Deduplication:**
    - Replaced duplicate `(val, default=0.0) -> float` definitions in [smt_scanner.py](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/analysis/smt_scanner.py) and [fyers_screener_funnel.py](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/market/fyers_screener_funnel.py) with `from config.env_flags import safe_float as _safe_float`.
 
+---
+
+## 12. Wave 3 Commit (`d4553d2`) & Wave 4 Monolith Extractions (24 Dec 2026)
+
+1. **Wave 3 Committed Locally as `d4553d2`:**
+   - Passed full Shift-Left Pre-Commit Gate (`1,264 passed, 2 skipped, 0 failed` across 26 core + 77 impacted suites in `57.20s`), daemon restarted, live `GET /api/system/data-health` verified `OK 9/9`.
+2. **Wave 4 Cohesive Facade Extractions (5 new pure modules `< 800L`, `~2,056L` moved out of 4 active monoliths):**
+   - [flattrade_parsers.py](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/brokers/flattrade_parsers.py) (**285L**) extracted from [flattrade.py](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/brokers/flattrade.py) (`2,656L -> 2,388L`); replaced local `_num`/`_int` with `config.env_flags.safe_float`/`safe_int`.
+   - [telegram_formatting.py](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/bot/telegram_formatting.py) (**310L**) extracted from [telegram_bot.py](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/bot/telegram_bot.py) (`3,527L -> 3,248L`) using explicit callbacks to keep bot registry/chat state & monkeypatches intact.
+   - [alert_model_integrity.py](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/engine/alert_model_integrity.py) (**645L**) & [alert_model_expiry.py](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/engine/alert_model_expiry.py) (**213L**) extracted from [alert_model.py](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/engine/alert_model.py) (`3,506L -> 2,616L`).
+   - [alert_evaluator_drc.py](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/engine/alert_evaluator_drc.py) (**661L**) extracted from [alert_evaluator.py](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/engine/alert_evaluator.py) (`3,117L -> 2,498L`) with explicit closure callbacks and zero circular imports.
+
 
 
 
