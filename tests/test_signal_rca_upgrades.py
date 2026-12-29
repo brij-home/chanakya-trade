@@ -112,6 +112,7 @@ def test_directional_supremacy_requires_higher_score_and_defers_commit(tmp_path,
     engine._alerts = []
 
     now_dt = datetime.now(IST)
+    active_exp = (now_dt + timedelta(days=27)).strftime("%Y-%m-%d")
     active_time = (now_dt - timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S IST")
     active_ce = AutoAlert(
         alert_id="aa-liquidity-inversion-bse-beartrapsqueeze-20261126",
@@ -129,6 +130,7 @@ def test_directional_supremacy_requires_higher_score_and_defers_commit(tmp_path,
         target_level=180.0,  # RR ~2.33 -> score ~98 * 2.33 = 228
         strike=3950.0,
         option_type="CE",
+        expiry_date=active_exp,
         contract_symbol="NSE:BSE26DEC3950CE",
         confidence=98,
         created_at=active_time,
@@ -154,6 +156,7 @@ def test_directional_supremacy_requires_higher_score_and_defers_commit(tmp_path,
         target_level=160.0,  # RR = 2.0 -> score = 88 * 2.0 = 176 < 228
         strike=3900.0,
         option_type="PE",
+        expiry_date=active_exp,
         contract_symbol="NSE:BSE26DEC3900PE",
         confidence=88,
         created_at=now_dt.strftime("%Y-%m-%d %H:%M:%S IST"),
@@ -184,6 +187,7 @@ def test_directional_supremacy_requires_higher_score_and_defers_commit(tmp_path,
         target_level=110.0,  # Invalid for option buy (target < entry) -> Tier 1 rejects!
         strike=3900.0,
         option_type="PE",
+        expiry_date=active_exp,
         contract_symbol="NSE:BSE26DEC3900PE",
         confidence=99,
         created_at=now_dt.strftime("%Y-%m-%d %H:%M:%S IST"),

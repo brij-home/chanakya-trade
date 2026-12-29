@@ -58,6 +58,7 @@ class UserProfile:
     name: str
     email: str
     broker: str  # "ZERODHA" | "GROWW" | "PAPER"
+    is_prime: Optional[bool] = None
 
 
 @dataclass(slots=True)

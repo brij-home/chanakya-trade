@@ -154,6 +154,7 @@ def test_rbi_calendar_parses_rfc822_published_dates():
     ]
     with (
         patch("market.events._FEEDPARSER_AVAILABLE", True),
+        patch("market.events.RBI_OFFICIAL_MPC_SCHEDULE", ()),
         patch("market.events.feedparser.parse", return_value=fake_feed),
     ):
         items = get_rbi_calendar()

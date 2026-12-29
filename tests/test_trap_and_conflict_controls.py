@@ -1150,9 +1150,11 @@ def test_midcpnifty_and_monthly_stock_option_intraday_calibration():
     1. MIDCPNIFTY 34-DTE ₹385 option MUST NOT get swing-sized 58-pt SL / +116-pt T1.
     2. Monthly stock options >= ₹150 MUST NOT get flat -22% SL / +44% T1 intraday targets.
     """
+    from datetime import date, timedelta
     from engine.trade_plan import calculate_trade_plan, calculate_option_execution_plan
     from engine.option_resolver import resolve_option_contract
 
+    exp_34d = (date.today() + timedelta(days=34)).isoformat()
     tp_mid = calculate_trade_plan(
         symbol="MIDCPNIFTY",
         spot=14180.0,
@@ -1163,11 +1165,11 @@ def test_midcpnifty_and_monthly_stock_option_intraday_calibration():
         trade_plan=tp_mid,
         option_type="CE",
         strike=14175.0,
-        expiry="2026-12-29",
+        expiry=exp_34d,
         option_ltp=385.0,
         lot_size=120,
         spot=14180.0,
-        contract_symbol="NSE:MIDCPNIFTY26DEC14175CE",
+        contract_symbol="NSE:MIDCPNIFTY27JAN14175CE",
     )
     mid_risk = 385.0 - opt_mid["sl_premium"]
     mid_t1_gain = opt_mid["t1_premium"] - 385.0
@@ -1185,11 +1187,11 @@ def test_midcpnifty_and_monthly_stock_option_intraday_calibration():
         trade_plan=tp_stk,
         option_type="CE",
         strike=8300.0,
-        expiry="2026-12-29",
+        expiry=exp_34d,
         option_ltp=280.0,
         lot_size=100,
         spot=8250.0,
-        contract_symbol="NSE:EICHERMOT26DEC8300CE",
+        contract_symbol="NSE:EICHERMOT27JAN8300CE",
     )
     assert (280.0 - opt_stk["sl_premium"]) / 280.0 <= 0.155
     assert (opt_stk["t1_premium"] - 280.0) / 280.0 <= 0.255

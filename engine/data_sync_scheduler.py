@@ -55,10 +55,59 @@ class DataSyncScheduler:
         self._last_matrix_warmup_date: Optional[str] = None
         self._last_events_sync_date: Optional[str] = None
         self._last_tick_compact_date: Optional[str] = None
+        self._last_weekly_hygiene_week: Optional[str] = None
         self._is_syncing = False
 
+    def _hydrate_persisted_latches(self) -> None:
+        """Hydrate last successful run dates from durable platform.db:data_sync_runs."""
+        try:
+            from engine.eod_quality import get_last_successful_sync_dates
+
+            persisted = get_last_successful_sync_dates()
+            mapping = (
+                ("sync_daily_eod", "_last_eod_sync_date"),
+                ("sync_weekly_fundamentals", "_last_fundamentals_sync_date"),
+                ("sync_weekly_symbol_master", "_last_master_sync_date"),
+                ("sync_premarket_levels", "_last_premarket_sync_date"),
+                ("sync_broker_tokens", "_last_token_refresh_date"),
+                ("sync_daily_fno_ban", "_last_fno_ban_sync_date"),
+                ("sync_daily_participant_oi", "_last_participant_oi_sync_date"),
+                ("sync_daily_udiff_bhavcopy", "_last_udiff_sync_date"),
+            )
+            with self._lock:
+                for job_key, attr_name in mapping:
+                    if not getattr(self, attr_name, None) and persisted.get(job_key):
+                        setattr(self, attr_name, persisted[job_key])
+        except Exception as exc:
+            logger.debug("[DataSync] Persisted latch hydration note: %s", exc)
+
+    def _record_run(
+        self,
+        job_name: str,
+        session_date: str,
+        status: str,
+        *,
+        rows_ok: int = 0,
+        rows_failed: int = 0,
+        error_summary: str = "",
+    ) -> None:
+        try:
+            from engine.eod_quality import record_sync_run
+
+            record_sync_run(
+                job_name=job_name,
+                session_date=session_date,
+                status=status,
+                rows_ok=rows_ok,
+                rows_failed=rows_failed,
+                error_summary=error_summary,
+            )
+        except Exception as exc:
+            logger.debug("[DataSync] Sync run persistence skipped for %s: %s", job_name, exc)
+
     def get_sync_status(self) -> Dict[str, Any]:
-        """Return operational state of periodic synchronization engine."""
+        """Return operational state of periodic synchronization engine (hydrated from SQLite)."""
+        self._hydrate_persisted_latches()
         with self._lock:
             return {
                 "running": self._running,
@@ -163,9 +212,18 @@ class DataSyncScheduler:
 
         with self._lock:
             self._last_token_refresh_date = today_str
+        status_tok = "SUCCESS" if not errors else "PARTIAL"
+        self._record_run(
+            "sync_broker_tokens",
+            today_str,
+            status_tok,
+            rows_ok=len(refreshed),
+            rows_failed=len(errors),
+            error_summary="; ".join(errors),
+        )
 
         return {
-            "status": "SUCCESS" if not errors else "PARTIAL",
+            "status": status_tok,
             "refreshed_brokers": refreshed,
             "errors": errors,
             "session_date": today_str,
@@ -210,6 +268,13 @@ class DataSyncScheduler:
 
         primed = store.prime_universe(symbols=all_targets, session_date=target_session)
         self._last_premarket_sync_date = target_session
+        self._record_run(
+            "sync_premarket_levels",
+            target_session,
+            "COMPLETED",
+            rows_ok=len(primed),
+            rows_failed=max(0, len(all_targets) - len(primed)),
+        )
         logger.info(
             f"[DataSync] Pre-market priming complete: {len(primed)} instruments cached in L1 RAM and disk for session {target_session}."
         )
@@ -240,6 +305,12 @@ class DataSyncScheduler:
 
         with self._lock:
             self._last_fno_ban_sync_date = today_str
+        self._record_run(
+            "sync_daily_fno_ban",
+            active_snap.as_of_date or today_str,
+            "SUCCESS",
+            rows_ok=len(getattr(active_snap, "mwpl_limits", {}) or {}),
+        )
         return {
             "status": "SUCCESS",
             "session_date": active_snap.as_of_date,
@@ -263,17 +334,26 @@ class DataSyncScheduler:
         if getattr(summary, "status", "UNAVAILABLE") == "UNAVAILABLE":
             return {"status": "UNAVAILABLE", "session_date": today_str}
 
+        active_as_of = str(getattr(summary, "as_of_date", "") or today_str)[:10]
         with self._lock:
-            self._last_participant_oi_sync_date = today_str
+            self._last_participant_oi_sync_date = active_as_of
+        self._record_run(
+            "sync_daily_participant_oi",
+            active_as_of,
+            "SUCCESS",
+            rows_ok=1,
+        )
         return {
             "status": "SUCCESS",
-            "as_of_date": getattr(summary, "as_of_date", today_str),
+            "as_of_date": active_as_of,
             "provenance": getattr(summary, "provenance", "LIVE_NSE"),
             "market_bias": getattr(summary, "market_bias", "NEUTRAL"),
         }
 
-    def sync_daily_udiff_bhavcopy(self, force: bool = False) -> Dict[str, Any]:
-        """Synchronize official free NSE/BSE UDiFF CM & FO bhavcopies into the Parquet lake."""
+    def sync_daily_udiff_bhavcopy(
+        self, force: bool = False, *, lookback_trading_days: int = 5
+    ) -> Dict[str, Any]:
+        """Synchronize official free NSE/BSE UDiFF CM & FO bhavcopies with gap self-heal."""
         from data.exchange_udiff_sync import ExchangeUDiFFSync
         from market.calendar import is_trading_day
 
@@ -283,21 +363,62 @@ class DataSyncScheduler:
             return {"status": "SKIPPED", "reason": f"{today_str} is not an NSE trading day"}
 
         try:
-            res = ExchangeUDiFFSync().sync_all(today_str)
+            syncer = ExchangeUDiFFSync()
+            res = syncer.sync_all(today_str)
             ok_count = sum(1 for v in (res or {}).values() if getattr(v, "status", "") == "OK")
-            if ok_count > 0:
+            gap_res = syncer.sync_missing_recent_dates(
+                lookback_trading_days=lookback_trading_days,
+                as_of=now_ist.date(),
+            )
+            gap_ok = sum(
+                1
+                for day_map in (gap_res or {}).values()
+                for v in day_map.values()
+                if getattr(v, "status", "") == "OK"
+            )
+            out_status = (
+                "SUCCESS"
+                if ok_count == len(res or {}) and ok_count > 0
+                else ("PARTIAL" if (ok_count + gap_ok) > 0 else "UNAVAILABLE")
+            )
+            # Only latch today in RAM when ALL segments succeeded; PARTIAL must retry in-process.
+            if out_status == "SUCCESS":
                 with self._lock:
                     self._last_udiff_sync_date = today_str
+            reconcile_dates = sorted(
+                {
+                    today_str,
+                    *(
+                        str(d_k)[:10]
+                        for d_k, dm in (gap_res or {}).items()
+                        if any(getattr(v, "status", "") == "OK" for v in (dm or {}).values())
+                    ),
+                }
+            )
+            reconcile_res: Dict[str, Any] = {}
+            if ok_count > 0 or gap_ok > 0:
+                try:
+                    from engine.eod_quality import reconcile_eod_with_udiff_cm
+
+                    reconcile_res = reconcile_eod_with_udiff_cm(trade_dates=reconcile_dates)
+                except Exception as exc_rec:
+                    logger.debug("[DataSync] UDiFF->EOD reconciliation note: %s", exc_rec)
+            total_rows = sum(int(getattr(v, "rows_written", 0) or 0) for v in (res or {}).values())
+            self._record_run(
+                "sync_daily_udiff_bhavcopy",
+                today_str,
+                out_status,
+                rows_ok=total_rows,
+                rows_failed=max(0, len(res or {}) - ok_count),
+            )
             return {
-                "status": "SUCCESS"
-                if ok_count == len(res or {}) and ok_count > 0
-                else ("PARTIAL" if ok_count > 0 else "UNAVAILABLE"),
+                "status": out_status,
                 "session_date": today_str,
                 "segments_ok": ok_count,
                 "segments_total": len(res or {}),
-                "total_rows": sum(
-                    int(getattr(v, "rows_written", 0) or 0) for v in (res or {}).values()
-                ),
+                "gap_segments_healed": gap_ok,
+                "total_rows": total_rows,
+                "eod_reconcile": reconcile_res,
             }
         except Exception as exc:
             logger.warning(f"[DataSync] UDiFF bhavcopy sync failed: {exc}")
@@ -338,7 +459,10 @@ class DataSyncScheduler:
                 symbols = [
                     "NIFTY",
                     "BANKNIFTY",
+                    "FINNIFTY",
+                    "MIDCPNIFTY",
                     "SENSEX",
+                    "BANKEX",
                     "INDIAVIX",
                     "RELIANCE",
                     "TCS",
@@ -347,14 +471,31 @@ class DataSyncScheduler:
                     "ICICIBANK",
                 ]
             else:
-                for _must in ("NIFTY", "BANKNIFTY", "SENSEX", "INDIAVIX"):
+                for _must in (
+                    "NIFTY",
+                    "BANKNIFTY",
+                    "FINNIFTY",
+                    "MIDCPNIFTY",
+                    "SENSEX",
+                    "BANKEX",
+                    "INDIAVIX",
+                ):
                     if _must not in symbols:
                         symbols.append(_must)
 
-            # 2. Delta-sync EOD bars
+            # 2. Primary cash-equity EOD source: official NSE udiff_cm Parquet (0 REST calls, unadjusted + delivery%)
+            udiff_primary: Dict[str, Any] = {}
+            try:
+                from engine.eod_quality import reconcile_eod_with_udiff_cm
+
+                udiff_primary = reconcile_eod_with_udiff_cm(trade_dates=[today_str])
+            except Exception as exc_up:
+                logger.debug(f"[DataSync] udiff_cm primary reconcile skipped: {exc_up}")
+
+            # 3. Delta-sync remaining stale symbols (indices, INDIAVIX, new/renamed listings, fallback)
             res = sync_universe_eod(symbols, force=force, exchange="NSE")
 
-            # 3. Sanity envelope audit
+            # 4. Sanity envelope audit
             repair_res = repair_eod_store_anomalies()
 
             # 4. Truncate checkpoint WAL
@@ -374,10 +515,17 @@ class DataSyncScheduler:
 
             with self._lock:
                 self._last_eod_sync_date = today_str
+            self._record_run(
+                "sync_daily_eod",
+                today_str,
+                "SUCCESS",
+                rows_ok=int(res.get("synced_count", 0) or 0),
+                rows_failed=int(res.get("failed_count", 0) or 0),
+            )
 
             logger.info(
                 f"[DataSync] EOD sync completed for {len(symbols)} symbols. "
-                f"Updated: {res.get('updated_symbols', 0)}, New bars: {res.get('total_new_bars', 0)}, "
+                f"Synced: {res.get('synced_count', 0)}, Failed: {res.get('failed_count', 0)}, "
                 f"Tick segments compacted: {tick_compacted}, expired partitions purged: {tick_purged}."
             )
             return {
@@ -386,6 +534,7 @@ class DataSyncScheduler:
                 "universe": universe,
                 "symbols_count": len(symbols),
                 "sync_result": res,
+                "udiff_primary": udiff_primary,
                 "envelope_repairs": repair_res,
                 "tick_compacted": tick_compacted,
                 "tick_purged": tick_purged,
@@ -599,6 +748,12 @@ class DataSyncScheduler:
             self._checkpoint_wal()
             with self._lock:
                 self._last_fundamentals_sync_date = today_str
+            self._record_run(
+                "sync_weekly_fundamentals",
+                today_str,
+                "SUCCESS",
+                rows_ok=int(saved_funds or 0) + int(saved_forensics or 0),
+            )
 
             return {
                 "status": "SUCCESS",
@@ -640,6 +795,15 @@ class DataSyncScheduler:
 
         with self._lock:
             self._last_master_sync_date = today_str
+        ok_m = sum(1 for v in results.values() if v.get("status") == "SUCCESS")
+        err_m = len(results) - ok_m
+        self._record_run(
+            "sync_weekly_symbol_master",
+            today_str,
+            "SUCCESS" if err_m == 0 else "PARTIAL",
+            rows_ok=ok_m,
+            rows_failed=err_m,
+        )
 
         return {
             "status": "SUCCESS",
@@ -648,6 +812,62 @@ class DataSyncScheduler:
         }
 
     # ── 4. Deep Full Re-Sync from Scratch ────────────────────────────
+
+    def sync_weekly_hygiene(self, *, force: bool = False) -> Dict[str, Any]:
+        """Weekly off-market maintenance sweep: compact lake/bars, reap locks, audit quality & integrity."""
+        now_ist = datetime.now(IST)
+        today_str = now_ist.strftime("%Y-%m-%d")
+        iso = now_ist.isocalendar()
+        week_key = f"{iso.year}-W{iso.week:02d}"
+        with self._lock:
+            if not force and self._last_weekly_hygiene_week == week_key:
+                return {"status": "SKIPPED", "reason": "already_ran_this_week", "week": week_key}
+
+        t_res: Dict[str, Any] = {"week": week_key, "session_date": today_str}
+        errors: list[str] = []
+        try:
+            from engine.historical_warehouse import HistoricalWarehouse
+
+            t_res["historical_segments_compacted"] = HistoricalWarehouse().compact_all()
+        except Exception as exc_hw:
+            errors.append(f"hist_compact:{exc_hw}")
+        try:
+            from scripts.compact_lake import compact_lake_recursive, reap_stale_warehouse_locks
+
+            t_res["lake_compact"] = compact_lake_recursive(execute=True, min_files=2)
+            t_res["locks_reaped"] = reap_stale_warehouse_locks(execute=True)
+        except Exception as exc_cl:
+            errors.append(f"lake_compact:{exc_cl}")
+        try:
+            from engine.eod_quality import audit_eod_quality
+
+            t_res["eod_quality_status"] = audit_eod_quality().get("status")
+        except Exception as exc_eq:
+            errors.append(f"eod_quality:{exc_eq}")
+        try:
+            from engine.foundation_integrity import run_foundation_integrity_audit
+
+            fi = run_foundation_integrity_audit()
+            t_res["foundation_verdict"] = fi.get("verdict")
+            t_res["foundation_issue_counts"] = fi.get("issue_counts")
+        except Exception as exc_fi:
+            errors.append(f"foundation_integrity:{exc_fi}")
+
+        status = "SUCCESS" if not errors else "PARTIAL"
+        with self._lock:
+            if status == "SUCCESS":
+                self._last_weekly_hygiene_week = week_key
+        self._record_run(
+            "sync_weekly_hygiene",
+            today_str,
+            status,
+            rows_ok=int(t_res.get("historical_segments_compacted") or 0),
+            rows_failed=len(errors),
+            error_summary="; ".join(errors),
+        )
+        t_res["status"] = status
+        t_res["errors"] = errors
+        return t_res
 
     def run_full_system_resync(self, universe: str = "NIFTY500") -> Dict[str, Any]:
         """
@@ -782,8 +1002,9 @@ class DataSyncScheduler:
                 except Exception as exc_oc:
                     logger.debug(f"[DataSync] Option-chain archive sweep skipped: {exc_oc}")
 
-        # Check 1: Post-Market EOD sync (Runs between 16:00 and 19:00 IST on trading days)
-        if 16 <= now_ist.hour < 19:
+        # Check 1: Post-Market EOD sync (runs post-16:00 IST until done — survives post-19:00 restarts)
+        self._hydrate_persisted_latches()
+        if now_ist.weekday() < 5 and now_ist.hour >= 16:
             if self._last_eod_sync_date != today_str:
                 await asyncio.to_thread(self.sync_daily_eod)
 
@@ -809,7 +1030,10 @@ class DataSyncScheduler:
                     f"[DataSync] Off-market TickWarehouse compaction sweep absorbed {compacted} segment(s) (slot={_compact_slot})."
                 )
                 try:
-                    from engine.data_health_contract import evaluate_data_health_contract
+                    from engine.data_health_contract import (
+                        evaluate_data_health_contract,
+                        maybe_dispatch_weekly_cliff_digest,
+                    )
 
                     dh = evaluate_data_health_contract()
                     if dh.get("status") == "OK":
@@ -826,13 +1050,14 @@ class DataSyncScheduler:
                             f"[DataSync] DataHealthContract: {dh.get('status')} "
                             f"{dh.get('checks_ok')}/{dh.get('checks_total')} (non-OK={bad_checks})"
                         )
+                    maybe_dispatch_weekly_cliff_digest(dh)
                 except Exception as exc_dh:
                     logger.debug(f"[DataSync] DataHealthContract check skipped: {exc_dh}")
 
             await asyncio.to_thread(_compact_ticks)
 
-        # Check 1a: Official NSE EOD F&O Ban / MWPL & Participant OI (published ~18:00-19:30 IST)
-        if now_ist.weekday() < 5 and 18 <= now_ist.hour < 21:
+        # Check 1a: Official NSE EOD F&O Ban / MWPL, Participant OI & UDiFF (extended to 23:00 IST for expiry-day drops)
+        if now_ist.weekday() < 5 and 18 <= now_ist.hour < 23:
             if self._last_eod_fno_ban_sync_date != today_str:
                 res_ban = await asyncio.to_thread(self.sync_daily_fno_ban, force=True)
                 if isinstance(res_ban, dict) and res_ban.get("status") == "SUCCESS":
@@ -852,6 +1077,14 @@ class DataSyncScheduler:
         if now_ist.weekday() < 5 and (in_post_offpeak or in_pre_offpeak):
             if self._last_offpeak_fno_sync_date != today_str:
                 await asyncio.to_thread(self.sync_offpeak_fno_prime_backfill)
+
+        # Check 2: Weekly off-market hygiene sweep (Friday >= 17:00 IST or weekend)
+        iso_now = now_ist.isocalendar()
+        _wk_key = f"{iso_now.year}-W{iso_now.week:02d}"
+        if (now_ist.weekday() >= 5 or (now_ist.weekday() == 4 and now_ist.hour >= 17)) and (
+            self._last_weekly_hygiene_week != _wk_key
+        ):
+            await asyncio.to_thread(self.sync_weekly_hygiene)
 
         # Check 2: Saturday Fundamentals Sync (Runs Saturday between 02:00 and 06:00 IST)
         if now_ist.weekday() == 5 and 2 <= now_ist.hour < 6:
@@ -950,14 +1183,16 @@ class DataSyncScheduler:
     def _resolve_universe_symbols(self, universe_name: str) -> List[str]:
         """Resolve universe tickers from centralized analysis.universe module."""
         try:
-            from analysis.universe import get_universe_symbols
+            from analysis.universe import get_universe
 
-            syms = get_universe_symbols(universe_name)
+            syms = get_universe(universe_name)
             if syms:
                 return list(syms)
-        except Exception as e_suppressed:
+        except Exception as exc_u:
             logger.debug(
-                f"[engine.data_sync_scheduler] Non-fatal exception suppressed: {e_suppressed}"
+                "[engine.data_sync_scheduler] get_universe fallback for %s: %s",
+                universe_name,
+                exc_u,
             )
 
         # Fallback to nifty500.json

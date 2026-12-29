@@ -209,7 +209,12 @@ def test_warehouse_iv_surface_recovers_missing_spot_from_bars(monkeypatch, tmp_p
         lambda sym, interval="5m": mock_bars if sym == "SENSEX" else pd.DataFrame(),
     )
 
-    snap = build_iv_surface_from_warehouse("SENSEX", persist=False)
+    snap = build_iv_surface_from_warehouse(
+        "SENSEX",
+        date_str=snap_dt.strftime("%Y-%m-%d"),
+        now_dt=snap_dt,
+        persist=False,
+    )
     assert snap.status == "AVAILABLE"
     assert snap.atm_iv_30d is not None and 15.0 <= snap.atm_iv_30d <= 18.0
 

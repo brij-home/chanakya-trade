@@ -2,7 +2,7 @@
 engine/quantstats_report.py
 ────────────────────────────
 Institutional QuantStats & Risk Analytics Reporting Engine for ChanakyaTrade.
-Inspired by FyersDev/fyers-skills performance tear sheets.
+Inspired by FyersTech/fyers-skills performance tear sheets.
 
 Features:
   - Generates institutional HTML tear sheets with monthly return heatmaps,

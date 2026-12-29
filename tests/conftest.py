@@ -530,6 +530,7 @@ def sanitize_test_env(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRe
         # Modules exposing uniform `reset_all()` lifecycle hook:
         _uniform_reset_modules = (
             "market.clock_sync",
+            "market.corporate_actions",
             "market.quotes",
             "market.history",
             "market.options",
@@ -543,6 +544,8 @@ def sanitize_test_env(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRe
             "market.commodity_macro",
             "market.crypto_options",
             "engine.daily_levels",
+            "engine.eod_quality",
+            "engine.sync_runs_ledger",
             "engine.market_regime_gate",
             "engine.index_velocity",
             "engine.conviction_score",

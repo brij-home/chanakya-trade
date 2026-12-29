@@ -14,8 +14,8 @@
 - AI-Powered Strategic Quant Terminal & Multi-Agent Intelligence for Indian Markets (`NSE/BSE/NFO/BFO/MCX`), default discovery profile `FNO_ONLY` (`config.discovery_policy`)
 - Terminal CLI (`app/`) + Electron/React desktop app (`macos-app/`)
 - FastAPI sidecar on configurable port (default `8765` via `DEFAULT_SIDECAR_PORT` / `getBaseUrl()`)
-- Brokers: Fyers Prime (primary data + execution), Flattrade Pi (secondary data/execution standby failover), Zerodha, Angel One, Groww, Upstox, Dhan, Stoxkart, Kotak Neo, m.Stock
-- AI providers: Groq (`qwen/qwen3.8-27b`, `openai/gpt-oss-120b`), Gemini (`gemini-3.8-flash`), Anthropic (`claude-sonnet-4-7`), OpenAI (`gpt-4o`), NVIDIA NIM, OpenRouter
+- Brokers: Fyers Prime (primary data + execution; ₹10/order API eff. 24 Dec 2026), Flattrade Pi Connect v2 (secondary hot standby failover), Mock (tests/demo only); legacy broker adapters stay disabled by default
+- AI providers: Groq (`qwen/qwen3.8-27b`, `openai/gpt-oss-120b`, `openai/gpt-oss-20b`), Gemini (`gemini-3.8-flash`, `gemini-3.5-flash-lite`), Anthropic (`claude-sonnet-5-5`, `claude-haiku-5-5`), OpenAI (`gpt-6-luna` replacing `gpt-4o` ahead of 14 Jan 2027 shutdown), NVIDIA NIM, OpenRouter
 
 ## Safety & Truthfulness Guardrails
 - **Paper Default & Owner Qualification**: Default to `TRADING_MODE=PAPER` (`SIMULATE`). Live broker execution strictly requires `TRADING_MODE=EXECUTE`, `ALLOW_LIVE_TRADING=1`, owner-controlled `LIVE_EXECUTION_QUALIFIED=1`, and pilot qualification passing `assert_live_execution_allowed()` + `validate_pretrade()`.

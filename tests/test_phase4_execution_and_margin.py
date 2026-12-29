@@ -195,7 +195,7 @@ def test_cas_order_carryover_lifecycle_and_tco_ledger(tmp_path, monkeypatch):
         assert st_exp == "EXPIRED"
         assert res_st == "RELEASED"
 
-        # Verify TCO attribution uses Fyers Prime ₹15 tariff + charges.py
+        # Verify TCO attribution uses Fyers Prime ₹10 API tariff (eff. 2026-12-24) + charges.py
         tco_row = record_execution_tco(
             order_id=oid_fill,
             account_id="ACC-CAS",
@@ -209,13 +209,13 @@ def test_cas_order_carryover_lifecycle_and_tco_ledger(tmp_path, monkeypatch):
             broker_plan="PRIME",
             routing_mode="PASSIVE_PEG",
         )
-        assert tco_row["brokerage_inr"] == pytest.approx(15.0)
+        assert tco_row["brokerage_inr"] == pytest.approx(10.0)
         assert tco_row["slippage_inr"] == pytest.approx(13.0)
-        assert tco_row["total_tco_inr"] >= tco_row["slippage_inr"] + 15.0
+        assert tco_row["total_tco_inr"] >= tco_row["slippage_inr"] + 10.0
 
         summary = summarize_execution_tco(account_id="ACC-CAS")
         assert summary["trade_count"] == 1
-        assert summary["total_brokerage_inr"] == pytest.approx(15.0)
+        assert summary["total_brokerage_inr"] == pytest.approx(10.0)
     finally:
         ol.close_orders_db()
 

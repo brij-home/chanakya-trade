@@ -67,13 +67,15 @@ TRADING_PLATFORM_DATA_ENV: str = "TRADING_PLATFORM_DATA"
 #: Default data directory name under user home
 DEFAULT_DATA_DIR_NAME: str = ".trading_platform"
 
-# ── F&O Lot Sizes (Official NSE/BSE October 2026 Master — SSOT from market.instruments) ─
+# ── F&O Lot Sizes (Official NSE/BSE Master — Dec 2026 active; Jan 2027+ SENSEX=25 via effective_lot_size) ─
 
 NIFTY_LOT_SIZE: int = 65
 BANKNIFTY_LOT_SIZE: int = 30
 FINNIFTY_LOT_SIZE: int = 60
 MIDCPNIFTY_LOT_SIZE: int = 120
-SENSEX_LOT_SIZE: int = 20
+SENSEX_LOT_SIZE: int = (
+    20  # Dec 2026 expiries = 20; Jan 2027+ expiries = 25 (BSE Notice 20260930-58)
+)
 BANKEX_LOT_SIZE: int = 30
 
 
@@ -160,13 +162,13 @@ INDEX_SCREENER_DESK_DETECTORS: frozenset[str] = INDEX_GG4_DESK_DETECTORS | froze
 #: Default analysis cache TTL in seconds (15 minutes)
 ANALYSIS_CACHE_TTL_SECONDS: int = 900
 
-# ── Interest Rate & Macro Valuation Benchmarks (SSOT — updated Dec 4, 2026 RBI MPC) ────
+# ── Interest Rate & Macro Valuation Benchmarks (SSOT — updated 29 Dec 2026) ────
 
-#: Canonical risk-free rate in decimal form (6.12% 91-day T-bill; RBI Repo 6.00% eff. 2026-12-04)
-RISK_FREE_RATE: float = 0.0612
+#: Canonical risk-free rate in decimal form (6.11% 91-day T-bill late Dec 2026; RBI Repo 6.00% eff. 2026-12-04)
+RISK_FREE_RATE: float = 0.0611
 
-#: Canonical India 10-year G-Sec risk-free benchmark in percent (CAPM / DCF; Dec 2026 ~7.22%)
-RBI_GSEC_YIELD_10Y_PCT: float = 7.22
+#: Canonical India 10-year G-Sec risk-free benchmark in percent (CAPM / DCF; 29 Dec 2026 ~7.29%)
+RBI_GSEC_YIELD_10Y_PCT: float = 7.29
 
 #: Alert dedup/cooldown window in seconds
 ALERT_DEDUP_TTL_SECONDS: int = 90
@@ -364,7 +366,7 @@ def is_bearish_direction(direction: Any, option_type: Any = None) -> bool:
 #: Default reference capital for manual-alert sizing across Zerodha/Fyers/etc. (ignores live broker balance).
 DEFAULT_ALERT_REFERENCE_CAPITAL_INR: float = 200_000.0
 
-#: Conservative flat-fee tariff so alert economics remain valid on Zerodha (INR 20) as well as Fyers Prime (INR 15).
+#: Conservative flat-fee tariff so alert economics remain valid on Zerodha (INR 20) as well as Fyers Prime (INR 10 API eff. 2026-12-24 / INR 15 web).
 DEFAULT_ALERT_BROKER_TARIFF: str = "STANDARD"
 
 #: Maximum roundtrip friction (statutory + brokerage + est. slippage) as fraction of 1R stop risk for naked intraday options.

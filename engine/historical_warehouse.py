@@ -494,6 +494,28 @@ class HistoricalWarehouse:
                     f"[HistoricalWarehouse] Compact-all skipped "
                     f"{symbol_dir.name}/{interval}: {e_compact}"
                 )
+            # Reap superseded older merged-*.parquet and part-*.parquet strictly below max merged gen
+            # (orphaned previously on Windows WinError 32 and invisible to readers where seq > merged_gen).
+            merged_files = sorted(symbol_dir.glob("merged-*.parquet"), key=self._parse_seq)
+            if merged_files:
+                max_gen = self._parse_seq(merged_files[-1])
+                stale_candidates = [
+                    *merged_files[:-1],
+                    *(
+                        p
+                        for p in symbol_dir.glob("part-*.parquet")
+                        if self._parse_seq(p) <= max_gen
+                    ),
+                ]
+                for sf in stale_candidates:
+                    try:
+                        if (now_ts - sf.stat().st_mtime) >= stale_tmp_age_sec:
+                            sf.unlink(missing_ok=True)
+                            total += 1
+                    except OSError as exc_sf:
+                        logger.debug(
+                            f"[HistoricalWarehouse] Superseded segment reap skipped for {sf.name}: {exc_sf}"
+                        )
         return total
 
     # ── Query path ───────────────────────────────────────────────────────────

@@ -6,8 +6,11 @@ Deterministic unit tests for 0DTE Expiry Afternoon Dealer Gamma Unpin Volatility
 
 from __future__ import annotations
 
+from datetime import datetime
+
 import pytest
 
+from config.constants import IST
 from engine.detection_context import build_detection_context, detector_registry
 from engine.detectors.gamma_unpin_squeezer import (
     detect_0dte_gamma_unpin,
@@ -204,6 +207,7 @@ def test_gamma_unpin_non_expiry_index_rejected(synthetic_nifty_chain):
         ltp=52000.0,
         vwap=51950.0,
         option_chain=synthetic_nifty_chain,
+        timestamp=datetime(2026, 12, 23, 13, 30, tzinfo=IST),
     )
     alerts = detect_0dte_gamma_unpin(ctx)
     assert len(alerts) == 0

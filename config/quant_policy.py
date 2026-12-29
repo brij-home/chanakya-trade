@@ -4,10 +4,12 @@ Single authoritative owner for cross-module thresholds so detectors, gates,
 risk sizing, options pricing, and regime classification share identical definitions.
 
 All regulatory and macro entries carry explicit effective dates and primary sources:
-  - RBI MPC (Dec 2–4, 2026): Repo 6.00%, SDF 5.75%, MSF 6.25%, 91d T-bill ~6.12%,
-    10Y G-Sec ~7.22% (rbi.org.in).
+  - RBI MPC (Dec 2–4, 2026): Repo 6.00%, SDF 5.75%, MSF 6.25%, 91d T-bill ~6.12%
+    (6.11% late Dec 2026), 10Y G-Sec ~7.22% -> ~7.29% on 29 Dec 2026 (rbi.org.in).
   - SEBI CAS Overhaul (Oct 15, 2026; eff. Dec 7, 2026; Phase 2 eff. Feb 8, 2027).
   - BSE Notice 20260930-58 / NSE 134/2026 (SENSEX 20->25 Jan 2027+).
+  - BSE Notices 20261217-21 & 20261217-22 (eff. Jan 1, 2027 cash/options fee update).
+  - FYERS Notice Board (eff. Dec 24, 2026 Prime API brokerage ₹15->₹10).
 """
 
 from __future__ import annotations
@@ -29,6 +31,13 @@ class MacroRateSnapshot:
 
 
 _MACRO_RATE_SCHEDULE: tuple[MacroRateSnapshot, ...] = (
+    MacroRateSnapshot(
+        effective_date=date(2026, 12, 29),
+        repo_rate=0.0600,
+        tbill_91d=0.0611,
+        gsec_10y_pct=7.29,
+        source="RBI 91d T-bill & 10Y G-Sec closing curve, 29 Dec 2026 (rbi.org.in / CCIL)",
+    ),
     MacroRateSnapshot(
         effective_date=date(2026, 12, 4),
         repo_rate=0.0600,

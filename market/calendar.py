@@ -39,7 +39,7 @@ class HolidayRule:
     name: str
     # If True, entire day is closed across all equity, NFO, and currency markets.
     is_equity_closed: bool = True
-    # For MCX: 'CLOSED' (both sessions closed), 'EVENING_ONLY' (open 17:00–23:30), 'OPEN'
+    # For MCX: 'CLOSED' (both closed), 'EVENING_ONLY' (17:00+ open), 'MORNING_ONLY' (09:00-17:00 open), 'OPEN', 'SPECIAL'
     mcx_status: str = "EVENING_ONLY"
     # CDS Currency segment status: 'CLOSED' or 'OPEN'
     cds_status: str = "CLOSED"
@@ -126,7 +126,14 @@ _HOLIDAYS_CATALOG: dict[date, HolidayRule] = {
         date(2026, 11, 24), "Guru Nanak Jayanti", mcx_status="EVENING_ONLY"
     ),
     date(2026, 12, 25): HolidayRule(date(2026, 12, 25), "Christmas", mcx_status="CLOSED"),
-    # ── 2027 (Official NSE/BSE 2027 Trading Holiday Circular, issued 22 Dec 2026) ──
+    # ── 2027 (NSE/CMTR/78111 Circ 173/2026 & MCX/TRD/719/2026, issued 22 Dec 2026) ──
+    date(2027, 1, 1): HolidayRule(
+        date(2027, 1, 1),
+        "New Year's Day (MCX Evening Closed)",
+        is_equity_closed=False,
+        mcx_status="MORNING_ONLY",
+        cds_status="OPEN",
+    ),
     date(2027, 1, 26): HolidayRule(date(2027, 1, 26), "Republic Day", mcx_status="CLOSED"),
     date(2027, 3, 6): HolidayRule(date(2027, 3, 6), "Mahashivratri", mcx_status="EVENING_ONLY"),
     date(2027, 3, 10): HolidayRule(
@@ -152,10 +159,10 @@ _HOLIDAYS_CATALOG: dict[date, HolidayRule] = {
     date(2027, 10, 9): HolidayRule(date(2027, 10, 9), "Dussehra", mcx_status="EVENING_ONLY"),
     date(2027, 10, 29): HolidayRule(
         date(2027, 10, 29),
-        "Diwali Laxmi Pujan (Muhurat Trading)",
+        "Diwali Laxmi Pujan (Muhurat Trading — timings TBD by exchange)",
         is_equity_closed=True,
-        mcx_status="SPECIAL",
-        special_session=(dtime(18, 15), dtime(19, 15)),
+        mcx_status="CLOSED",
+        special_session=None,
     ),
     date(2027, 10, 30): HolidayRule(
         date(2027, 10, 30), "Diwali Balipratipada", mcx_status="EVENING_ONLY"
@@ -252,6 +259,14 @@ def is_trading_holiday(
                 if datetime.now(IST).time() >= dtime(17, 0):
                     return False
             return True
+        if rule.mcx_status == "MORNING_ONLY":
+            # Morning session (09:00-17:00 IST) is OPEN; evening session (17:00+) is CLOSED
+            check_t = ref_time
+            if check_t is None and d == datetime.now(IST).date():
+                check_t = datetime.now(IST).time()
+            if check_t is not None and check_t >= dtime(17, 0):
+                return True
+            return False
         if rule.mcx_status == "SPECIAL":
             return False  # Handled by special session window
         return False
@@ -330,6 +345,9 @@ def is_market_open(
             if rule.mcx_status == "EVENING_ONLY":
                 # Morning session closed; evening session 17:00 to seasonal MCX close IST
                 return dtime(17, 0) <= current_t <= mcx_end_t
+            if rule.mcx_status == "MORNING_ONLY":
+                # Morning session 09:00-17:00 open; evening session closed (e.g. Jan 1 New Year's Day)
+                return dtime(9, 0) <= current_t < dtime(17, 0)
         # Normal MCX schedule: 09:00 to seasonal MCX close (23:30 summer / 23:55 winter IST)
         return dtime(9, 0) <= current_t <= mcx_end_t
 

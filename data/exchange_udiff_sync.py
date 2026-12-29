@@ -107,13 +107,21 @@ def _parse_archive_date_series(series: pd.Series) -> pd.Series:
 
 
 def _clean_csv_dataframe(raw_bytes: bytes, *, filename_hint: str = "") -> pd.DataFrame:
-    """Extract CSV (plain or zipped) and strip ALL column headers & string cells."""
+    """Extract CSV (plain or zipped) and strip ALL column headers & string cells.
+
+    Rejects HTML/XML error pages served with HTTP 200 by exchange CDNs before tokenization.
+    """
     payload = raw_bytes
     if raw_bytes[:2] == b"PK" or filename_hint.lower().endswith(".zip"):
         with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
             csv_names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
             target = csv_names[0] if csv_names else zf.namelist()[0]
             payload = zf.read(target)
+    head = payload[:256].lstrip().lower()
+    if head.startswith((b"<!doctype", b"<html", b"<head", b"<xml", b"<?xml")):
+        raise ValueError(
+            f"Exchange returned HTML/XML instead of CSV ({filename_hint}); archive not yet published or blocked"
+        )
 
     df = pd.read_csv(io.BytesIO(payload), dtype=str, keep_default_na=False)
     df.columns = [str(c).strip() for c in df.columns]
@@ -427,7 +435,12 @@ class ExchangeUDiFFSync:
                     logger.debug("[UDiFFSync] Warmup request skipped for %s: %s", warmup_url, exc)
             resp = client.get(url)
             resp.raise_for_status()
-            return resp.content
+            ctype = str(resp.headers.get("content-type") or "").lower()
+            content = resp.content
+            head = content[:256].lstrip().lower()
+            if "text/html" in ctype or head.startswith((b"<!doctype", b"<html", b"<head")):
+                raise ValueError(f"Exchange returned HTML error page for {url}")
+            return content
 
     def _persist_udiff_metadata_parquet(
         self,
@@ -568,9 +581,48 @@ class ExchangeUDiFFSync:
             res.errors.append(str(exc))
             return res
         except Exception as exc:
-            logger.warning("[UDiFFSync] NSE F&O sync failed for %s: %s", td, exc)
-            res.status = "UNAVAILABLE"
+            logger.warning(
+                "[UDiFFSync] NSE F&O UDiFF unavailable for %s (%s); trying official fo{DDMMYYYY}.zip fallback",
+                td,
+                exc,
+            )
             res.errors.append(str(exc))
+            try:
+                from data.nse_fo_mkt_fallback import nse_fo_mkt_zip_url, parse_nse_fo_mkt_zip
+
+                fb_bytes = self._fetch_bytes(
+                    nse_fo_mkt_zip_url(td),
+                    NSE_HEADERS,
+                    warmup_url="https://www.nseindia.com/all-reports-derivatives",
+                )
+                fb_parsed = parse_nse_fo_mkt_zip(fb_bytes, trade_date=td)
+                if not fb_parsed.empty:
+                    lake = self._get_lake()
+                    total = 0
+                    for inst in ("OPT", "FUT"):
+                        sub = fb_parsed.loc[fb_parsed["instrument"] == inst].copy()
+                        if sub.empty:
+                            continue
+                        total += lake.upsert_bars_batch(
+                            sub,
+                            exchange="NFO",
+                            instrument=inst,
+                            interval="day",
+                            provider="nse_fo_mkt_fallback",
+                            dataset="ohlcv",
+                        )
+                        self._persist_udiff_metadata_parquet(
+                            sub,
+                            dataset="udiff_fo",
+                            exchange="NFO",
+                            instrument=inst,
+                        )
+                    res.status = "OK_FALLBACK"
+                    res.rows_written = total
+                    return res
+            except Exception as fb_exc:
+                res.errors.append(f"fallback_failed: {fb_exc}")
+            res.status = "UNAVAILABLE"
             return res
 
     def sync_bse_cm(self, trade_date: date | datetime | str) -> UDiFFSyncResult:
@@ -668,3 +720,78 @@ class ExchangeUDiFFSync:
             "bse_cm": self.sync_bse_cm(trade_date),
             "bse_fo": self.sync_bse_fo(trade_date),
         }
+
+    def get_existing_dates(self, dataset: str, exchange: str) -> set[str]:
+        """Return ISO dates already present in the given UDiFF Parquet dataset/exchange."""
+        import pyarrow.parquet as pq
+
+        lake = self._get_lake()
+        ex_dir = lake.base_dir / dataset / f"exchange={exchange.upper()}"
+        if not ex_dir.exists():
+            return set()
+        found: set[str] = set()
+        for pf in sorted(ex_dir.rglob("*.parquet"), key=lambda f: f.stat().st_mtime, reverse=True)[
+            :20
+        ]:
+            try:
+                if "ts" not in pq.read_schema(pf).names:
+                    continue
+                tbl = pq.read_table(pf, columns=["ts"])
+                for val in tbl["ts"].unique().to_pylist():
+                    if val is None:
+                        continue
+                    found.add(
+                        val.strftime("%Y-%m-%d") if hasattr(val, "strftime") else str(val)[:10]
+                    )
+            except Exception as exc:
+                logger.debug("[UDiFFSync] Date scan skipped for %s: %s", pf.name, exc)
+        return found
+
+    def sync_missing_recent_dates(
+        self,
+        *,
+        lookback_trading_days: int = 5,
+        as_of: date | datetime | None = None,
+    ) -> dict[str, dict[str, UDiFFSyncResult]]:
+        """Backfill missing recent trading dates across NSE/BSE CM & FO without redownloading."""
+        from datetime import timedelta
+
+        from config.constants import IST
+        from market.calendar import is_trading_day
+
+        end_d = (
+            as_of.date()
+            if isinstance(as_of, datetime)
+            else (as_of if isinstance(as_of, date) else datetime.now(IST).date())
+        )
+        targets: list[date] = []
+        cur = end_d
+        for _ in range(max(1, lookback_trading_days) * 3):
+            if is_trading_day(cur, exchange="NSE"):
+                targets.append(cur)
+                if len(targets) >= max(1, lookback_trading_days):
+                    break
+            cur -= timedelta(days=1)
+        targets.reverse()
+
+        existing = {
+            "nse_cm": self.get_existing_dates("udiff_cm", "NSE"),
+            "bse_cm": self.get_existing_dates("udiff_cm", "BSE"),
+            "nse_fo": self.get_existing_dates("udiff_fo", "NFO"),
+            "bse_fo": self.get_existing_dates("udiff_fo", "BFO"),
+        }
+        report: dict[str, dict[str, UDiFFSyncResult]] = {}
+        for td in targets:
+            iso = td.isoformat()
+            day_res: dict[str, UDiFFSyncResult] = {}
+            if iso not in existing["nse_cm"]:
+                day_res["nse_cm"] = self.sync_nse_cm(td)
+            if iso not in existing["nse_fo"]:
+                day_res["nse_fo"] = self.sync_nse_fo(td)
+            if iso not in existing["bse_cm"]:
+                day_res["bse_cm"] = self.sync_bse_cm(td)
+            if iso not in existing["bse_fo"]:
+                day_res["bse_fo"] = self.sync_bse_fo(td)
+            if day_res:
+                report[iso] = day_res
+        return report

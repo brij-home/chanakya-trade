@@ -25,6 +25,7 @@ from config.constants import EXCHANGE_TOKENS, IST
 from config.env_flags import use_consolidated_dbs
 from config.paths import app_data_path
 from engine.db_pool import open_sqlite_connection
+from storage.consolidated_topology import resolve_consolidated_mode_readonly
 
 logger = logging.getLogger("engine.data_health_contract")
 
@@ -56,41 +57,91 @@ def _check_eod_freshness(expected_date: str) -> dict[str, Any]:
         con.close()
 
 
+def _latest_parquet_trade_date(ds_dir: Path) -> str:
+    """Read true max `ts` (or `trade_date`/`date`) from the newest Parquet files instead of mtime."""
+    pqs = sorted(ds_dir.rglob("*.parquet"), key=lambda f: f.stat().st_mtime, reverse=True)[:8]
+    if not pqs:
+        return ""
+    try:
+        import pyarrow.compute as pc
+        import pyarrow.parquet as pq
+
+        best = ""
+        for f in pqs:
+            schema_names = set(pq.read_schema(f).names)
+            col = next(
+                (c for c in ("ts", "trade_date", "session_date", "date") if c in schema_names), None
+            )
+            if not col:
+                continue
+            tbl = pq.read_table(f, columns=[col])
+            if tbl.num_rows == 0:
+                continue
+            mx_val = pc.max(tbl[col]).as_py()
+            if mx_val is None:
+                continue
+            mx_s = mx_val.strftime("%Y-%m-%d") if hasattr(mx_val, "strftime") else str(mx_val)[:10]
+            if mx_s > best:
+                best = mx_s
+        if best:
+            return best
+    except Exception as exc:
+        logger.debug(
+            "[data_health_contract] Parquet max date read fallback for %s: %s", ds_dir, exc
+        )
+    return datetime.fromtimestamp(max(f.stat().st_mtime for f in pqs), tz=IST).strftime("%Y-%m-%d")
+
+
 def _check_udiff_lake(expected_date: str) -> dict[str, Any]:
     lake_root = app_data_path("warehouse") / "lake"
     out: dict[str, Any] = {}
-    stale = []
-    for ds in ("udiff_cm", "udiff_fo"):
+    by_exchange: dict[str, str | None] = {}
+    stale: list[str] = []
+    specs = (
+        ("udiff_cm", ("NSE", "BSE")),
+        ("udiff_fo", ("NFO", "BFO")),
+    )
+    for ds, exchanges in specs:
         ds_dir = lake_root / ds
         if not ds_dir.exists():
             out[ds] = None
             stale.append(ds)
+            for ex in exchanges:
+                by_exchange[f"{ds}:{ex}"] = None
             continue
-        dates = []
-        for p in ds_dir.rglob("date=*"):
-            if p.is_dir():
-                d_val = p.name.split("=", 1)[1][:10]
-                if len(d_val) == 10:
-                    dates.append(d_val)
-                elif len(d_val) == 8 and d_val.isdigit():
-                    dates.append(f"{d_val[:4]}-{d_val[4:6]}-{d_val[6:8]}")
-        mx = max(dates) if dates else ""
-        if not mx:
-            pqs = list(ds_dir.rglob("*.parquet"))
-            mx = (
-                datetime.fromtimestamp(max(f.stat().st_mtime for f in pqs), tz=IST).strftime(
-                    "%Y-%m-%d"
-                )
-                if pqs
-                else ""
-            )
+        ex_dates: list[str] = []
+        any_ex_dir = False
+        for ex in exchanges:
+            ex_dir = ds_dir / f"exchange={ex}"
+            if ex_dir.exists():
+                any_ex_dir = True
+                d_ex = _latest_parquet_trade_date(ex_dir)
+                by_exchange[f"{ds}:{ex}"] = d_ex or None
+                if d_ex:
+                    ex_dates.append(d_ex)
+                if not d_ex or d_ex < expected_date:
+                    stale.append(f"{ds}:{ex}")
+        if any_ex_dir:
+            # Dataset min across present exchanges prevents BFO masking a lagging NFO file.
+            mx = min(ex_dates) if ex_dates else ""
+        else:
+            dates = []
+            for p in ds_dir.rglob("date=*"):
+                if p.is_dir():
+                    d_val = p.name.split("=", 1)[1][:10]
+                    if len(d_val) == 10:
+                        dates.append(d_val)
+                    elif len(d_val) == 8 and d_val.isdigit():
+                        dates.append(f"{d_val[:4]}-{d_val[4:6]}-{d_val[6:8]}")
+            mx = max(dates) if dates else _latest_parquet_trade_date(ds_dir)
+            if not mx or mx < expected_date:
+                stale.append(ds)
         out[ds] = mx or None
-        if not mx or mx < expected_date:
-            stale.append(ds)
     return {
         "status": "OK" if not stale else "WARN",
         "expected_date": expected_date,
         "latest": out,
+        "by_exchange": by_exchange,
         "stale_datasets": stale,
     }
 
@@ -179,8 +230,14 @@ def _check_shadow_buffer() -> dict[str, Any]:
         return {"status": "WARN", "reason": str(exc)[:120]}
 
 
-def _check_oms_health(now_ist: datetime) -> dict[str, Any]:
-    oms = app_data_path("oms.db" if use_consolidated_dbs() else "orders.db")
+def _resolve_consolidated_mode_readonly() -> tuple[bool, str]:
+    """Re-export SSOT detector from storage.consolidated_topology."""
+    return resolve_consolidated_mode_readonly()
+
+
+def _check_oms_health(now_ist: datetime, *, consolidated: bool | None = None) -> dict[str, Any]:
+    use_cons = use_consolidated_dbs() if consolidated is None else consolidated
+    oms = app_data_path("oms.db" if use_cons else "orders.db")
     if not oms.exists():
         return {"status": "UNAVAILABLE", "reason": f"{oms.name} missing"}
     con = open_sqlite_connection(oms, timeout_sec=5.0, read_only=True, row_factory=None)
@@ -246,6 +303,316 @@ def _check_jan2027_sensex_lot() -> dict[str, Any]:
         return {"status": "WARN", "reason": str(exc)[:120]}
 
 
+def _collect_extended_diagnostics(now_ist: datetime) -> dict[str, Any]:
+    """Read-only metadata freshness & upcoming regulatory/model deadline snapshot."""
+    diag: dict[str, Any] = {}
+
+    # 1. Extended index EOD dates (FINNIFTY/MIDCPNIFTY/BANKEX)
+    eod_db = app_data_path("eod_bars.db")
+    if eod_db.exists():
+        con = open_sqlite_connection(eod_db, timeout_sec=5.0, read_only=True, row_factory=None)
+        try:
+            diag["extended_index_eod"] = {
+                s: (
+                    con.execute("SELECT MAX(date) FROM ohlcv_daily WHERE symbol=?", (s,)).fetchone()
+                    or [None]
+                )[0]
+                for s in ("FINNIFTY", "MIDCPNIFTY", "BANKEX")
+            }
+        except Exception as exc:
+            diag["extended_index_eod"] = {"error": str(exc)[:100]}
+        finally:
+            con.close()
+
+    # 2. IV surface provenance & date bounds
+    iv_db = app_data_path("iv_history.db")
+    if iv_db.exists():
+        con = open_sqlite_connection(iv_db, timeout_sec=5.0, read_only=True, row_factory=None)
+        try:
+            rows = con.execute(
+                "SELECT source_provenance, MIN(session_date), MAX(session_date), COUNT(*) "
+                "FROM iv_daily_surface GROUP BY source_provenance"
+            ).fetchall()
+            diag["iv_surface_by_provenance"] = [
+                {"source": r[0], "min_date": r[1], "max_date": r[2], "rows": int(r[3])}
+                for r in rows
+            ]
+        except Exception as exc:
+            diag["iv_surface_by_provenance"] = {"error": str(exc)[:100]}
+        finally:
+            con.close()
+
+    # 3. Symbol master ages
+    sm_dir = app_data_path("sym_master")
+    if sm_dir.exists():
+        diag["sym_master_dates"] = {
+            f.name: datetime.fromtimestamp(f.stat().st_mtime, tz=IST).strftime("%Y-%m-%d %H:%M")
+            for f in sorted(sm_dir.glob("*.json"))
+        }
+
+    # 4. Exchange metadata caches (F&O ban, Participant OI, Earnings)
+    cache_dir = app_data_path("cache")
+    caches: dict[str, Any] = {}
+    for fn in ("fno_ban_latest.json", "participant_oi_latest.json"):
+        fp = cache_dir / fn
+        if fp.exists():
+            try:
+                payload = json.loads(fp.read_text(encoding="utf-8"))
+                caches[fn] = payload.get("as_of_date")
+            except Exception as exc:
+                caches[fn] = f"error:{str(exc)[:60]}"
+        else:
+            caches[fn] = None
+    earn_files = sorted(cache_dir.glob("events_earnings_*.json"))
+    caches["latest_events_earnings"] = earn_files[-1].name if earn_files else None
+    diag["exchange_caches"] = caches
+
+    # 5. Scheduled NSE F&O universe changes & regulatory/model cliffs
+    today_d = now_ist.date()
+    try:
+        from market.rule_schedule import get_scheduled_fno_universe_events
+
+        diag["scheduled_fno_changes"] = get_scheduled_fno_universe_events(today_d)
+    except Exception as exc:
+        diag["scheduled_fno_changes"] = {"error": str(exc)[:100]}
+
+    try:
+        from datetime import date as _date
+        from agent.llm_policy import get_model_deadline_warnings
+
+        cliffs = list(get_model_deadline_warnings(today_d))
+        for code, eff_s, summary in (
+            (
+                "BSE_FEE_REVISION",
+                "2027-01-01",
+                "BSE Notices 20261217-21/22: cash ₹375->₹300/Cr, SENSEX/BANKEX options ₹3,250->₹3,550/Cr.",
+            ),
+            (
+                "JAN_2027_LOT_REVISION",
+                "2027-01-01",
+                "SENSEX 20->25 (BSE 20260930-58) & 35 NSE stock F&O lot revisions (NSE/FAOP/76657).",
+            ),
+            (
+                "RBI_MPC_FEB_2027",
+                "2027-02-05",
+                "RBI 6th FY26-27 MPC meeting (Feb 3-5, 2027; policy resolution 2027-02-05, rbi.org.in).",
+            ),
+            (
+                "CAS_PHASE_2_TRANSITION",
+                "2027-02-08",
+                "SEBI Phase 2 CAS Limit/Iceberg CTS-to-CAS carry-over rules activate.",
+            ),
+        ):
+            days_left = (_date.fromisoformat(eff_s) - today_d).days
+            if days_left >= -14:
+                cliffs.append(
+                    {
+                        "code": code,
+                        "effective_date": eff_s,
+                        "days_remaining": days_left,
+                        "status": "ACTIVE"
+                        if days_left < 0
+                        else ("URGENT" if days_left <= 14 else "UPCOMING"),
+                        "summary": summary,
+                    }
+                )
+        diag["upcoming_deadlines"] = cliffs
+    except Exception as exc:
+        diag["upcoming_deadlines"] = {"error": str(exc)[:100]}
+
+    # 6. Non-secret .env drift & cached FYERS Prime entitlement verification
+    tracked_env_keys = (
+        "AI_PROVIDER",
+        "SESSION_FOCUS_MODE",
+        "FYERS_PLAN",
+        "TRADING_MODE",
+        "CHANAKYA_USE_CONSOLIDATED_DBS",
+    )
+    env_maps: dict[str, dict[str, str]] = {}
+    for label, env_p in (
+        ("repo", Path(__file__).resolve().parent.parent / ".env"),
+        ("user", app_data_path(".env")),
+    ):
+        if not env_p.exists():
+            continue
+        parsed: dict[str, str] = {}
+        try:
+            for raw_ln in env_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                ln = raw_ln.strip().lstrip("\ufeff")
+                if not ln or ln.startswith("#") or "=" not in ln:
+                    continue
+                k, v = ln.split("=", 1)
+                ku = k.strip().upper()
+                if ku in tracked_env_keys:
+                    parsed[ku] = v.strip()
+        except OSError as exc:
+            logger.debug("[data_health_contract] .env drift check skipped for %s: %s", env_p, exc)
+        env_maps[label] = parsed
+
+    env_drift: dict[str, dict[str, str]] = {}
+    if "repo" in env_maps and "user" in env_maps:
+        for k in tracked_env_keys:
+            rv = env_maps["repo"].get(k)
+            uv = env_maps["user"].get(k)
+            if rv and uv and rv != uv:
+                env_drift[k] = {"repo": rv, "user": uv}
+    diag["env_drift"] = env_drift
+
+    configured_plan = (
+        (
+            os.environ.get("FYERS_PLAN")
+            or env_maps.get("repo", {}).get("FYERS_PLAN")
+            or env_maps.get("user", {}).get("FYERS_PLAN")
+            or ""
+        )
+        .upper()
+        .strip()
+    )
+    pm_path = app_data_path("fyers_profile_meta.json")
+    profile_prime_status: dict[str, Any] = {
+        "configured_plan": configured_plan or None,
+        "verified_is_prime": None,
+        "status": "UNVERIFIED",
+    }
+    if pm_path.exists():
+        try:
+            pm = json.loads(pm_path.read_text(encoding="utf-8"))
+            vp = pm.get("is_prime")
+            if isinstance(vp, bool):
+                profile_prime_status["verified_is_prime"] = vp
+                profile_prime_status["checked_at_ist"] = pm.get("checked_at_ist")
+                if configured_plan == "PRIME" and not vp:
+                    profile_prime_status["status"] = "MISMATCH"
+                elif configured_plan == "STANDARD" and vp:
+                    profile_prime_status["status"] = "MISMATCH"
+                else:
+                    profile_prime_status["status"] = "MATCH"
+        except Exception as exc:
+            profile_prime_status["error"] = str(exc)[:100]
+    diag["fyers_prime_verification"] = profile_prime_status
+
+    # 7. Fast durable sync-run history & EOD quarantine count (O(1) — zero 4M-row scan)
+    try:
+        from engine.eod_quality import get_last_successful_sync_dates
+
+        diag["last_sync_runs"] = get_last_successful_sync_dates()
+    except Exception as exc:
+        diag["last_sync_runs"] = {"error": str(exc)[:100]}
+
+    if eod_db.exists():
+        con = open_sqlite_connection(eod_db, timeout_sec=5.0, read_only=True, row_factory=None)
+        try:
+            has_q = con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='eod_data_quality_quarantine'"
+            ).fetchone()
+            q_cnt = (
+                int(con.execute("SELECT COUNT(*) FROM eod_data_quality_quarantine").fetchone()[0])
+                if has_q
+                else 0
+            )
+            eq_fresh = int(
+                con.execute(
+                    "SELECT COUNT(*) FROM symbol_meta WHERE last_date >= ?",
+                    (now_ist.strftime("%Y-%m-%d"),),
+                ).fetchone()[0]
+            )
+            eq_total = int(con.execute("SELECT COUNT(*) FROM symbol_meta").fetchone()[0])
+            diag["eod_quality_fast"] = {
+                "symbols_tracked": eq_total,
+                "symbols_at_today": eq_fresh,
+                "quarantined_rows": q_cnt,
+            }
+        except Exception as exc:
+            diag["eod_quality_fast"] = {"error": str(exc)[:100]}
+        finally:
+            con.close()
+
+    return diag
+
+
+def format_data_health_alert_digest(manifest: dict[str, Any], *, max_days: int = 7) -> str | None:
+    """Format a compact plain-text digest for urgent (<= max_days) cliffs & drift, or None."""
+    diag = manifest.get("diagnostics") or {}
+    lines: list[str] = []
+    for item in diag.get("upcoming_deadlines") or []:
+        if not isinstance(item, dict):
+            continue
+        days = item.get("days_remaining")
+        if isinstance(days, int) and -1 <= days <= max_days:
+            lines.append(
+                f"- [{item.get('effective_date')}] {item.get('code')} ({days}d): {item.get('summary')}"
+            )
+    fno = diag.get("scheduled_fno_changes") or {}
+    for ex in fno.get("exclusions") or []:
+        days = ex.get("days_remaining")
+        if isinstance(days, int) and -1 <= days <= max_days:
+            lines.append(
+                f"- [{ex.get('effective_date')}] F&O EXIT {ex.get('symbol')} ({days}d) - {ex.get('circular')}"
+            )
+    if diag.get("env_drift"):
+        lines.append(f"- [CONFIG] .env drift keys: {', '.join(sorted(diag['env_drift']))}")
+    pv = diag.get("fyers_prime_verification") or {}
+    if pv.get("status") == "MISMATCH":
+        lines.append(
+            f"- [BROKER] FYERS_PLAN={pv.get('configured_plan')} vs profile.is_prime={pv.get('verified_is_prime')}"
+        )
+    if not lines:
+        return None
+    return "ChanakyaTrade Metadata & Deadline Digest:\n" + "\n".join(lines)
+
+
+def maybe_dispatch_weekly_cliff_digest(
+    manifest: dict[str, Any] | None = None,
+    *,
+    now_dt: datetime | None = None,
+    max_days: int = 7,
+) -> dict[str, Any]:
+    """Dispatch once-per-ISO-week Telegram digest for urgent <=7d cliffs (skipped in tests)."""
+    from config.env_flags import is_testing_env
+
+    if is_testing_env():
+        return {"status": "SKIPPED", "reason": "testing_env"}
+    now_ist = now_dt or datetime.now(IST)
+    now_ist = now_ist.replace(tzinfo=IST) if now_ist.tzinfo is None else now_ist.astimezone(IST)
+    iso_year, iso_week, _ = now_ist.isocalendar()
+    week_key = f"{iso_year}-W{iso_week:02d}"
+    state_path = app_data_path("cache") / "deadline_digest_state.json"
+    if state_path.exists():
+        try:
+            prev = json.loads(state_path.read_text(encoding="utf-8"))
+            if prev.get("last_week_key") == week_key:
+                return {"status": "SKIPPED", "reason": "already_sent_this_week", "week": week_key}
+        except Exception as exc:
+            logger.debug("[data_health_contract] Digest state read note: %s", exc)
+
+    eff_manifest = manifest or evaluate_data_health_contract(now_dt=now_ist)
+    msg = format_data_health_alert_digest(eff_manifest, max_days=max_days)
+    if not msg:
+        return {"status": "SKIPPED", "reason": "no_urgent_items", "week": week_key}
+
+    try:
+        from bot.telegram_bot import dispatch_audited_system_push
+        from engine.storage.atomic_json import atomic_write_json
+
+        sent = dispatch_audited_system_push(
+            msg,
+            source="data_health_cliff_digest",
+            wait=True,
+        )
+        if sent:
+            atomic_write_json(
+                state_path,
+                {"last_week_key": week_key, "sent_at_ist": now_ist.isoformat()},
+                indent=2,
+                fsync=False,
+            )
+            return {"status": "SENT", "week": week_key}
+        return {"status": "DEFERRED", "reason": "telegram_unavailable", "week": week_key}
+    except Exception as exc:
+        logger.debug("[data_health_contract] Weekly cliff digest note: %s", exc)
+        return {"status": "ERROR", "reason": str(exc)[:120]}
+
+
 def evaluate_data_health_contract(*, now_dt: datetime | None = None) -> dict[str, Any]:
     """Run all 9 read-only data & operational integrity checks and return one manifest."""
     from market.calendar import get_latest_trading_day
@@ -254,6 +621,7 @@ def evaluate_data_health_contract(*, now_dt: datetime | None = None) -> dict[str
     now_ist = now_ist.replace(tzinfo=IST) if now_ist.tzinfo is None else now_ist.astimezone(IST)
     expected_eod = get_latest_trading_day(exchange="NSE").isoformat()
     today_yyyymmdd = now_ist.strftime("%Y%m%d")
+    cons_active, cons_source = _resolve_consolidated_mode_readonly()
 
     checks = {
         "eod_bars": _check_eod_freshness(expected_eod),
@@ -262,7 +630,7 @@ def evaluate_data_health_contract(*, now_dt: datetime | None = None) -> dict[str
         "historical_warehouse_dirs": _check_historical_warehouse_dirs(),
         "fyers_auth_post_0630": _check_fyers_token_post_0630(now_ist),
         "shadow_candidates": _check_shadow_buffer(),
-        "oms_ledger": _check_oms_health(now_ist),
+        "oms_ledger": _check_oms_health(now_ist, consolidated=cons_active),
         "meta_label_model": _check_meta_label_model(),
         "jan2027_sensex_lot": _check_jan2027_sensex_lot(),
     }
@@ -273,9 +641,11 @@ def evaluate_data_health_contract(*, now_dt: datetime | None = None) -> dict[str
     return {
         "status": overall,
         "as_of_ist": now_ist.isoformat(),
-        "env_consolidated_dbs": use_consolidated_dbs(),
+        "env_consolidated_dbs": cons_active,
+        "env_consolidated_source": cons_source,
         "discovery_profile": os.environ.get("SESSION_FOCUS_MODE", ""),
         "checks_ok": sum(1 for s in statuses if s == "OK"),
         "checks_total": len(checks),
         "checks": checks,
+        "diagnostics": _collect_extended_diagnostics(now_ist),
     }

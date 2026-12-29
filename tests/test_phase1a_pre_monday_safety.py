@@ -490,7 +490,8 @@ def test_b10_prime_plan_default_and_volume_profile(tmp_path, monkeypatch):
         order_type="LIMIT",
         exchange="NFO",
     )
-    assert intent.charges["brokerage"] == 15.0
+    # FYERS Prime API brokerage dropped from Rs 15 to Rs 10/order effective 2026-12-24
+    assert intent.charges["brokerage"] == 10.0
 
     prof_non_exp = get_intraday_volume_profile(
         date(2026, 12, 7), is_derivative=True, expiring_index=False

@@ -312,6 +312,12 @@ def init_eod_store() -> None:
             "CREATE INDEX IF NOT EXISTS idx_inflection_timing ON inflection_daily_cache (timing_state, inflection_score DESC)"
         )
         conn.commit()
+        try:
+            from engine.eod_quality import ensure_eod_quality_schema
+
+            ensure_eod_quality_schema(conn, db_key=os.path.abspath(os.fspath(_get_db_path())))
+        except Exception as exc_q:
+            logger.debug("[eod_store] Provenance schema ensure note: %s", exc_q)
 
 
 # Auto-init schema on module load
@@ -821,15 +827,24 @@ def repair_eod_store_anomalies(db_path: Optional[Path] = None) -> dict[str, Any]
     }
 
 
-def save_ohlcv_batch(data: dict[str, pd.DataFrame]) -> int:
+def save_ohlcv_batch(
+    data: dict[str, pd.DataFrame],
+    *,
+    source: str | None = None,
+    is_adjusted: int | None = None,
+    exchange: str | None = None,
+    asset_class: str | None = None,
+) -> int:
     """
     Atomically saves or updates OHLCV DataFrames in SQLite and recomputes metadata.
-    Enforces physical market envelope validation and strict test symbol isolation.
+    Enforces physical market envelope validation, provenance stamping, and test isolation.
     Handles delta appends seamlessly without corrupting historical bar counts or 52w extremes.
     Warms process L1 cache. Returns total number of bars inserted/updated.
     """
     if not data:
         return 0
+
+    from engine.eod_quality import classify_symbol_asset_class, ensure_eod_quality_schema
 
     now_iso = datetime.now(timezone.utc).isoformat()
     ohlcv_rows = []
@@ -852,6 +867,9 @@ def save_ohlcv_batch(data: dict[str, pd.DataFrame]) -> int:
             continue
 
         affected_symbols.add(clean_sym)
+        det_ac, det_ex = classify_symbol_asset_class(clean_sym)
+        row_ac = asset_class or det_ac
+        row_ex = exchange or det_ex
 
         dates_arr = [str(idx)[:10] for idx in sanitized_df.index]
         opens_arr = sanitized_df["open"].to_numpy(dtype=np.float64, copy=False)
@@ -874,6 +892,11 @@ def save_ohlcv_batch(data: dict[str, pd.DataFrame]) -> int:
                 float(c),
                 int(v),
                 round(float(to), 4),
+                source,
+                row_ex,
+                row_ac,
+                is_adjusted,
+                now_iso,
             )
             for d_str, o, h, lo, c, v, to in zip(
                 dates_arr, opens_arr, highs_arr, lows_arr, closes_arr, vols_arr, tos_arr
@@ -885,20 +908,27 @@ def save_ohlcv_batch(data: dict[str, pd.DataFrame]) -> int:
 
     with _store_lock:
         conn = _get_connection()
+        ensure_eod_quality_schema(conn, db_key=os.path.abspath(os.fspath(_get_db_path())))
         conn.execute("BEGIN TRANSACTION")
         try:
             conn.executemany(
                 """
                 INSERT INTO ohlcv_daily 
-                (symbol, date, open, high, low, close, volume, turnover)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (symbol, date, open, high, low, close, volume, turnover,
+                 source, exchange, asset_class, is_adjusted, ingested_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(symbol, date) DO UPDATE SET
                     open = excluded.open,
                     high = excluded.high,
                     low = excluded.low,
                     close = excluded.close,
                     volume = excluded.volume,
-                    turnover = excluded.turnover
+                    turnover = excluded.turnover,
+                    source = COALESCE(excluded.source, ohlcv_daily.source),
+                    exchange = COALESCE(excluded.exchange, ohlcv_daily.exchange),
+                    asset_class = COALESCE(excluded.asset_class, ohlcv_daily.asset_class),
+                    is_adjusted = COALESCE(excluded.is_adjusted, ohlcv_daily.is_adjusted),
+                    ingested_at = excluded.ingested_at
                 """,
                 ohlcv_rows,
             )
@@ -2035,7 +2065,8 @@ def sync_universe_eod(
             "latest_trading_date": get_latest_expected_trading_date(),
         }
 
-    downloaded: dict[str, pd.DataFrame] = {}
+    downloaded_fyers: dict[str, pd.DataFrame] = {}
+    downloaded_yf: dict[str, pd.DataFrame] = {}
 
     # 1. Download Delta Chunks (Fyers Prime first, yfinance fallback only for missing)
     if delta_targets:
@@ -2045,8 +2076,8 @@ def sync_universe_eod(
             days=period_days_map.get(delta_period, 35),
             exchange=exchange,
         )
-        downloaded.update(fyers_delta)
-        rem_delta = [s for s in delta_targets if _clean_eod_symbol(s) not in downloaded]
+        downloaded_fyers.update(fyers_delta)
+        rem_delta = [s for s in delta_targets if _clean_eod_symbol(s) not in downloaded_fyers]
         if rem_delta:
             delta_chunks = [
                 rem_delta[i : i + chunk_size] for i in range(0, len(rem_delta), chunk_size)
@@ -2060,7 +2091,7 @@ def sync_universe_eod(
                 for f in concurrent.futures.as_completed(futures):
                     res = f.result()
                     if res:
-                        downloaded.update(res)
+                        downloaded_yf.update(res)
 
     # 2. Download New / Backfill Chunks (Fyers Prime 25+y first, yfinance fallback only for missing)
     if new_targets:
@@ -2079,8 +2110,13 @@ def sync_universe_eod(
             days=period_days_map.get(initial_period, 735),
             exchange=exchange,
         )
-        downloaded.update(fyers_new)
-        rem_new = [s for s in new_targets if _clean_eod_symbol(s) not in downloaded]
+        downloaded_fyers.update(fyers_new)
+        rem_new = [
+            s
+            for s in new_targets
+            if _clean_eod_symbol(s) not in downloaded_fyers
+            and _clean_eod_symbol(s) not in downloaded_yf
+        ]
         if rem_new:
             new_chunks = [rem_new[i : i + chunk_size] for i in range(0, len(rem_new), chunk_size)]
 
@@ -2092,10 +2128,19 @@ def sync_universe_eod(
                 for f in concurrent.futures.as_completed(futures):
                     res = f.result()
                     if res:
-                        downloaded.update(res)
+                        downloaded_yf.update(res)
 
-    # Save to SQLite and update symbol_meta accurately
-    total_bars = save_ohlcv_batch(downloaded)
+    # Save separately by source & adjustment basis (never mix adjusted/unadjusted silently)
+    total_bars = 0
+    if downloaded_fyers:
+        total_bars += save_ohlcv_batch(
+            downloaded_fyers, source="FYERS_PRIME", is_adjusted=0, exchange=exchange
+        )
+    if downloaded_yf:
+        total_bars += save_ohlcv_batch(
+            downloaded_yf, source="YFINANCE_AUTO_ADJUST", is_adjusted=1, exchange=exchange
+        )
+    synced_count = len(set(downloaded_fyers) | set(downloaded_yf))
 
     return {
         "status": "SYNC_COMPLETE",
@@ -2103,8 +2148,10 @@ def sync_universe_eod(
         "stale_found": total_targets,
         "new_targets_count": len(new_targets),
         "delta_targets_count": len(delta_targets),
-        "synced_count": len(downloaded),
-        "failed_count": total_targets - len(downloaded),
+        "synced_count": synced_count,
+        "fyers_count": len(downloaded_fyers),
+        "yfinance_fallback_count": len(downloaded_yf),
+        "failed_count": max(0, total_targets - synced_count),
         "total_bars_saved": total_bars,
         "latest_trading_date": get_latest_expected_trading_date(),
     }

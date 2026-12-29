@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 import logging
-import shutil
 import sqlite3
 from collections import Counter
 from dataclasses import asdict, dataclass, field
@@ -83,6 +82,7 @@ def _check_db_health(root: Path, issues: list[IntegrityIssue]) -> dict[str, Any]
             "oms.db",
             "alerts.db",
             "platform.db",
+            "eod_bars.db",
             "iv_history.db",
             "instrument_master.db",
             "market_data.db",
@@ -338,21 +338,43 @@ def _check_alerts_and_learning(root: Path, issues: list[IntegrityIssue]) -> dict
                     "WHERE provenance = 'CORRUPTED_TRAILED_SL' OR ABS(r_multiple) > 10.0"
                 ).fetchone()[0]
             )
+            has_sd = "session_date" in _table_columns(conn, "trade_episodes")
+            where_recent = "WHERE session_date >= '2026-12-20'" if has_sd else ""
             top_pair_row = conn.execute(
-                "SELECT vix_regime, day_archetype, COUNT(*) AS cnt "
-                "FROM trade_episodes GROUP BY vix_regime, day_archetype "
-                "ORDER BY cnt DESC LIMIT 1"
+                f"SELECT vix_regime, day_archetype, COUNT(*) AS cnt FROM trade_episodes "
+                f"{where_recent} GROUP BY vix_regime, day_archetype ORDER BY cnt DESC LIMIT 1"
             ).fetchone()
+            recent_ep_total = (
+                int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM trade_episodes WHERE session_date >= '2026-12-20'"
+                    ).fetchone()[0]
+                )
+                if has_sd
+                else total_ep
+            )
+            legacy_flat_cnt = (
+                int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM trade_episodes WHERE session_date < '2026-12-20' "
+                        "AND vix_regime='NORMAL_IV' AND day_archetype='NORMAL_DAY'"
+                    ).fetchone()[0]
+                )
+                if has_sd
+                else 0
+            )
             top_label = (
                 f"{top_pair_row['vix_regime']}|{top_pair_row['day_archetype']}"
                 if top_pair_row
                 else ""
             )
             top_cnt = int(top_pair_row["cnt"]) if top_pair_row else 0
-            top_pct = round(100.0 * top_cnt / total_ep, 1) if total_ep > 0 else 0.0
+            top_pct = round(100.0 * top_cnt / recent_ep_total, 1) if recent_ep_total > 0 else 0.0
             out.update(
                 {
                     "trade_episodes_total": total_ep,
+                    "trade_episodes_recent_total": recent_ep_total,
+                    "trade_episodes_legacy_flat": legacy_flat_cnt,
                     "trade_episodes_corrupted": corrupted_ep,
                     "trade_episodes_top_regime_pair": top_label,
                     "trade_episodes_top_regime_pct": top_pct,
@@ -368,18 +390,19 @@ def _check_alerts_and_learning(root: Path, issues: list[IntegrityIssue]) -> dict
                         count=corrupted_ep,
                     )
                 )
-            if total_ep >= 30 and top_pct >= FLAT_REGIME_COLLAPSE_PCT:
+            if recent_ep_total >= 30 and top_pct >= FLAT_REGIME_COLLAPSE_PCT:
                 issues.append(
                     IntegrityIssue(
                         code="FLAT_REGIME_COLLAPSE",
                         severity="P1",
                         layer="L3_TRUTH_NO_DEFAULTS",
-                        message=(
-                            f"{top_cnt}/{total_ep} ({top_pct}%) trade_episodes share one flat "
-                            f"regime label ({top_label})."
-                        ),
+                        message=f"{top_cnt}/{recent_ep_total} ({top_pct}%) recent trade_episodes share one flat regime label ({top_label}).",
                         count=top_cnt,
-                        details={"top_regime_pair": top_label, "pct": top_pct},
+                        details={
+                            "top_regime_pair": top_label,
+                            "pct": top_pct,
+                            "legacy_pre_2026_12_20_flat_count": legacy_flat_cnt,
+                        },
                     )
                 )
 
@@ -604,10 +627,20 @@ def run_foundation_integrity_audit(data_root: Optional[Path] = None) -> dict[str
     has_p0 = any(i.severity == "P0" for i in issues)
     has_p1 = any(i.severity == "P1" for i in issues)
     verdict = "CRITICAL" if has_p0 else ("DEGRADED" if has_p1 or issues else "HEALTHY")
+    norm_status = "FAIL" if has_p0 else ("WARN" if has_p1 or issues else "OK")
+    now_iso = datetime.now(IST).isoformat()
     return {
-        "timestamp": datetime.now(IST).isoformat(),
-        "data_root": str(root),
+        "status": norm_status,
         "verdict": verdict,
+        "as_of_ist": now_iso,
+        "timestamp": now_iso,
+        "data_root": str(root),
+        "checks_ok": sum(
+            1
+            for v in checks.values()
+            if isinstance(v, dict) and v.get("status") in ("OK", "AVAILABLE")
+        ),
+        "checks_total": len(checks),
         "issue_counts": {
             "P0": sum(1 for i in issues if i.severity == "P0"),
             "P1": sum(1 for i in issues if i.severity == "P1"),
@@ -645,151 +678,6 @@ def plan_foundation_remediation(data_root: Optional[Path] = None) -> dict[str, A
     }
 
 
-def apply_foundation_remediation(
-    data_root: Optional[Path] = None,
-    *,
-    offline_confirmed: bool = False,
-    create_backup: bool = True,
-) -> dict[str, Any]:
-    """Archive/quarantine corrupt rows without deleting history (requires offline_confirmed=True)."""
-    if not offline_confirmed:
-        raise RuntimeError(
-            "Refusing to mutate databases without offline_confirmed=True "
-            "(stop uvicorn/worker_runner after market close first)."
-        )
-    root = Path(data_root) if data_root else app_data_dir()
-    backup_dir: Optional[str] = None
-    if create_backup and root.resolve() == app_data_dir().resolve():
-        from scripts.backup_dbs import run_backup
-
-        backup_dir = str(run_backup(retain=14))
-
-    now_iso = datetime.now(IST).isoformat()
-    summary: dict[str, Any] = {
-        "data_root": str(root),
-        "backup_dir": backup_dir,
-        "archived_trade_episodes": 0,
-        "archived_pattern_outcomes": 0,
-        "quarantined_iv_rows": 0,
-        "removed_orphan_sidecars": [],
-    }
-
-    # 1. Archive (never delete) corrupted episodes & LEGACY_UNVERIFIED pattern_outcomes in alerts.db
-    alerts_p = root / "alerts.db"
-    if alerts_p.exists():
-        conn = open_sqlite_connection(alerts_p, timeout_sec=15.0, row_factory=None)
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            if _table_exists(conn, "trade_episodes"):
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS trade_episodes_archive AS "
-                    "SELECT *, '' AS archive_reason, '' AS archived_at FROM trade_episodes WHERE 0"
-                )
-                bad_ep_where = "provenance = 'CORRUPTED_TRAILED_SL' OR ABS(r_multiple) > 10.0"
-                cur_ins = conn.execute(
-                    f"INSERT OR IGNORE INTO trade_episodes_archive "
-                    f"SELECT *, 'CORRUPTED_TRAILED_SL_OR_EXTREME_R', ? "
-                    f"FROM trade_episodes WHERE {bad_ep_where}",
-                    (now_iso,),
-                )
-                if cur_ins.rowcount and cur_ins.rowcount > 0:
-                    summary["archived_trade_episodes"] = int(cur_ins.rowcount)
-                    conn.execute(f"DELETE FROM trade_episodes WHERE {bad_ep_where}")
-            if _table_exists(conn, "pattern_outcomes") and "provenance" in _table_columns(
-                conn, "pattern_outcomes"
-            ):
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS pattern_outcomes_archive AS "
-                    "SELECT *, '' AS archive_reason, '' AS archived_at FROM pattern_outcomes WHERE 0"
-                )
-                po_where = "provenance IS NULL OR provenance = 'LEGACY_UNVERIFIED'"
-                cur_po = conn.execute(
-                    f"INSERT OR IGNORE INTO pattern_outcomes_archive "
-                    f"SELECT *, 'LEGACY_UNVERIFIED', ? FROM pattern_outcomes WHERE {po_where}",
-                    (now_iso,),
-                )
-                if cur_po.rowcount and cur_po.rowcount > 0:
-                    summary["archived_pattern_outcomes"] = int(cur_po.rowcount)
-                    conn.execute(f"DELETE FROM pattern_outcomes WHERE {po_where}")
-            conn.commit()
-            chk = (conn.execute("PRAGMA quick_check").fetchone() or ["ERROR"])[0]
-            if chk != "ok":
-                raise RuntimeError(f"alerts.db quick_check failed after remediation: {chk}")
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
-
-    # 2. Quarantine invalid / NULL-provenance IV rows in iv_history.db (never invent values)
-    iv_p = root / "iv_history.db"
-    if iv_p.exists():
-        conn = open_sqlite_connection(iv_p, timeout_sec=15.0, row_factory=None)
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            if _table_exists(conn, "iv_daily_surface"):
-                cols = _table_columns(conn, "iv_daily_surface")
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS iv_daily_surface_quarantine AS "
-                    "SELECT *, '' AS quarantine_reason, '' AS quarantined_at "
-                    "FROM iv_daily_surface WHERE 0"
-                )
-                rules = [
-                    (
-                        "OUT_OF_RANGE_IV",
-                        "atm_iv_30d <= 0 OR atm_iv_30d > 200"
-                        + (
-                            " OR (atm_iv_7d IS NOT NULL AND (atm_iv_7d <= 0 OR atm_iv_7d > 200))"
-                            if "atm_iv_7d" in cols
-                            else ""
-                        ),
-                    ),
-                    (
-                        "INVALID_DTE",
-                        "(near_dte IS NOT NULL AND near_dte < 0) "
-                        "OR (next_dte IS NOT NULL AND next_dte < 0) "
-                        "OR (near_dte IS NOT NULL AND next_dte IS NOT NULL AND next_dte < near_dte)",
-                    ),
-                ]
-                if "source_provenance" in cols:
-                    rules.append(
-                        (
-                            "NULL_SOURCE_PROVENANCE",
-                            "source_provenance IS NULL OR length(trim(source_provenance)) = 0",
-                        )
-                    )
-                for reason, where_sql in rules:
-                    cur_q = conn.execute(
-                        f"INSERT OR IGNORE INTO iv_daily_surface_quarantine "
-                        f"SELECT *, ?, ? FROM iv_daily_surface WHERE {where_sql}",
-                        (reason, now_iso),
-                    )
-                    if cur_q.rowcount and cur_q.rowcount > 0:
-                        summary["quarantined_iv_rows"] += int(cur_q.rowcount)
-                        conn.execute(f"DELETE FROM iv_daily_surface WHERE {where_sql}")
-            conn.commit()
-            chk = (conn.execute("PRAGMA quick_check").fetchone() or ["ERROR"])[0]
-            if chk != "ok":
-                raise RuntimeError(f"iv_history.db quick_check failed after remediation: {chk}")
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
-
-    # 3. Move orphan .db-shm/-wal sidecars (no base .db) to a timestamped quarantine folder
-    orphans = [
-        p
-        for p in sorted(root.glob("*.db-*"))
-        if (p.name.endswith("-shm") or p.name.endswith("-wal"))
-        and not (root / p.name[:-4]).exists()
-    ]
-    if orphans:
-        qdir = root / f"quarantine_orphan_sidecars_{datetime.now(IST).strftime('%Y%m%d_%H%M%S')}"
-        qdir.mkdir(parents=True, exist_ok=True)
-        for p in orphans:
-            dst = qdir / p.name
-            shutil.move(str(p), str(dst))
-            summary["removed_orphan_sidecars"].append(p.name)
-
-    return summary
+from engine.foundation_remediation import (
+    apply_foundation_remediation as apply_foundation_remediation,
+)

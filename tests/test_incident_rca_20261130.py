@@ -877,6 +877,7 @@ def test_untriggered_primed_watch_cannot_supersede_active_ignited_opposing_trade
     eng._alerts = []
 
     now_dt = datetime.now(IST)
+    active_exp = (now_dt + timedelta(days=27)).strftime("%Y-%m-%d")
     active_ce = AutoAlert(
         alert_id="aa-smt-sweep-midcpnifty-ce-20261130",
         alert_type="SMT_SWEEP",
@@ -893,6 +894,7 @@ def test_untriggered_primed_watch_cannot_supersede_active_ignited_opposing_trade
         target_level=486.5,
         strike=14475.0,
         option_type="CE",
+        expiry_date=active_exp,
         contract_symbol="NSE:MIDCPNIFTY26DEC14475CE",
         confidence=84,
         created_at=(now_dt - timedelta(minutes=12)).strftime("%Y-%m-%d %H:%M:%S IST"),
@@ -917,6 +919,7 @@ def test_untriggered_primed_watch_cannot_supersede_active_ignited_opposing_trade
         target_level=358.2,
         strike=14475.0,
         option_type="PE",
+        expiry_date=active_exp,
         contract_symbol="NSE:MIDCPNIFTY26DEC14475PE",
         confidence=92,
         actionable_plan={"is_watch_only": True},

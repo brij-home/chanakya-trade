@@ -65,11 +65,33 @@ class FyersAccountMixin:
         _tr._facade_circuit_breaker().record_success(CircuitPlane.EXECUTION)
 
         payload = data.get("data", {})
+        raw_is_prime = payload.get("is_prime")
+        is_prime_flag = bool(raw_is_prime) if isinstance(raw_is_prime, bool) else None
+        if is_prime_flag is not None:
+            try:
+                from datetime import datetime
+                from config.constants import IST
+                from config.paths import app_data_path
+                from engine.storage.atomic_json import atomic_write_json
+
+                atomic_write_json(
+                    app_data_path("fyers_profile_meta.json"),
+                    {
+                        "is_prime": is_prime_flag,
+                        "checked_at_ist": datetime.now(IST).isoformat(),
+                        "source": "FYERS_PROFILE_API",
+                    },
+                    indent=2,
+                    fsync=False,
+                )
+            except Exception as exc_pm:
+                logger.debug("[FyersAPI] Could not cache is_prime metadata: %s", exc_pm)
         self._profile = UserProfile(
             user_id=payload.get("fy_id", ""),
             name=payload.get("name", ""),
             email=payload.get("email_id", ""),
             broker="Fyers",
+            is_prime=is_prime_flag,
         )
         return self._profile
 

@@ -5,7 +5,11 @@ NSE FAOP/70382 (2025-09-23, stock option tick size eff. 2025-11-03);
 NSE FAOP/74970 (2026-07-01, F&O pre-open session eff. 2026-09-07);
 NSE FAOP/76657 (Circular 134/2026, 2026-09-30, stock F&O lot revisions eff. 2027-01-01);
 NSE CAS modalities (2026-08-12); SEBI 23843/2026 / CAS 2.0 (effective 2026-12-07 & 2027-02-08);
-BSE Notice 20260930-58 (SENSEX lot size 20 -> 25 for 2027-01-01+ / all Jan 2027+ expiries).
+BSE Notice 20260930-58 (SENSEX lot size 20 -> 25 for 2027-01-01+ / all Jan 2027+ expiries);
+BSE Notices 20261217-21 & 20261217-22 (eff. 2027-01-01 cash/options fees);
+NSE/FAOP/77091 (Circ 145/2026, INOXWIND exit 2026-12-30);
+NSE/FAOP/77541 (Circ 163/2026, GODFRYPHLP exit 2027-01-27);
+NSE circular 2026-12-28 (7 F&O stock additions eff. 2027-01-27; lots circular due 2027-01-25).
 """
 
 from calendar import monthrange
@@ -240,6 +244,58 @@ JAN_2027_LOT_REVISIONS: dict[str, int] = {
     "WAAREEENER": 225,
 }
 JAN_2027_LOT_EFFECTIVE_DATE = date(2027, 1, 1)
+
+# Scheduled NSE single-stock F&O universe changes (primary exchange circulars verified 2026-12-29).
+FNO_SCHEDULED_EXCLUSIONS: dict[str, dict[str, str]] = {
+    "INOXWIND": {
+        "effective_date": "2026-12-30",
+        "circular": "NSE/FAOP/77091 (Circular 145/2026)",
+    },
+    "GODFRYPHLP": {
+        "effective_date": "2027-01-27",
+        "circular": "NSE/FAOP/77541 (Circular 163/2026)",
+    },
+}
+
+FNO_SCHEDULED_ADDITIONS: dict[str, dict[str, str]] = {
+    sym: {
+        "effective_date": "2027-01-27",
+        "circular": "NSE F&O addition circular (2026-12-28); lot sizes due 2027-01-25",
+    }
+    for sym in ("GESHIP", "HSCL", "MEESHO", "OLAELEC", "THERMAX", "TMCV", "WELCORP")
+}
+
+
+def get_scheduled_fno_universe_events(as_of: Optional[date] = None) -> dict[str, Any]:
+    """Return active/upcoming scheduled NSE F&O additions and exclusions relative to ``as_of``."""
+    from config.constants import IST
+
+    ref = as_of or datetime.now(IST).date()
+    exclusions = []
+    for sym, meta in sorted(FNO_SCHEDULED_EXCLUSIONS.items()):
+        eff = date.fromisoformat(meta["effective_date"])
+        exclusions.append(
+            {
+                "symbol": sym,
+                "effective_date": meta["effective_date"],
+                "days_remaining": (eff - ref).days,
+                "status": "EFFECTIVE" if ref >= eff else "UPCOMING",
+                "circular": meta["circular"],
+            }
+        )
+    additions = []
+    for sym, meta in sorted(FNO_SCHEDULED_ADDITIONS.items()):
+        eff = date.fromisoformat(meta["effective_date"])
+        additions.append(
+            {
+                "symbol": sym,
+                "effective_date": meta["effective_date"],
+                "days_remaining": (eff - ref).days,
+                "status": "EFFECTIVE" if ref >= eff else "UPCOMING",
+                "circular": meta["circular"],
+            }
+        )
+    return {"as_of": ref.isoformat(), "exclusions": exclusions, "additions": additions}
 
 
 def effective_lot_size(

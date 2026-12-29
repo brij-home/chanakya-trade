@@ -582,3 +582,40 @@ async def get_system_data_health_endpoint():
 
     manifest = await asyncio.to_thread(evaluate_data_health_contract)
     return JSONResponse(manifest)
+
+
+@router.get("/api/eod/quality", tags=["Observability", "Maintenance"])
+async def get_eod_quality_endpoint(since_date: str = "2026-01-01"):
+    """Read-only EOD data quality scorecard (NIFTY500 freshness, jumps, provenance, quarantine)."""
+    from engine.eod_quality import audit_eod_quality
+
+    report = await asyncio.to_thread(audit_eod_quality, since_date=since_date)
+    return JSONResponse(report)
+
+
+@router.get("/api/foundation/integrity", tags=["Observability", "Maintenance"])
+async def get_foundation_integrity_endpoint():
+    """Read-only L1-L6 Foundation Integrity Sentinel report (includes eod_bars.db)."""
+    from engine.foundation_integrity import run_foundation_integrity_audit
+
+    report = await asyncio.to_thread(run_foundation_integrity_audit)
+    return JSONResponse(report)
+
+
+@router.post("/api/maintenance/reconcile-eod", tags=["Maintenance"])
+async def trigger_eod_udiff_reconcile(trade_date: Optional[str] = None):
+    """Explicitly reconcile eod_bars.db equity bars against official NSE udiff_cm Parquet."""
+    from engine.eod_quality import reconcile_eod_with_udiff_cm
+
+    dates = [trade_date] if trade_date else None
+    result = await asyncio.to_thread(reconcile_eod_with_udiff_cm, trade_dates=dates)
+    return JSONResponse(result)
+
+
+@router.get("/api/maintenance/sync-runs", tags=["Observability", "Maintenance"])
+async def get_sync_runs_endpoint(limit: int = 50):
+    """Durable data_sync_runs audit history persisted in platform.db."""
+    from engine.eod_quality import get_recent_sync_runs
+
+    runs = await asyncio.to_thread(get_recent_sync_runs, limit=limit)
+    return JSONResponse({"count": len(runs), "runs": runs})

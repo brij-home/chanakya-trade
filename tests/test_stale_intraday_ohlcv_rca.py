@@ -81,7 +81,16 @@ def test_get_ohlcv_skips_stale_market_matrix_and_fetches_broker_rest(monkeypatch
         "engine.historical_warehouse.historical_warehouse.has_bars", lambda *a, **kw: False
     )
 
-    now_naive = datetime.now(IST).replace(tzinfo=None, second=0, microsecond=0)
+    # Freeze clock to midday IST on the mocked trading day so late-night runs cannot roll dates.
+    fixed_now = datetime(2026, 12, 7, 11, 30, 0, tzinfo=IST)
+
+    class _FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_now.replace(tzinfo=None) if tz is None else fixed_now.astimezone(tz)
+
+    monkeypatch.setattr(hist_mod, "datetime", _FixedDateTime)
+    now_naive = fixed_now.replace(tzinfo=None, second=0, microsecond=0)
     stale_mm_df = _make_5m_df(now_naive - timedelta(minutes=53), bars=8, base_price=25700.0)
 
     mm = MarketMatrix(buffer_capacity=100)
