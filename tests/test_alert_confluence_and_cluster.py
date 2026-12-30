@@ -11,6 +11,20 @@ from config.constants import IST
 from engine.alert_model import AutoAlert
 from engine.auto_alert_engine import AutoAlertEngine
 
+_FIXED_MORNING_IST = datetime(2026, 12, 30, 10, 0, 0, tzinfo=IST)
+
+
+class _FixedMorningDT(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return _FIXED_MORNING_IST if tz is None else _FIXED_MORNING_IST.astimezone(tz)
+
+
+def _pin_morning_ist(monkeypatch) -> str:
+    """Pin AutoAlertEngine clock to 10:00 IST so MIDDAY_CHOP_SHIELD and SLA checks stay deterministic."""
+    monkeypatch.setattr("engine.auto_alert_engine.datetime", _FixedMorningDT)
+    return _FIXED_MORNING_IST.strftime("%Y-%m-%d %H:%M:%S IST")
+
 
 def test_apex_confluence_synthesis_on_index(monkeypatch):
     """
@@ -23,7 +37,7 @@ def test_apex_confluence_synthesis_on_index(monkeypatch):
     engine = AutoAlertEngine()
     engine.clear_alerts()
 
-    now_iso = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+    now_iso = _pin_morning_ist(monkeypatch)
 
     # 1. First alert: SMC Index Call Setup on NIFTY
     alert1 = AutoAlert(
@@ -106,7 +120,7 @@ def test_sector_cluster_governor_suppresses_correlated_followers(monkeypatch):
     engine = AutoAlertEngine()
     engine.clear_alerts()
 
-    now_iso = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+    now_iso = _pin_morning_ist(monkeypatch)
 
     # 1. Leader: INFY with high RVOL 2.5x and 88% confidence
     infy_alert = AutoAlert(
@@ -173,7 +187,7 @@ def test_sector_cluster_promotes_stronger_leader(monkeypatch):
     engine = AutoAlertEngine()
     engine.clear_alerts()
 
-    now_iso = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+    now_iso = _pin_morning_ist(monkeypatch)
 
     # 1. Initial moderate setup: WIPRO with RVOL 1.5x, 75% confidence
     wipro_alert = AutoAlert(

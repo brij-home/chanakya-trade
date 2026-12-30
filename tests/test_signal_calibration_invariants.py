@@ -103,11 +103,31 @@ def test_index_directional_hysteresis_suppresses_rapid_flip():
     from unittest.mock import patch
     from config.constants import IST
 
-    with patch("engine.alerts._is_market_hours", return_value=True):
+    now_dt = datetime(2026, 12, 30, 10, 0, 0, tzinfo=IST)
+
+    class _FixedMorningDT(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now_dt if tz is None else now_dt.astimezone(tz)
+
+    class _FixedMorningTime:
+        @staticmethod
+        def time() -> float:
+            return now_dt.timestamp()
+
+        def __getattr__(self, name: str):
+            return getattr(time, name)
+
+    with (
+        patch("engine.alerts._is_market_hours", return_value=True),
+        patch("engine.auto_alert_engine.datetime", _FixedMorningDT),
+        patch("engine.auto_alert_engine.time", _FixedMorningTime()),
+    ):
         engine = AutoAlertEngine()
         engine._alerts.clear()
 
-        now_str = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+        # Fixed morning IST timestamp avoids wall-clock MIDDAY_CHOP_SHIELD (11:30–13:15)
+        now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S IST")
 
         # 1. First alert: BANKNIFTY BULLISH CE
         alert_ce = AutoAlert(
@@ -131,9 +151,7 @@ def test_index_directional_hysteresis_suppresses_rapid_flip():
         assert res_ce is True
 
         # 2. Opposing alert: BANKNIFTY BEARISH PE arrives 5 minutes later without CHoCH
-        five_mins_later = (datetime.now(IST) + timedelta(minutes=5)).strftime(
-            "%Y-%m-%d %H:%M:%S IST"
-        )
+        five_mins_later = (now_dt + timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S IST")
         alert_pe = AutoAlert(
             alert_id="aa-bn-pe-02",
             alert_type="GAMMA_BLAST",
@@ -323,10 +341,20 @@ def test_index_back_to_back_strike_stacking_mutex():
     import os
     from config.constants import IST
 
-    now = datetime.now(IST)
-    now_str = now.strftime("%Y-%m-%d %H:%M:%S IST")
+    # Fixed morning IST timestamp avoids wall-clock MIDDAY_CHOP_SHIELD (11:30–13:15)
+    # and keeps exit_age calculation deterministic for the 15-minute re-entry cooldown.
+    fixed_dt = datetime(2026, 12, 30, 10, 0, 0, tzinfo=IST)
+    now_str = fixed_dt.strftime("%Y-%m-%d %H:%M:%S IST")
 
-    with patch("engine.alerts._is_market_hours", return_value=True):
+    class _FixedMorningDT(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_dt if tz is None else fixed_dt.astimezone(tz)
+
+    with (
+        patch("engine.alerts._is_market_hours", return_value=True),
+        patch("engine.auto_alert_engine.datetime", _FixedMorningDT),
+    ):
         engine = AutoAlertEngine()
         engine._alerts.clear()
 

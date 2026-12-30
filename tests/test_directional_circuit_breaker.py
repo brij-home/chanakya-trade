@@ -36,6 +36,16 @@ def clean_engine(tmp_path, monkeypatch):
     monkeypatch.setattr(
         alert_scrutiny_auditor, "scrutinize_alert", lambda a, timeout=3.5: mock_scrutiny
     )
+    # Fixed morning IST clock avoids wall-clock MIDDAY_CHOP_SHIELD (11:30–13:15)
+    # and keeps PRE_DISPATCH_REVALIDATOR age checks deterministic at any hour.
+    fixed_dt = datetime(2026, 12, 30, 10, 0, 0, tzinfo=IST)
+
+    class _FixedMorningDT(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_dt if tz is None else fixed_dt.astimezone(tz)
+
+    monkeypatch.setattr("engine.auto_alert_engine.datetime", _FixedMorningDT)
     data_file = tmp_path / "test_auto_alerts.json"
     engine = AutoAlertEngine()
     engine._data_file = data_file
@@ -56,7 +66,8 @@ def _make_index_alert(
     day_low: float = 13550.0,
     day_high: float = 13700.0,
 ) -> AutoAlert:
-    now_iso = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+    # Fixed morning IST timestamp avoids wall-clock MIDDAY_CHOP_SHIELD (11:30–13:15)
+    now_iso = datetime(2026, 12, 30, 10, 0, 0, tzinfo=IST).strftime("%Y-%m-%d %H:%M:%S IST")
     return AutoAlert(
         alert_id=alert_id,
         symbol=symbol,
