@@ -359,11 +359,26 @@ class EngineScanOptionsDrivesMixin:
         stock_candidates: list[AutoAlert] = []
 
         # Focused screening for Opening Drive (Open == Low / Open == High + Fyers Screener)
+        _od_policy = aae_facade().get_discovery_policy()
+        if _od_policy.index_gg4_desk:
+            indices_only = True
+            if targets:
+                _allowed_idx = {
+                    self._clean_sym(r).upper()
+                    for r in aae_facade().resolve_desk_index_roots(
+                        _od_policy, self._watched_indices
+                    )
+                }
+                targets = [t for t in targets if self._clean_sym(t).upper() in _allowed_idx]
 
         if targets:
             all_syms = list(dict.fromkeys(targets))
         elif indices_only:
-            all_syms = list(self._watched_indices)
+            all_syms = list(
+                aae_facade().resolve_desk_index_roots(_od_policy, self._watched_indices)
+                if _od_policy.index_gg4_desk
+                else self._watched_indices
+            )
         else:
             focused_eq = self._get_focused_equity_universe(
                 quotes_map, bucket="opening_drive_candidates", cap=35

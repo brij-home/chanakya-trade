@@ -1231,6 +1231,7 @@ def test_wired_staged_rr_e4_pretrade_and_index_limits(monkeypatch, tmp_path) -> 
         target_level=260.0,
         stop_loss=120.0,
         lot_size=65,
+        confidence=90,
         is_live=False,
         environment="PAPER",
     )
@@ -1562,6 +1563,7 @@ def test_phase1_1_exit_physics_and_gate_coherence(monkeypatch):
         target_level=140.0,
         strike=25000.0,
         option_type="CE",
+        expiry_date="2026-12-31",
         contract_symbol="NIFTY26DEC25000CE",
         option_premium=100.0,
         created_at=created,
@@ -1599,6 +1601,7 @@ def test_phase1_1_exit_physics_and_gate_coherence(monkeypatch):
         target_level=200.0,
         strike=25000.0,
         option_type="CE",
+        expiry_date="2026-12-31",
         contract_symbol="NIFTY26DEC25000CE",
         option_premium=0.0,
     )
@@ -1664,6 +1667,7 @@ def test_phase1_1_exit_physics_and_gate_coherence(monkeypatch):
         stop_loss=120.0,
         target_level=210.0,
         lot_size=65,
+        confidence=90,
         is_live=False,
         environment="PAPER",
     )

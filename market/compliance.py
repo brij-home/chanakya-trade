@@ -49,6 +49,89 @@ _public_ip_ttl_cache: BoundedTTLCache[Optional[str], str] = BoundedTTLCache(
 _PUBLIC_IP_CACHE_LOCK = _public_ip_ttl_cache.lock
 _PUBLIC_IP_CACHE = _public_ip_ttl_cache._store
 
+# SEBI Retail Algo Framework (eff. 1 Apr 2026): DIY retail algo OPS ceiling per segment.
+DEFAULT_SEBI_OPS_CAP_PER_SEGMENT: int = 10
+
+
+class SegmentOpsRateLimiter:
+    """Thread-safe 1-second sliding-window OPS limiter keyed by (account, exchange, segment)."""
+
+    def __init__(self, max_ops_per_sec: int = DEFAULT_SEBI_OPS_CAP_PER_SEGMENT) -> None:
+        from collections import deque
+        import threading
+
+        self.max_ops_per_sec = max(1, int(max_ops_per_sec))
+        self._lock = threading.Lock()
+        self._buckets: dict[tuple[str, str, str], deque[float]] = {}
+
+    def try_acquire(
+        self,
+        *,
+        exchange: str,
+        segment: str,
+        account_id: Optional[str] = None,
+        now_mono: Optional[float] = None,
+    ) -> tuple[bool, int, float]:
+        """Attempt to reserve 1 OPS slot; returns (allowed, current_count, retry_after_sec)."""
+        from collections import deque
+        import time as _t
+
+        now = float(_t.monotonic() if now_mono is None else now_mono)
+        key = (
+            str(account_id or "DEFAULT").upper().strip(),
+            str(exchange or "NSE").upper().strip(),
+            str(segment or "FNO").upper().strip(),
+        )
+        cutoff = now - 1.0
+        with self._lock:
+            dq = self._buckets.get(key)
+            if dq is None:
+                dq = deque()
+                self._buckets[key] = dq
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if len(dq) >= self.max_ops_per_sec:
+                retry_after = max(0.0, 1.0 - (now - dq[0]))
+                return False, len(dq), round(retry_after, 3)
+            dq.append(now)
+            return True, len(dq), 0.0
+
+    def reset_all(self) -> None:
+        with self._lock:
+            self._buckets.clear()
+
+
+_SEGMENT_OPS_LIMITER = SegmentOpsRateLimiter()
+
+
+def get_segment_ops_limiter() -> SegmentOpsRateLimiter:
+    """Return process-wide SEBI 10 OPS/segment limiter singleton."""
+    return _SEGMENT_OPS_LIMITER
+
+
+def assert_segment_ops_budget(
+    *,
+    exchange: str,
+    segment: str,
+    account_id: Optional[str] = None,
+    now_mono: Optional[float] = None,
+    limiter: Optional[SegmentOpsRateLimiter] = None,
+) -> None:
+    """Fail-closed guard preventing live OMS from exceeding SEBI's 10 OPS/segment limit."""
+    lim = limiter or _SEGMENT_OPS_LIMITER
+    allowed, count_in_win, retry_after = lim.try_acquire(
+        exchange=exchange,
+        segment=segment,
+        account_id=account_id,
+        now_mono=now_mono,
+    )
+    if not allowed:
+        raise PermissionError(
+            f"SEBI 10 OPS/segment ceiling reached ({count_in_win}/{lim.max_ops_per_sec} "
+            f"in last 1.0s for {exchange}:{segment}, acct={account_id or 'DEFAULT'}). "
+            f"Retry after {retry_after:.3f}s; order remains CONFIRMED."
+        )
+
 
 @dataclass
 class ComplianceCheckResult:

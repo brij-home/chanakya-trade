@@ -210,6 +210,15 @@ def _validate_pre_execution_invariants(
                 f"{broker_key} {canonical_exchange}:{canonical_segment} {d.get('order_type')}. "
                 "The order remains CONFIRMED and was not sent to the broker."
             )
+
+        # SEBI Retail Algo Framework (eff. 1 Apr 2026): hard 10 OPS/segment cap before SUBMITTING.
+        from market.compliance import assert_segment_ops_budget
+
+        assert_segment_ops_budget(
+            exchange=canonical_exchange,
+            segment=canonical_segment,
+            account_id=_acct_guard,
+        )
     return mode_info, now_iso, sl_val, tgt_val, canonical_exchange, charges_d
 
 

@@ -132,11 +132,23 @@ class ComputeWorkerRunner:
 
         try:
             from web.services.broker_restore_service import (
+                _auto_restore_brokers_sync,
                 _restore_flattrade_sync,
                 _restore_primary_brokers_sync,
             )
 
             _restore_primary_brokers_sync()
+            try:
+                from brokers.session import get_registered_brokers
+
+                _fyers_cur = get_registered_brokers().get("fyers")
+                if not (_fyers_cur and _fyers_cur.is_authenticated(headless_retry=False)):
+                    # Compute worker is the single headless TOTP auth owner in split mode.
+                    _auto_restore_brokers_sync()
+            except Exception as e_fyers_auto:
+                logger.warning(
+                    "[worker_runner] Primary Fyers auto-restore deferred: %s", e_fyers_auto
+                )
             status["broker_restore"] = True
             try:
                 status["flattrade_restore"] = bool(_restore_flattrade_sync())
@@ -317,9 +329,39 @@ class ComputeWorkerRunner:
                             exc_cmd,
                         )
 
+            def _maybe_recover_primary_broker() -> None:
+                """Keep compute worker primary Fyers session & WS/TBT synchronized (single auth owner)."""
+                try:
+                    from brokers.session import get_registered_brokers
+                    from web.services.auth_oauth_service import _has_fyers
+                    from web.services.broker_restore_service import (
+                        _auto_restore_brokers_sync,
+                        _restore_primary_brokers_sync,
+                    )
+
+                    if not _has_fyers():
+                        return
+                    fyers_brk = get_registered_brokers().get("fyers")
+                    if fyers_brk and fyers_brk.is_authenticated(headless_retry=False):
+                        return
+                    _restore_primary_brokers_sync()
+                    fyers_brk = get_registered_brokers().get("fyers")
+                    if fyers_brk and fyers_brk.is_authenticated(headless_retry=False):
+                        return
+                    from brokers.fyers import _get_auth_backoff_remaining
+
+                    if _get_auth_backoff_remaining() == 0:
+                        logger.info(
+                            "[worker_runner] Fyers unauthenticated with backoff cleared; attempting locked recovery..."
+                        )
+                        _auto_restore_brokers_sync()
+                except Exception as exc_br:
+                    logger.debug("[worker_runner] Primary broker recovery note: %s", exc_br)
+
             def _maintenance_loop() -> None:
                 while not self._stop_event.wait(timeout=60.0):
                     try:
+                        _maybe_recover_primary_broker()
                         _maybe_periodic_maintenance()
                         _maybe_eod_wal_checkpoint()
                     except Exception as exc_maint:

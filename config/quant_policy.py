@@ -75,6 +75,61 @@ VIX_COMPRESSED_MAX: float = 12.5
 VIX_NORMAL_MAX: float = 17.5
 VIX_ELEVATED_MAX: float = 24.0
 VIX_SPIKE_PCT_INTRADAY: float = 5.0
+VIX_REGIME_HYSTERESIS: float = 0.30
+
+
+def classify_vix_regime_with_hysteresis(
+    vix: Optional[float],
+    *,
+    prev_regime: Optional[str] = None,
+    hysteresis: float = VIX_REGIME_HYSTERESIS,
+) -> tuple[str, Optional[float], bool]:
+    """Hysteresis-aware India VIX regime classifier built on the canonical policy bands.
+
+    Returns ``(regime, vix_value, is_unavailable)`` where ``regime`` is one of:
+      - ``VIX_UNAVAILABLE`` (missing/non-positive/non-finite VIX — fail closed)
+      - ``LOW_VIX``         (< VIX_COMPRESSED_MAX = 12.5; theta-drag / defined-risk spreads)
+      - ``NORMAL_VIX``      ([12.5, 17.5]; standard directional momentum)
+      - ``ELEVATED_VIX``    ((17.5, 24.0]; wider stops / defined-risk spreads)
+      - ``CRISIS_VIX``      (> 24.0; deep ITM or defined-risk spreads, size haircut)
+
+    When ``prev_regime`` is supplied, a boundary must be crossed by ``hysteresis``
+    points before transitioning, preventing regime flip-flopping on noisy 1m prints.
+    """
+    import math
+
+    if vix is None:
+        return "VIX_UNAVAILABLE", None, True
+    try:
+        val = float(vix)
+    except (TypeError, ValueError):
+        return "VIX_UNAVAILABLE", None, True
+    if not math.isfinite(val) or val <= 0.0:
+        return "VIX_UNAVAILABLE", None, True
+
+    h = max(0.0, float(hysteresis))
+    prev = str(prev_regime or "").upper().strip()
+    if prev == "LOW_VIX":
+        if val < (VIX_COMPRESSED_MAX + h):
+            return "LOW_VIX", val, False
+    elif prev == "NORMAL_VIX":
+        if (VIX_COMPRESSED_MAX - h) <= val <= (VIX_NORMAL_MAX + h):
+            return "NORMAL_VIX", val, False
+    elif prev == "ELEVATED_VIX":
+        if (VIX_NORMAL_MAX - h) < val <= (VIX_ELEVATED_MAX + h):
+            return "ELEVATED_VIX", val, False
+    elif prev == "CRISIS_VIX":
+        if val > (VIX_ELEVATED_MAX - h):
+            return "CRISIS_VIX", val, False
+
+    if val < VIX_COMPRESSED_MAX:
+        return "LOW_VIX", val, False
+    if val <= VIX_NORMAL_MAX:
+        return "NORMAL_VIX", val, False
+    if val <= VIX_ELEVATED_MAX:
+        return "ELEVATED_VIX", val, False
+    return "CRISIS_VIX", val, False
+
 
 ADX_CHOP_MAX: float = 18.0
 ADX_STRONG_TREND_MIN: float = 25.0

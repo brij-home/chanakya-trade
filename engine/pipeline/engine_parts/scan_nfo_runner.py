@@ -117,7 +117,13 @@ class EngineScanNfoRunnerMixin:
                     quotes_map=quotes_map, chains_map=chains_map, ohlcv_map=ohlcv_map
                 ),
             ),
-            ("opening_drives", lambda: self.scan_opening_drives(quotes_map=quotes_map)),
+            (
+                "opening_drives",
+                lambda: self.scan_opening_drives(
+                    quotes_map=quotes_map,
+                    indices_only=_is_gg4_desk,
+                ),
+            ),
             ("index_contagion", lambda: self.scan_index_contagion(quotes_map=quotes_map)),
             (
                 "thematic_sympathy",

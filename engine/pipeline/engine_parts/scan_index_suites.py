@@ -175,8 +175,14 @@ class EngineScanIndexSuitesMixin:
             return []
 
         found: list[AutoAlert] = []
+        _smt_policy = aae_facade().get_discovery_policy()
+        _smt_allowed_roots = aae_facade().resolve_desk_index_roots(
+            _smt_policy, aae_facade().DEFAULT_SCAN_INDEX_ROOTS
+        )
         index_syms = [
-            s for s in aae_facade().DEFAULT_SCAN_INDEX_ROOTS if s in self._watched_indices
+            s
+            for s in _smt_allowed_roots
+            if s in self._watched_indices or (_smt_policy.index_gg4_desk and s == "SENSEX")
         ]
         if target_symbols:
             _tset = {aae_facade().canonical_alert_symbol(s) for s in target_symbols}
@@ -379,8 +385,14 @@ class EngineScanIndexSuitesMixin:
             return []
 
         found: list[AutoAlert] = []
+        _smt_policy = aae_facade().get_discovery_policy()
+        _smt_allowed_roots = aae_facade().resolve_desk_index_roots(
+            _smt_policy, aae_facade().DEFAULT_SCAN_INDEX_ROOTS
+        )
         index_syms = [
-            s for s in aae_facade().DEFAULT_SCAN_INDEX_ROOTS if s in self._watched_indices
+            s
+            for s in _smt_allowed_roots
+            if s in self._watched_indices or (_smt_policy.index_gg4_desk and s == "SENSEX")
         ]
         if quotes_map is None:
             quotes_map = self._get_cycle_quotes(index_syms)
@@ -535,14 +547,16 @@ class EngineScanIndexSuitesMixin:
 
         found: list[AutoAlert] = []
 
-        unpin_syms = [
-            s
-            for s in ("NIFTY", "BANKNIFTY", "MIDCPNIFTY", "SENSEX")
-            if s in self._watched_indices or is_test_runner
-        ]
+        _unpin_policy = aae_facade().get_discovery_policy()
+        _unpin_allowed = list(
+            aae_facade().resolve_desk_index_roots(
+                _unpin_policy, ("NIFTY", "BANKNIFTY", "MIDCPNIFTY", "SENSEX")
+            )
+        )
+        unpin_syms = [s for s in _unpin_allowed if s in self._watched_indices or is_test_runner]
 
         if not unpin_syms:
-            unpin_syms = ["NIFTY", "BANKNIFTY", "MIDCPNIFTY", "SENSEX"]
+            unpin_syms = _unpin_allowed
 
         if quotes_map is None:
             quotes_map = self._get_cycle_quotes(unpin_syms)

@@ -248,13 +248,25 @@ async def _background_broker_health_sentinel() -> None:
 
             if _has_fyers() and not is_fyers_auth:
                 try:
-                    from brokers.fyers import _get_auth_backoff_remaining
+                    from config.runtime_profile import should_run_compute_plane
 
-                    if _get_auth_backoff_remaining() == 0:
-                        logger.info(
-                            "[BrokerHealthSentinel] Fyers unauthenticated with backoff cleared; attempting auto-restore..."
+                    # In split control/compute mode, reload disk token written by compute first
+                    # so control and compute never race headless TOTP login.
+                    await asyncio.to_thread(_restore_primary_brokers_sync)
+                    fyers_brk = get_registered_brokers().get("fyers")
+                    is_fyers_auth = bool(fyers_brk and fyers_brk.is_authenticated())
+                    if not is_fyers_auth and should_run_compute_plane():
+                        from brokers.fyers import _get_auth_backoff_remaining
+
+                        if _get_auth_backoff_remaining() == 0:
+                            logger.info(
+                                "[BrokerHealthSentinel] Fyers unauthenticated with backoff cleared; attempting auto-restore..."
+                            )
+                            await asyncio.to_thread(_auto_restore_brokers_sync)
+                    elif not is_fyers_auth:
+                        logger.debug(
+                            "[BrokerHealthSentinel] Control-plane waiting for compute worker to refresh Fyers token on disk."
                         )
-                        await asyncio.to_thread(_auto_restore_brokers_sync)
                 except Exception as e_restore:
                     logger.debug(f"[BrokerHealthSentinel] Auto-restore attempt note: {e_restore}")
 
@@ -448,20 +460,32 @@ async def lifespan(app: Any):
         else _auto_restore_brokers
     )
 
+    from config.runtime_profile import get_process_role, should_run_compute_plane
+
+    process_role = get_process_role()
+    compute_enabled = should_run_compute_plane()
+
     try:
         await asyncio.wait_for(asyncio.to_thread(restore_primary_fn), timeout=5.0)
     except Exception as e_fast_brk:
         logger.debug(f"[lifespan] Fast primary broker restore note: {e_fast_brk}")
-    broker_restore_task = asyncio.create_task(restore_auto_fn())
+    if compute_enabled:
+        broker_restore_task = asyncio.create_task(restore_auto_fn())
+    else:
+        # In split mode, compute worker owns headless TOTP auto-login & WS/TBT;
+        # control only restores standby Flattrade locally (disk token for Fyers reloaded by sentinel).
+        async def _control_restore_standby() -> None:
+            try:
+                await asyncio.to_thread(_restore_flattrade_sync)
+            except Exception as e_sb:
+                logger.debug(f"[lifespan] Control standby restore note: {e_sb}")
+
+        broker_restore_task = asyncio.create_task(_control_restore_standby())
 
     from web.sse import event_bus
 
     event_bus._main_loop = asyncio.get_running_loop()
 
-    from config.runtime_profile import get_process_role, should_run_compute_plane
-
-    process_role = get_process_role()
-    compute_enabled = should_run_compute_plane()
     logger.info(
         "[lifespan] Starting Chanakya service (process_role=%s, compute_enabled=%s)",
         process_role,

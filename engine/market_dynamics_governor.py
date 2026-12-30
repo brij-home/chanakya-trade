@@ -148,17 +148,17 @@ def get_intraday_phase(dt: Optional[datetime] = None, *, is_expiry_session: bool
     return "OFF_MARKET_POSTCLOSE"
 
 
-def get_volatility_regime_strict(vix: Optional[float] = None) -> tuple[str, Optional[float], bool]:
-    """Classify India VIX honestly without fabricating 14.0 when unavailable."""
-    if vix is None or vix <= 0.0:
-        return "VIX_UNAVAILABLE", None, True
-    if vix < 12.0:
-        return "LOW_VIX", vix, False
-    if vix <= 16.5:
-        return "NORMAL_VIX", vix, False
-    if vix <= 22.0:
-        return "ELEVATED_VIX", vix, False
-    return "CRISIS_VIX", vix, False
+def get_volatility_regime_strict(
+    vix: Optional[float] = None,
+    *,
+    prev_regime: Optional[str] = None,
+) -> tuple[str, Optional[float], bool]:
+    """Classify India VIX honestly via config/quant_policy SSOT (zero synthetic 14.0 default)."""
+    from config.quant_policy import classify_vix_regime_with_hysteresis
+
+    return classify_vix_regime_with_hysteresis(
+        vix, prev_regime=prev_regime, hysteresis=0.30 if prev_regime else 0.0
+    )
 
 
 def _is_symbol_expiring_today(symbol: str, ref_dt: Optional[datetime] = None) -> bool:
@@ -509,14 +509,14 @@ class MarketDynamicsGovernor:
                 "DEBIT_SPREAD"  # Low VIX mandatory debit spreads to combat theta drag
             )
             rationale = (
-                "Low VIX (<12.0): defined-risk debit spreads mandatory to neutralize theta burden."
+                "Low VIX (<12.5): defined-risk debit spreads mandatory to neutralize theta burden."
             )
         elif vol_regime == "CRISIS_VIX":
             mandate = "POUNCE_MOMENTUM"
             is_breakout_allowed = True
             is_mean_rev_favored = False
             preferred_vehicle = "DEEP_ITM_OPTION"
-            rationale = "Crisis VIX (>22.0): deep ITM option or defined-risk spread recommended to limit Vega collapse."
+            rationale = "Crisis VIX (>24.0): deep ITM option or defined-risk spread recommended to limit Vega collapse."
         elif phase == "SESSION_MOC_HARDBOARD_CUTOFF" or phase.startswith("OFF_MARKET"):
             mandate = "SUPPRESS_NEW_ENTRIES"
             is_breakout_allowed = False

@@ -1509,11 +1509,30 @@ def get_fno_lot_size(symbol: str, expiry_date: Optional[date | str] = None) -> i
 # e.g. BAJAJHLDNG exited after Oct 2026 expiry -> ceased trading from 2026-10-28 per NSE/FAOP/75912;
 # IEX & IREDA exited after Nov 2026 expiry -> ceased trading from 2026-11-25;
 # POLYCAB exclusion was revoked on 2026-11-02 per NSE/FAOP/77218).
-_FNO_EXCLUSIONS_EFFECTIVE: dict[str, date] = {
-    "BAJAJHLDNG": date(2026, 10, 28),
-    "IEX": date(2026, 11, 25),
-    "IREDA": date(2026, 11, 25),
-}
+def _build_fno_exclusions_effective() -> dict[str, date]:
+    """Derive effective-dated F&O exclusions from historical exits + rule_schedule SSOT."""
+    excl: dict[str, date] = {
+        "BAJAJHLDNG": date(2026, 10, 28),
+        "IEX": date(2026, 11, 25),
+        "IREDA": date(2026, 11, 25),
+    }
+    try:
+        from market.rule_schedule import FNO_SCHEDULED_EXCLUSIONS
+
+        for sym, meta in FNO_SCHEDULED_EXCLUSIONS.items():
+            eff_str = str(meta.get("effective_date") or "").strip()
+            if eff_str:
+                excl[str(sym).upper().strip()] = date.fromisoformat(eff_str[:10])
+    except Exception as exc_excl:
+        import logging as _logging
+
+        _logging.getLogger(__name__).debug(
+            "[instruments] Could not merge FNO_SCHEDULED_EXCLUSIONS: %s", exc_excl
+        )
+    return excl
+
+
+_FNO_EXCLUSIONS_EFFECTIVE: dict[str, date] = _build_fno_exclusions_effective()
 
 
 @lru_cache(maxsize=2048)

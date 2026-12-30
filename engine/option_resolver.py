@@ -322,20 +322,23 @@ def resolve_option_contract(
             return None
         is_est = True
 
-    # VIX Regime Classification: Mandate Defined-Risk Spreads when VIX >= 16.0 or momentum velocity is slow (< 0.20%)
+    # VIX Regime Classification (SSOT: config/quant_policy.py)
+    from config.quant_policy import classify_vix_regime_with_hysteresis
+
+    _vix_cls, _, _ = classify_vix_regime_with_hysteresis(vix_val, hysteresis=0.0)
     is_slow_momentum = roc_velocity is not None and abs(float(roc_velocity)) < 0.20
     is_elevated_vix = (
-        (vix_val is not None and vix_val >= 16.0) or (prefer_spread is True) or is_slow_momentum
+        (_vix_cls in ("ELEVATED_VIX", "CRISIS_VIX")) or (prefer_spread is True) or is_slow_momentum
     )
     if is_elevated_vix:
         vix_regime = "ELEVATED_VOL_SPREAD"
         strategy_type = "BULL_CALL_SPREAD" if is_bull else "BEAR_PUT_SPREAD"
         exec_mandate = "HEDGED_SPREAD_MANDATORY"
-    elif vix_val is None:
+    elif _vix_cls == "VIX_UNAVAILABLE":
         vix_regime = "VIX_UNAVAILABLE"
         strategy_type = "NAKED_DIRECTIONAL"
         exec_mandate = "STANDARD"
-    elif vix_val <= 13.5:
+    elif _vix_cls == "LOW_VIX":
         vix_regime = "COMPRESSED_VOL"
         strategy_type = "NAKED_DIRECTIONAL"
         exec_mandate = "STANDARD"
@@ -837,6 +840,9 @@ def resolve_option_contract(
                 )
                 return None
             lot_sz = active_res.contract.lot_size
+            # Canonicalize broker-proprietary aliases (e.g. Flattrade tsym) to authoritative master ticker
+            if active_res.contract.symbol:
+                opt_sym = active_res.contract.symbol
         except Exception as exc:
             logger.warning(
                 "[OptionResolver] Holding %s: exact master contract lookup failed: %s",

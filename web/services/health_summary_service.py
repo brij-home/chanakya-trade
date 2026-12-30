@@ -66,9 +66,19 @@ def build_health_summary_payload() -> dict[str, Any]:
     providers_brief: dict[str, dict[str, Any]] = {}
     overall_provider_health = "UNKNOWN"
     try:
+        from config.runtime_profile import is_broker_ws_delegated_to_compute
         from engine.observability import get_registry
 
         ph = get_registry().get_provider_health()
+        if is_broker_ws_delegated_to_compute():
+            from engine.compute_telemetry import (
+                merge_provider_health,
+                read_fresh_compute_telemetry,
+            )
+
+            comp_snap = read_fresh_compute_telemetry()
+            if isinstance(comp_snap, dict) and isinstance(comp_snap.get("provider_health"), dict):
+                ph = merge_provider_health(ph, comp_snap.get("provider_health"))
         overall_provider_health = str(ph.get("overall_health", "UNKNOWN"))
         for name, rec in (ph.get("providers") or {}).items():
             providers_brief[name] = {
@@ -83,17 +93,72 @@ def build_health_summary_payload() -> dict[str, Any]:
     except Exception as exc_prov_h:
         logger.debug("[health_summary] Provider health unavailable: %s", exc_prov_h)
 
-    overall = (
-        "DEGRADED"
+    degraded_reasons: list[str] = []
+    if code_stale:
+        degraded_reasons.append(f"CODE_STALE({stale_count})")
+    if not host.get("ok", True):
+        degraded_reasons.append("HOST_NOT_READY")
+    if overall_provider_health in ("DEGRADED", "UNHEALTHY"):
+        degraded_reasons.append(f"PROVIDER_{overall_provider_health}")
+
+    # Primary broker auth, circuit breaker & market-hours TBT honesty checks (non-blocking)
+    fyers_configured = False
+    fyers_authenticated: bool | None = None
+    fyers_cb_tripped = False
+    try:
+        from brokers.session import get_registered_brokers
+        from market.fyers_circuit_breaker import get_fyers_circuit_breaker
+        from web.services.auth_oauth_service import _has_fyers
+
+        fyers_configured = bool(_has_fyers())
+        if fyers_configured:
+            fyers_brk = get_registered_brokers().get("fyers")
+            fyers_authenticated = bool(
+                fyers_brk is not None and fyers_brk.is_authenticated(headless_retry=False)
+            )
+            if not fyers_authenticated:
+                degraded_reasons.append("FYERS_UNAUTHENTICATED")
+        cb = get_fyers_circuit_breaker()
+        try:
+            fyers_cb_tripped = bool(cb.is_tripped(consume_probe=False))
+        except TypeError:
+            fyers_cb_tripped = bool(cb.is_tripped())
+        if fyers_cb_tripped:
+            degraded_reasons.append("FYERS_CIRCUIT_BREAKER_TRIPPED")
+    except Exception as exc_fy:
+        logger.debug("[health_summary] Fyers auth/CB check unavailable: %s", exc_fy)
+
+    tbt_session_state = "UNKNOWN"
+    tbt_workers_active = 0
+    try:
+        from config.runtime_profile import is_broker_ws_delegated_to_compute
+        from market.calendar import is_market_open
+
+        tbt_snap = None
+        if is_broker_ws_delegated_to_compute():
+            from engine.compute_telemetry import get_bridged_tbt_status
+
+            tbt_snap = get_bridged_tbt_status()
+        else:
+            from market.fyers_tbt_manager import fyers_tbt_manager
+
+            tbt_snap = fyers_tbt_manager.get_active_slots_status()
+        if isinstance(tbt_snap, dict):
+            tbt_session_state = str(tbt_snap.get("session_state") or "UNKNOWN")
+            tbt_workers_active = int(tbt_snap.get("workers_active", 0) or 0)
         if (
-            code_stale
-            or not host.get("ok", True)
-            or overall_provider_health in ("DEGRADED", "UNHEALTHY")
-        )
-        else ("WARNING" if cusum_alarm > 0 else "HEALTHY")
-    )
+            fyers_configured
+            and is_market_open("NSE")
+            and tbt_session_state not in ("STREAMING_LIVE", "CONNECTED", "BUSY")
+        ):
+            degraded_reasons.append(f"TBT_{tbt_session_state}")
+    except Exception as exc_tbt:
+        logger.debug("[health_summary] TBT status check unavailable: %s", exc_tbt)
+
+    overall = "DEGRADED" if degraded_reasons else ("WARNING" if cusum_alarm > 0 else "HEALTHY")
     return {
         "status": overall,
+        "degraded_reasons": degraded_reasons,
         "as_of": datetime.now(timezone.utc).isoformat(),
         "mode": ui_mode_map[mode_info.mode.value],
         "backend_mode": mode_info.mode.value,
@@ -110,6 +175,11 @@ def build_health_summary_payload() -> dict[str, Any]:
         "host_warnings": host.get("warnings"),
         "provider_overall": overall_provider_health,
         "providers": providers_brief,
+        "fyers_configured": fyers_configured,
+        "fyers_authenticated": fyers_authenticated,
+        "fyers_cb_tripped": fyers_cb_tripped,
+        "tbt_session_state": tbt_session_state,
+        "tbt_workers_active": tbt_workers_active,
         "cusum": {
             "state": cusum_state,
             "warning_count": cusum_warn,

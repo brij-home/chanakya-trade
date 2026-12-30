@@ -339,12 +339,20 @@ def _is_whitelisted_tbt_master_segment(symbol: str) -> bool:
 
 
 def _is_allowed_tbt_scout_by_policy(symbol: str) -> bool:
-    """Under INDEX_GG4_DESK, admit only index benchmarks/derivatives into discovery TBT slots."""
-    from config.discovery_policy import allows_context_symbol
-
-    if not get_discovery_policy().index_gg4_desk:
+    """Under INDEX_GG4_DESK, admit only desk index derivatives (not -EQ constituents/stocks) into TBT discovery."""
+    policy = get_discovery_policy()
+    if not policy.index_gg4_desk:
         return True
-    return allows_context_symbol(symbol)
+    from config.constants import INDEX_GG4_DESK_ROOTS
+    from market.instruments import canonical_symbol, parse_derivative_contract
+
+    raw = str(symbol or "").strip().upper()
+    if not raw or raw.endswith(("-EQ", ":EQ")):
+        return False
+    parsed = parse_derivative_contract(raw)
+    if parsed is None or not parsed.underlying:
+        return False
+    return canonical_symbol(parsed.underlying).upper() in INDEX_GG4_DESK_ROOTS
 
 
 def is_tbt_eligible_symbol(symbol: str) -> bool:

@@ -283,15 +283,19 @@ def get_default_core_grid(
         now = now.replace(hour=ref_time.hour, minute=ref_time.minute, second=ref_time.second)
 
     if session in ("EQUITY_NFO", "OFF_MARKET"):
+        from config.discovery_policy import resolve_desk_index_roots
         from market.contract_selection import get_subscription_option_grid
         from market.instruments import canonical_symbol
 
+        _desk_core_roots = resolve_desk_index_roots(
+            get_discovery_policy(), ("NIFTY", "BANKNIFTY", "MIDCPNIFTY")
+        )
         core = [
             s
             for s in (
-                _resolve_index_future("NIFTY", ref_date=now.date()),
-                _resolve_index_future("BANKNIFTY", ref_date=now.date()),
-                _resolve_index_future("MIDCPNIFTY", ref_date=now.date()),
+                _resolve_index_future(root, ref_date=now.date())
+                for root in _desk_core_roots
+                if root not in ("SENSEX", "BANKEX")
             )
             if s
         ]
@@ -2355,7 +2359,17 @@ class FyersTbtManager:
             except Exception as e_dte:
                 logger.debug(f"[TbtManager] DTE guard check skipped for {tradable}: {e_dte}")
 
-        # If a cash equity of an F&O stock is promoted, upgrade to its active Stock Future for JIT TBT
+        if (
+            str(reason or "").upper() != "IN_FLIGHT"
+            and tradable not in self._in_flight
+            and not _is_allowed_tbt_scout_by_policy(tradable)
+        ):
+            logger.debug(
+                f"[TbtManager] Focus policy INDEX_GG4_DESK rejected JIT scout promotion for {tradable} (Reason: {reason})."
+            )
+            return False
+
+        # If a cash equity of an F&O stock is promoted (outside INDEX_GG4_DESK), upgrade to its active Stock Future
         if tradable.endswith("-EQ") or tradable.endswith(":EQ"):
             stock_fut = resolve_stock_future(tradable)
             if stock_fut and is_tbt_eligible_symbol(stock_fut):
@@ -2765,21 +2779,26 @@ class FyersTbtManager:
             if getattr(self, "_last_slots_status_cache", None):
                 return dict(self._last_slots_status_cache)
             sub_list = list(getattr(self, "_subscribed", []))
+            has_workers = bool(getattr(self, "_workers", None))
             return {
                 "max_slots": MAX_TBT_SYMBOLS,
                 "active_total": len(sub_list),
                 "free_slots": max(0, MAX_TBT_SYMBOLS - len(sub_list)),
                 "pool_status": [],
                 "workers_active": 0,
-                "workers_total": 0,
+                "workers_total": len(getattr(self, "_workers", []) or []),
                 "current_session": getattr(self, "_current_session", "EQUITY_NFO"),
                 "session_state": (
                     "STANDBY_EOD"
                     if getattr(self, "_current_session", "EQUITY_NFO")
                     in ("COMMODITY_CDS", "OFF_MARKET")
-                    else "DISCONNECTED"
+                    else ("BUSY" if has_workers else "DISCONNECTED")
                 ),
-                "session_note": "TBT slot audit busy; workers_active=0 (status fallback).",
+                "session_note": (
+                    "TBT slot audit busy (lock contention; workers exist)."
+                    if has_workers
+                    else "TBT slot audit busy; workers_active=0 (status fallback)."
+                ),
                 "primary_focus": getattr(self, "_primary_focus_index", None),
                 "last_atm_strikes": {},
                 "in_flight": list(getattr(self, "_in_flight", set())),
