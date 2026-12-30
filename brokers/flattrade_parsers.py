@@ -74,11 +74,8 @@ def extract_flattrade_option_expiry(row: dict[str, Any]) -> Any:
     tsym = str(row.get("tsym") or "").upper().strip()
     exch = str(row.get("exch") or "NSE").upper().strip()
     if tsym:
-        m = FLATTRADE_EMBEDDED_EXD_RE.search(tsym)
-        if m:
-            parsed_d = parse_flattrade_exd(m.group(1))
-            if parsed_d is not None:
-                return parsed_d
+        # Try canonical Fyers/exchange derivative parser first so YYMMM+STRIKE symbols
+        # (e.g. SENSEX26DEC82500CE) never mis-match embedded DDMMMYY (26DEC82 -> 1982-12-26).
         try:
             from market.instruments import parse_derivative_contract
 
@@ -87,6 +84,11 @@ def extract_flattrade_option_expiry(row: dict[str, Any]) -> Any:
                 return parsed.expiry_date
         except Exception as exc_pd:
             log.debug(f"[Flattrade] Derivative expiry parse skipped for {tsym}: {exc_pd}")
+        m = FLATTRADE_EMBEDDED_EXD_RE.search(tsym)
+        if m:
+            parsed_d = parse_flattrade_exd(m.group(1))
+            if parsed_d is not None and parsed_d.year >= 2020:
+                return parsed_d
     dname = str(row.get("dname") or row.get("cname") or "").upper()
     if dname:
         m_dn = FLATTRADE_EMBEDDED_EXD_RE.search(dname.replace(" ", ""))

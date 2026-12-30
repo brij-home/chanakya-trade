@@ -134,3 +134,176 @@ def test_options_backtester_conservative_fills():
     assert bt_cons.conservative_fills is True
     assert bt_cons.slippage_bps == 50.0
     assert bt_naive.conservative_fills is False
+
+
+def test_option_chain_replay_resolves_lot_size_per_expiry_and_api_channel():
+    """SENSEX Dec 2026 (lot 20) vs Jan 2027 (lot 25) resolve per snapshot with FYERS Prime API ₹10/order."""
+    from unittest.mock import patch
+
+    from engine.replay import options_event_replay as oer
+
+    rows: list[dict] = []
+    strikes = [80000.0, 80100.0, 80200.0, 80300.0, 80400.0]
+    for session_day, expiry_day in (("2026-12-28", "2026-12-31"), ("2027-01-04", "2027-01-07")):
+        t0 = pd.Timestamp(f"{session_day} 10:00:00+05:30")
+        for i in range(4):
+            dt = t0 + pd.Timedelta(minutes=i * 5)
+            ts_ms = int(dt.timestamp() * 1000)
+            for k in strikes:
+                for opt_t in ("CE", "PE"):
+                    px = 200.0 + i * 5.0
+                    rows.append(
+                        {
+                            "timestamp": ts_ms,
+                            "dt_ist": dt.tz_localize(None),
+                            "spot": 80200.0,
+                            "expiry": expiry_day,
+                            "strike": k,
+                            "option_type": opt_t,
+                            "ltp": px,
+                            "bid": px - 0.5,
+                            "ask": px + 0.5,
+                            "oi": 10000,
+                            "delta": 0.5,
+                            "gamma": 0.001,
+                        }
+                    )
+    chain_df = pd.DataFrame(rows)
+    snaps = oer.build_option_chain_snapshots(chain_df)
+    assert snaps[0]["expiry_date"] == "2026-12-31"
+    assert snaps[-1]["expiry_date"] == "2027-01-07"
+
+    seen_calls: list[tuple[int, str, str]] = []
+    real_calc = oer.calculate_transaction_charges
+
+    def _spy(*args, **kwargs):
+        seen_calls.append(
+            (int(kwargs["quantity"]), str(kwargs["order_channel"]), str(kwargs["trade_date"]))
+        )
+        return real_calc(*args, **kwargs)
+
+    entries = [
+        pd.Timestamp("2026-12-28 10:00:00+05:30"),
+        pd.Timestamp("2027-01-04 10:00:00+05:30"),
+    ]
+    with patch.object(oer, "calculate_transaction_charges", side_effect=_spy):
+        res = oer.evaluate_option_chain_payoffs(
+            None,
+            entries,
+            direction="BULLISH",
+            structure="NAKED_LONG",
+            underlying="SENSEX",
+            horizon_bars=3,
+            broker="fyers",
+            broker_plan="PRIME",
+            prepared_snapshots=snaps,
+        )
+
+    assert res["trades"] == 2
+    assert (20, "API", "2026-12-28") in seen_calls
+    assert (25, "API", "2027-01-04") in seen_calls
+
+
+def test_option_chain_replay_buys_spread_and_condor_wings_at_ask():
+    """Long protective wings on CREDIT_VERTICAL and IRON_CONDOR must fill at ask (never optimistic bid)."""
+    from unittest.mock import patch
+
+    from engine.replay import options_event_replay as oer
+
+    rows: list[dict] = []
+    t0 = pd.Timestamp("2026-12-21 10:00:00+05:30")
+    strikes = [24300.0, 24500.0, 24700.0, 25000.0, 25300.0, 25500.0, 25700.0]
+    deltas_c = {
+        24300.0: 0.90,
+        24500.0: 0.80,
+        24700.0: 0.70,
+        25000.0: 0.50,
+        25300.0: 0.30,
+        25500.0: 0.18,
+        25700.0: 0.08,
+    }
+    ce_mids = {
+        24300.0: 760.0,
+        24500.0: 560.0,
+        24700.0: 390.0,
+        25000.0: 210.0,
+        25300.0: 190.0,
+        25500.0: 150.0,
+        25700.0: 80.0,
+    }
+    pe_mids = {
+        24300.0: 80.0,
+        24500.0: 150.0,
+        24700.0: 190.0,
+        25000.0: 210.0,
+        25300.0: 390.0,
+        25500.0: 560.0,
+        25700.0: 760.0,
+    }
+    for i in range(5):
+        dt = t0 + pd.Timedelta(minutes=i * 5)
+        ts_ms = int(dt.timestamp() * 1000)
+        for k in strikes:
+            dc = deltas_c[k]
+            dp = dc - 1.0
+            for opt_t, d_val, mid in (("CE", dc, ce_mids[k]), ("PE", dp, pe_mids[k])):
+                rows.append(
+                    {
+                        "timestamp": ts_ms,
+                        "dt_ist": dt.tz_localize(None),
+                        "spot": 25000.0,
+                        "expiry": "2026-12-29",
+                        "strike": k,
+                        "option_type": opt_t,
+                        "ltp": mid,
+                        "bid": mid - 2.0,
+                        "ask": mid + 2.0,
+                        "oi": 50000,
+                        "delta": d_val,
+                        "gamma": 0.001,
+                    }
+                )
+    snaps = oer.build_option_chain_snapshots(pd.DataFrame(rows))
+    real_calc = oer.calculate_transaction_charges
+
+    for struct, direc in (("CREDIT_VERTICAL", "BULLISH"), ("IRON_CONDOR", "NEUTRAL")):
+        buy_prices: list[float] = []
+
+        def _spy(*args, **kwargs):
+            if kwargs["side"] == "BUY":
+                buy_prices.append(float(kwargs["price"]))
+            return real_calc(*args, **kwargs)
+
+        with patch.object(oer, "calculate_transaction_charges", side_effect=_spy):
+            res = oer.evaluate_option_chain_payoffs(
+                None,
+                [t0],
+                direction=direc,
+                structure=struct,
+                underlying="NIFTY",
+                horizon_bars=4,
+                prepared_snapshots=snaps,
+            )
+        assert res["trades"] == 1
+        # Entry wing BUY legs must hit ask (82.0), never bid (78.0)
+        assert buy_prices[0] == 82.0, (struct, buy_prices)
+        if struct == "IRON_CONDOR":
+            assert buy_prices[1] == 82.0, buy_prices
+
+
+def test_flattrade_option_expiry_does_not_misparse_fyers_monthly_strike():
+    """SENSEX26DEC82500CE must resolve to 2026-12-31, never 1982-12-26."""
+    from datetime import date
+
+    from brokers.flattrade_parsers import extract_flattrade_option_expiry
+
+    assert extract_flattrade_option_expiry({"exch": "BFO", "tsym": "SENSEX26DEC82500CE"}) == date(
+        2026, 12, 31
+    )
+    assert extract_flattrade_option_expiry({"exch": "NFO", "tsym": "NIFTY26DEC25000CE"}) == date(
+        2026, 12, 29
+    )
+    # Noren-format DDMMMYY still parses cleanly
+    assert extract_flattrade_option_expiry({"exch": "NFO", "tsym": "NIFTY29DEC26C25000"}) == date(
+        2026, 12, 29
+    )
