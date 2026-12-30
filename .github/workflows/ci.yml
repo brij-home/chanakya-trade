@@ -392,7 +392,9 @@ jobs:
         continue-on-error: true
         run: |
           python -m pip install --quiet pip-audit
-          pip-audit -r requirements.lock --desc
+          # Use --no-deps --disable-pip so optional fyers-apiv3's stale requests==2.31.0 pin
+          # does not abort auditing all pinned packages in requirements.lock.
+          pip-audit -r requirements.lock --no-deps --disable-pip --desc
 
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
