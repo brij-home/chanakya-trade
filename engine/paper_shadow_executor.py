@@ -470,7 +470,42 @@ class PaperShadowExecutor:
 
         if arrival <= 0 or fill <= 0:
             return None
+        sym_u = str(symbol or "").upper().strip()
+        if sym_u.endswith(("CE", "PE")):
+            from market.instruments import round_to_tick
+
+            arr_r = round_to_tick(arrival, 0.05, mode="nearest", min_tick=True)
+            fil_r = round_to_tick(
+                fill,
+                0.05,
+                mode=("up" if side == "BUY" else "down"),
+                min_tick=True,
+            )
+            return arr_r, fil_r
         return round(arrival, 4), round(fill, 4)
+
+    @staticmethod
+    def _estimate_spread_roundtrip_tco_inr(
+        sim_legs: list[dict[str, Any]],
+        *,
+        exchange: str,
+        broker: str = "FYERS",
+        broker_plan: str = "PRIME",
+    ) -> float:
+        """Delegate to SSOT `engine.spread_tco_gate.estimate_spread_roundtrip_tco_inr`."""
+        from engine.spread_tco_gate import estimate_spread_roundtrip_tco_inr
+
+        tuples = [
+            (
+                float(leg.get("fill") or leg.get("arrival") or 0.05),
+                int(leg.get("quantity") or 1),
+                str(leg.get("side", "BUY")),
+            )
+            for leg in sim_legs
+        ]
+        return estimate_spread_roundtrip_tco_inr(
+            tuples, exchange=exchange, broker=broker, broker_plan=broker_plan
+        )
 
     def maybe_execute_entry(
         self,
@@ -725,6 +760,49 @@ class PaperShadowExecutor:
                 }
             )
 
+        flow_type = str(
+            spread_d.get("flow_type") or ("NET_DEBIT" if signed_fill >= 0 else "NET_CREDIT")
+        ).upper()
+        entry_mark = round(max(0.05, abs(signed_fill)), 4)
+        arrival_mark = round(max(0.05, abs(signed_arrival)), 4)
+
+        # Penny-wing & credit-to-TCO discipline on NET_CREDIT multi-leg structures:
+        # prevents entering condors/flies where ₹15/leg brokerage + Apr-2026 STT + tick spread
+        # eat a disproportionate share of collected credit (e.g. ₹3.30 leg = 367 bps TCO).
+        if flow_type == "NET_CREDIT":
+            from engine.spread_tco_gate import evaluate_credit_spread_tco_gate
+
+            leg_tuples = [
+                (float(item["fill"]), int(item["quantity"]), str(item["side"])) for item in sim_legs
+            ]
+            leg_labels = [str(item["symbol"]) for item in sim_legs]
+            tco_ok, reason, _est_rt_tco, _ratio = evaluate_credit_spread_tco_gate(
+                leg_tuples,
+                gross_credit_inr=entry_mark * float(base_qty),
+                exchange=exch,
+                short_leg_labels=leg_labels,
+            )
+            if not tco_ok and reason:
+                logger.info(
+                    "[PaperShadowExecutor] Skipped credit spread %s (%s) on %s: %s",
+                    sleeve,
+                    aid,
+                    und_root,
+                    reason,
+                )
+                try:
+                    from engine.gg4_trace import record_gg4_decision_trace
+
+                    record_gg4_decision_trace(
+                        sleeve=sleeve or "GG4_SPREAD",
+                        underlying=und_root,
+                        skip_reason=reason,
+                        direction=str(getattr(alert, "direction", "NEUTRAL") or "NEUTRAL"),
+                    )
+                except Exception as exc_tr:
+                    logger.debug("[PaperShadowExecutor] Trace emit skipped: %s", exc_tr)
+                return None
+
         from engine.order_lifecycle import record_execution_tco
 
         sg = _classify_sleeve_group(sleeve)
@@ -748,12 +826,6 @@ class PaperShadowExecutor:
                     sleeve_group=sg,
                 )
             )
-
-        flow_type = str(
-            spread_d.get("flow_type") or ("NET_DEBIT" if signed_fill >= 0 else "NET_CREDIT")
-        ).upper()
-        entry_mark = round(max(0.05, abs(signed_fill)), 4)
-        arrival_mark = round(max(0.05, abs(signed_arrival)), 4)
 
         if flow_type == "NET_CREDIT":
             tp_frac = float(spread_d.get("tp_credit_frac") or metrics.get("tp_credit_frac") or 0.60)

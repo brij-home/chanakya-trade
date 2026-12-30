@@ -17,10 +17,11 @@ from typing import Any
 
 logger = logging.getLogger("agent.llm_policy")
 
-# Effective-dated provider milestones (primary vendor docs verified Dec 2026).
+# Effective-dated provider milestones (primary vendor docs verified 29 Dec 2026).
 GEMINI_38_FLASH_PROMO_END_DATE = date(2026, 12, 31)
 GEMINI_4_CACHE_WRITE_SURCHARGE_DATE = date(2027, 1, 12)
 OPENAI_GPT4O_SHUTDOWN_DATE = date(2027, 1, 14)
+GEMINI_31_FLASH_LITE_RETIRE_DATE = date(2027, 5, 7)
 
 VALID_THINKING_LEVELS: frozenset[str] = frozenset({"minimal", "low", "medium", "high", "xhigh"})
 VALID_GEMINI_SERVICE_TIERS: frozenset[str] = frozenset({"standard", "flex", "priority"})
@@ -39,9 +40,9 @@ _MODEL_PRICING_PER_1M: dict[str, tuple[float, float, float]] = {
     "gemini-4-hydrogen": (1.50, 0.075, 7.50),
     "gemini-4-neon": (3.00, 0.15, 15.00),
     "gemini-4-carbon": (4.00, 0.20, 20.00),
-    "gemini-4-argon": (4.00, 0.20, 20.00),
+    "gemini-4-argon": (4.00, 0.20, 20.00),  # Auto-routes to gemini-4-carbon since 2026-12-15
     "gemini-3.5-flash-lite": (0.10, 0.01, 0.40),
-    "gemini-3.1-flash-lite": (0.10, 0.01, 0.40),
+    "gemini-3.1-flash-lite": (0.10, 0.01, 0.40),  # Scheduled retirement 2027-05-07
 }
 
 _GEMINI_4_TOKENS = ("gemini-4", "gemini-helium")
@@ -343,8 +344,14 @@ def get_model_deadline_warnings(as_of_date: date | None = None) -> list[dict[str
         (
             "OPENAI_GPT4O_SHUTDOWN",
             OPENAI_GPT4O_SHUTDOWN_DATE,
-            "OpenAI gpt-4o shuts down on 14 Jan 2027.",
+            "OpenAI gpt-4o / gpt-4.1 shut down on 14 Jan 2027 (tts-1/gpt-4o-mini-tts on 6 Jan 2027).",
             "Ensure all env overrides and docs point to gpt-6-luna or newer.",
+        ),
+        (
+            "GEMINI_31_FLASH_LITE_RETIREMENT",
+            GEMINI_31_FLASH_LITE_RETIRE_DATE,
+            "gemini-3.1-flash-lite retires on 7 May 2027 (gemini-4-argon already routes to gemini-4-carbon since 15 Dec 2026).",
+            "Remove gemini-3.1-flash-lite from fallback lists ahead of May 2027 in favor of gemini-3.5-flash-lite.",
         ),
     ]
     out: list[dict[str, Any]] = []

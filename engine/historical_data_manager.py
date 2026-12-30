@@ -175,27 +175,30 @@ def seed_historical_data(
     ]
     failed: list[str] = []
 
-    def _download_chunk(syms: list[str]) -> dict[str, pd.DataFrame]:
+    def _download_chunk(
+        syms: list[str],
+    ) -> tuple[dict[str, pd.DataFrame], dict[str, pd.DataFrame]]:
         days_req = PERIOD_TO_DAYS.get(period, 3650)
-        collected: dict[str, pd.DataFrame] = {}
+        fyers_collected: dict[str, pd.DataFrame] = {}
+        yf_collected: dict[str, pd.DataFrame] = {}
         try:
             fyers_res = _download_chunk_fyers_prime(syms, days=days_req, exchange=exchange)
             if fyers_res:
-                collected.update(fyers_res)
+                fyers_collected.update(fyers_res)
         except Exception as e_fyers:
             logger.debug(f"[HistDataMgr] Fyers Prime chunk fallback: {e_fyers}")
 
-        missing_syms = [s for s in syms if _clean_eod_symbol(s) not in collected]
+        missing_syms = [s for s in syms if _clean_eod_symbol(s) not in fyers_collected]
         if missing_syms:
             try:
                 yf_res = _download_chunk_yfinance(missing_syms, period=period, exchange=exchange)
                 if yf_res:
-                    collected.update(yf_res)
+                    yf_collected.update(yf_res)
             except Exception as e:
                 logger.warning(
                     f"[HistDataMgr] Chunk fallback failed for {missing_syms[:3]}...: {e}"
                 )
-        return collected
+        return fyers_collected, yf_collected
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as executor:
         future_map = {executor.submit(_download_chunk, ch): ch for ch in chunks}
@@ -205,12 +208,21 @@ def seed_historical_data(
         for future in concurrent.futures.as_completed(future_map):
             chunk_syms = future_map[future]
             try:
-                chunk_result = future.result()
-                if chunk_result:
-                    bars = save_ohlcv_batch(chunk_result)
+                fyers_chunk, yf_chunk = future.result()
+                bars = 0
+                if fyers_chunk:
+                    bars += save_ohlcv_batch(
+                        fyers_chunk, source="FYERS_PRIME", is_adjusted=0, exchange=exchange
+                    )
+                if yf_chunk:
+                    bars += save_ohlcv_batch(
+                        yf_chunk, source="YFINANCE_AUTO_ADJUST", is_adjusted=1, exchange=exchange
+                    )
+                seen_ok = set(fyers_chunk) | set(yf_chunk)
+                if seen_ok:
                     total_bars += bars
-                    successful_count += len(chunk_result)
-                chunk_failed = [s for s in chunk_syms if s not in chunk_result]
+                    successful_count += len(seen_ok)
+                chunk_failed = [s for s in chunk_syms if s not in seen_ok]
                 failed.extend(chunk_failed)
             except Exception as e:
                 logger.error(

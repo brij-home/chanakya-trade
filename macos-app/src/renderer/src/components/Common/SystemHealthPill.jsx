@@ -19,15 +19,17 @@ export default function SystemHealthPill({ onOpenDrawer, onOpenOpsDeck }) {
   const [cooldownRemaining, setCooldownRemaining] = useState(0)
   const timerRef = useRef(null)
   const lastAppliedUrlRef = useRef(null)
+  const mountedRef = useRef(true)
 
   const fetchHealth = useCallback(async () => {
-    if (!port || sidecarError) return
+    if (!port || sidecarError || !mountedRef.current) return
     try {
       setLoading(true)
       const url = `${getBaseUrl(port)}/api/system/health-hub?limit=10&since_boot=true`
       const res = await fetchJsonWithEtag(url, {
         signal: AbortSignal.timeout(3000),
       })
+      if (!mountedRef.current) return
       if (res.ok) {
         if (!res.notModified || lastAppliedUrlRef.current !== url) {
           const data = res.data
@@ -44,11 +46,22 @@ export default function SystemHealthPill({ onOpenDrawer, onOpenOpsDeck }) {
         setFetchError(`Health telemetry HTTP ${res.status}`)
       }
     } catch (_) {
+      if (!mountedRef.current) return
       setFetchError('Health telemetry unreachable')
     } finally {
-      setLoading(false)
+      if (mountedRef.current) {
+        setLoading(false)
+      }
     }
   }, [port, sidecarError])
+
+  // Track mount lifetime so in-flight health fetches never call setState after unmount
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   // Periodic polling every 10 seconds (pauses when tab/window hidden)
   useEffect(() => {

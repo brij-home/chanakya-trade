@@ -62,6 +62,7 @@ ENV/
 !/data/__init__.py
 !/data/fyers_expired_ingestor.py
 !/data/exchange_udiff_sync.py
+!/data/nse_fo_mkt_fallback.py
 !/data/universes/
 !/data/calibration/
 

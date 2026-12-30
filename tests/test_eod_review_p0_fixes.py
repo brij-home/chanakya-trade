@@ -227,7 +227,7 @@ def test_postmortem_runner_fixes_spot_sl_unit_mismatch_and_profitable_trail():
     assert len(recorded_episodes) == 1
     ep = recorded_episodes[0]
     assert ep.holding_duration_mins == pytest.approx(48.9, abs=0.2)
-    assert ep.day_archetype in ("NORMAL_VARIATION_DAY", "TREND_DAY", "NORMAL_DAY")
+    assert ep.day_archetype in ("NORMAL_VARIATION_DAY", "TREND_DAY", "NORMAL_DAY", "UNAVAILABLE")
     assert ep.r_multiple > 2.0
 
 

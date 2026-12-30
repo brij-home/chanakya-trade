@@ -34,7 +34,8 @@ def test_meta_model_sparse_all_nan_columns_no_runtime_warning():
         model = train_purged_meta_model(records)
     nan_warnings = [w for w in caught if "Mean of empty slice" in str(w.message)]
     assert not nan_warnings
-    assert model.status == "CALIBRATED"
+    assert model.status == "UNQUALIFIED_NO_EDGE"
+    assert (model.brier_skill_score or 0.0) <= 0.0
 
 
 @pytest.mark.slow
@@ -208,7 +209,12 @@ def test_warehouse_iv_surface_recovers_missing_spot_from_bars(monkeypatch, tmp_p
         lambda sym, interval="5m": mock_bars if sym == "SENSEX" else pd.DataFrame(),
     )
 
-    snap = build_iv_surface_from_warehouse("SENSEX", persist=False)
+    snap = build_iv_surface_from_warehouse(
+        "SENSEX",
+        date_str=snap_dt.strftime("%Y-%m-%d"),
+        now_dt=snap_dt,
+        persist=False,
+    )
     assert snap.status == "AVAILABLE"
     assert snap.atm_iv_30d is not None and 15.0 <= snap.atm_iv_30d <= 18.0
 

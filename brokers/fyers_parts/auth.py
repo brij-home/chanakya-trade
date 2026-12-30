@@ -217,10 +217,21 @@ class FyersAuthMixin:
                 if attempt < MAX_ATTEMPTS and (
                     "step 5" in err_low or "invalid auth code" in err_low or "wrong totp" in err_low
                 ):
+                    if "wrong totp" in err_low:
+                        _rem_win = 30 - (int(time.time()) % 30)
+                        if _rem_win > 8:
+                            logger.warning(
+                                "[FyersAPI] Skipping immediate TOTP retry (same 30s window has %ds left) to prevent HTTP 429.",
+                                _rem_win,
+                            )
+                            raise
+                        wait_s = _rem_win + 0.5
+                    else:
+                        wait_s = 1.5
                     logger.warning(
-                        f"[FyersAPI] Retrying headless auto-login flow (attempt {attempt}/{MAX_ATTEMPTS}) due to: {e}"
+                        f"[FyersAPI] Retrying headless auto-login flow (attempt {attempt}/{MAX_ATTEMPTS}) in {wait_s:.1f}s due to: {e}"
                     )
-                    time.sleep(2.5 if "wrong totp" in err_low else 1.5)
+                    time.sleep(wait_s)
                     continue
                 raise
 

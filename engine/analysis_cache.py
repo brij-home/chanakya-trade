@@ -28,7 +28,6 @@ from pathlib import Path
 from typing import Any, Generator
 
 from config.constants import IST
-from config.paths import app_data_path
 from engine.db_pool import SQLiteConnectionPool
 
 
@@ -38,7 +37,7 @@ def _default_db_path() -> Path:
     return resolve_store_path("platform", "analysis_cache.db")
 
 
-DEFAULT_DB_PATH = app_data_path("analysis_cache.db")
+DEFAULT_DB_PATH = _default_db_path()
 DEFAULT_TTL_MINUTES = 15
 DEFAULT_MAX_PRICE_DRIFT_PCT = 1.0
 DEFAULT_MAX_RECORDS = 500

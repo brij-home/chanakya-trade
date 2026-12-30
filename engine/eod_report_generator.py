@@ -183,7 +183,7 @@ class EODReport:
     shadow_gate_ablation: dict[str, dict[str, Any]] = field(default_factory=dict)
     shadow_recommendations: list[dict[str, Any]] = field(default_factory=list)
     # ── Execution TCO & Ledger SSOT Provenance ───────────────────────────
-    alerts_ssot_source: str = "chanakya_ledger.db"
+    alerts_ssot_source: str = "alerts.db"
     execution_tco_summary: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -225,8 +225,12 @@ class EODReportGenerator:
             self.alerts_file = Path(data_file)
         else:
             self.alerts_file = app_data_path("auto_alerts.json")
+        from storage.consolidated_topology import resolve_store_path
+
         self._last_ssot_source = (
-            "auto_alerts.json" if self._explicit_data_file else "chanakya_ledger.db"
+            "auto_alerts.json"
+            if self._explicit_data_file
+            else resolve_store_path("alerts", "chanakya_ledger.db").name
         )
 
     def _load_alerts(self, target_date: str) -> list[dict[str, Any]]:

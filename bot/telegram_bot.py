@@ -294,42 +294,15 @@ def _track_command(func):
     return wrapper
 
 
-# ── Markdown → Telegram HTML helper ────────────────────────
+from bot.telegram_formatting import (
+    build_alert_execution_keyboard as _build_alert_execution_keyboard,
+    format_telegram_push_payload as _format_telegram_push_payload,
+    md_to_html as _md_to_html,  # noqa: F401
+    sanitize_reply_markup as _sanitize_reply_markup,
+    sanitize_telegram_html,  # noqa: F401
+)
 
-
-def _md_to_html(text: str) -> str:
-    """Convert common markdown to Telegram-compatible HTML.
-
-    Handles: **bold**, *italic*, `code`, ```blocks```, ### headers,
-    horizontal rules (━━━ / ---), and escapes HTML special chars first.
-    """
-    import re as _re
-
-    # 1. Escape HTML special chars FIRST
-    text = text.replace("&", "&amp;")
-    text = text.replace("<", "&lt;")
-    text = text.replace(">", "&gt;")
-
-    # 2. Code blocks (``` ... ```) — must be before inline code
-    text = _re.sub(r"```(?:\w*\n)?(.*?)```", r"<pre>\1</pre>", text, flags=_re.DOTALL)
-
-    # 3. Inline code (`code`)
-    text = _re.sub(r"`([^`]+)`", r"<code>\1</code>", text)
-
-    # 4. Bold (**text**) — must be before italic
-    text = _re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text)
-
-    # 5. Italic (*text*) — but not **
-    text = _re.sub(r"(?<!\*)\*([^*]+?)\*(?!\*)", r"<i>\1</i>", text)
-
-    # 6. Headers (###, ##, #) — convert to bold
-    text = _re.sub(r"^#{1,3}\s+(.+)$", r"<b>\1</b>", text, flags=_re.MULTILINE)
-
-    # 7. Horizontal rules
-    text = _re.sub(r"━{3,}", "—", text)
-    text = _re.sub(r"^-{3,}$", "—", text, flags=_re.MULTILINE)
-
-    return text
+# ── Markdown → Telegram HTML helper (re-exported from bot.telegram_formatting) ──
 
 
 # ── Lazy imports to avoid startup overhead ───────────────────
@@ -1223,88 +1196,27 @@ def resolve_alert_callback_data(raw_data: str) -> tuple[str, str]:
     return (action, target)
 
 
+def _compact_raw_callback_data(cb_str: str) -> str:
+    import hashlib
+
+    h = f"cb_{hashlib.sha256(cb_str.encode('utf-8')).hexdigest()[:24]}"
+    _load_callbacks_if_needed()
+    with _callback_lock:
+        _callback_data_registry[h] = cb_str
+    _save_callbacks()
+    return h
+
+
 def build_alert_execution_keyboard(alert_id: str) -> dict[str, Any]:
-    """
-    Construct 1-tap mobile execution & trader utility buttons:
-      Row 1: ⚡ Execute Live, 🛡️ Paper Trade, ❌ Dismiss
-      Row 2: 🔄 Live CMP, 📐 Risk Size, 🔕 Mute 1h
-    All callback_data payloads are bounded <= 64 bytes.
-    """
-    return {
-        "inline_keyboard": [
-            [
-                {
-                    "text": "⚡ Execute Live",
-                    "callback_data": build_alert_callback_data("exec_live", alert_id),
-                },
-                {
-                    "text": "🛡️ Paper Trade",
-                    "callback_data": build_alert_callback_data("exec_paper", alert_id),
-                },
-                {
-                    "text": "❌ Dismiss",
-                    "callback_data": build_alert_callback_data("dismiss", alert_id),
-                },
-            ],
-            [
-                {
-                    "text": "🔄 Live CMP",
-                    "callback_data": build_alert_callback_data("live_cmp", alert_id),
-                },
-                {
-                    "text": "📐 Risk Size",
-                    "callback_data": build_alert_callback_data("risk_size", alert_id),
-                },
-                {
-                    "text": "🔕 Mute 1h",
-                    "callback_data": build_alert_callback_data("snooze_1h", alert_id),
-                },
-            ],
-        ]
-    }
+    """Construct 1-tap mobile execution & trader utility buttons bounded <= 64 bytes."""
+    return _build_alert_execution_keyboard(alert_id, build_alert_callback_data)
 
 
 def sanitize_reply_markup(reply_markup: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
-    """
-    Sanitize reply_markup payload ensuring all callback_data values strictly obey Telegram's
-    64-byte protocol limit. If any oversized callback data is found, it is safely compacted.
-    """
-    if not reply_markup or not isinstance(reply_markup, dict):
-        return reply_markup
-    inline_kb = reply_markup.get("inline_keyboard")
-    if not inline_kb or not isinstance(inline_kb, list):
-        return reply_markup
-
-    sanitized_rows: list[list[dict[str, Any]]] = []
-    for row in inline_kb:
-        if not isinstance(row, list):
-            continue
-        sanitized_row: list[dict[str, Any]] = []
-        for btn in row:
-            if not isinstance(btn, dict):
-                continue
-            btn_copy = dict(btn)
-            cb = btn_copy.get("callback_data")
-            if cb is not None and len(str(cb).encode("utf-8")) > 64:
-                cb_str = str(cb).strip()
-                if ":" in cb_str:
-                    act, val = cb_str.split(":", 1)
-                    btn_copy["callback_data"] = build_alert_callback_data(act, val)
-                else:
-                    import hashlib
-
-                    h = f"cb_{hashlib.sha256(cb_str.encode('utf-8')).hexdigest()[:24]}"
-                    _load_callbacks_if_needed()
-                    with _callback_lock:
-                        _callback_data_registry[h] = cb_str
-                    _save_callbacks()
-                    btn_copy["callback_data"] = h
-            sanitized_row.append(btn_copy)
-        sanitized_rows.append(sanitized_row)
-
-    res = dict(reply_markup)
-    res["inline_keyboard"] = sanitized_rows
-    return res
+    """Sanitize reply_markup ensuring all callback_data obey Telegram's 64-byte limit."""
+    return _sanitize_reply_markup(
+        reply_markup, build_alert_callback_data, _compact_raw_callback_data
+    )
 
 
 # ── Symbol Snooze Registry (Temporary New-Setup Mute) ─────────
@@ -2192,44 +2104,6 @@ async def handle_alert_callback(update, context=None) -> None:
         return
 
 
-def sanitize_telegram_html(text: str) -> str:
-    """
-    Sanitize text for Telegram HTML parse_mode:
-    Preserves valid supported HTML tags (b, strong, i, em, u, ins, s, strike, del,
-    code, pre, blockquote, tg-spoiler, a, span), while escaping stray or invalid
-    literal '<' and '>' characters (e.g. '< 0.5%', '<>', '<<') to prevent HTTP 400
-    'Unsupported start tag' entity parsing errors.
-    """
-    if not text or ("<" not in text and ">" not in text):
-        return text
-
-    # Regex matching supported Telegram tags
-    tag_pattern = re.compile(
-        r"(</?(?:b|strong|i|em|u|ins|s|strike|del|code|pre|blockquote|tg-spoiler)"
-        r'(?:\s+[^>]*)?>|<span\s+class="tg-spoiler">|</span>|<a\s+href="[^"]*">|</a>)',
-        re.IGNORECASE,
-    )
-
-    tokens = []
-    last_idx = 0
-    for match in tag_pattern.finditer(text):
-        start, end = match.span()
-        # Text before the valid tag: escape literal < and >
-        segment = text[last_idx:start]
-        segment = segment.replace("<", "&lt;").replace(">", "&gt;")
-        tokens.append(segment)
-        # Valid tag preserved verbatim
-        tokens.append(match.group(0))
-        last_idx = end
-
-    # Remaining text after the last tag
-    trailing = text[last_idx:]
-    trailing = trailing.replace("<", "&lt;").replace(">", "&gt;")
-    tokens.append(trailing)
-
-    return "".join(tokens)
-
-
 def format_telegram_push_payload(
     message: str,
     chat_id: Optional[str] = None,
@@ -2243,176 +2117,23 @@ def format_telegram_push_payload(
     reply_markup: Optional[dict[str, Any]] = None,
     symbol: Optional[str] = None,
 ) -> dict[str, Any]:
-    """
-    Construct the canonical Telegram sendMessage payload.
-    Handles:
-      1. Topic/Thread Partitioning: extracts topic ID from 'chat_id:topic_id' or TELEGRAM_TOPIC_ID.
-      2. Thread Partitioning via reply_to_message_id: links updates/milestones back to the original call.
-      3. Audio / Tone Differentiator: sets disable_notification=True for minor trailing ratchets or silent alerts.
-      4. Explicit Lifecycle State: enforces top-level delivery when is_update is False.
-    """
-    target_chat_id = (
-        str(chat_id).strip() if chat_id is not None and str(chat_id).strip() else _load_chat_id()
+    """Construct the canonical Telegram sendMessage payload (delegated to telegram_formatting)."""
+    return _format_telegram_push_payload(
+        message,
+        chat_id=chat_id,
+        reply_to_message_id=reply_to_message_id,
+        disable_notification=disable_notification,
+        signal_id=signal_id,
+        message_thread_id=message_thread_id,
+        parse_mode=parse_mode,
+        alert_id=alert_id,
+        is_update=is_update,
+        reply_markup=reply_markup,
+        symbol=symbol,
+        load_chat_id_fn=_load_chat_id,
+        get_signal_message_id_fn=get_signal_message_id,
+        sanitize_reply_markup_fn=sanitize_reply_markup,
     )
-
-    # Topic/thread parsing: support "chat_id:thread_id" syntax
-    if target_chat_id and ":" in str(target_chat_id):
-        parts = str(target_chat_id).split(":", 1)
-        if parts[1].strip().isdigit():
-            target_chat_id = parts[0].strip()
-            if message_thread_id is None:
-                message_thread_id = int(parts[1].strip())
-
-    if message_thread_id is None:
-        env_tid = os.environ.get("TELEGRAM_TOPIC_ID") or os.environ.get(
-            "TELEGRAM_MESSAGE_THREAD_ID"
-        )
-        if env_tid and env_tid.strip().isdigit():
-            message_thread_id = int(env_tid.strip())
-
-    # Guard: FNO_INDEX channels (-1004380788314 and Free -1004298387260) strictly restricted to Nifty, Banknifty, Midcp, and Sensex
-    fno_idx_env_id = os.environ.get("TELEGRAM_FNO_INDEX_CHAT_ID", "-1004380788314").strip()
-    free_idx_env_id = os.environ.get("TELEGRAM_FREE_INDEX_CHAT_ID", "-1004298387260").strip()
-    if target_chat_id and str(target_chat_id) in (fno_idx_env_id, free_idx_env_id):
-        from engine.alert_preferences import is_fno_index_channel_allowed
-
-        if symbol and not is_fno_index_channel_allowed(symbol):
-            return {}
-        # Check ONLY header/contract lines (top 3 non-empty lines) with HTML stripped,
-        # never body bias prose (so a valid NIFTY alert mentioning NIFTYIT leadership passes).
-        _hdr_lines = [
-            re.sub(r"<[^>]+>", " ", ln).strip()
-            for ln in str(message or "").splitlines()
-            if ln.strip()
-        ][:3]
-        header_text = "\n".join(_hdr_lines)
-        m_blocked = re.search(
-            r"\b(FINNIFTY|BANKEX|NIFTYNXT50|CNXIT|NIFTYIT|NIFTYAUTO|NIFTYPHARMA|NIFTYMETAL|NIFTYENERGY)\b",
-            header_text,
-            re.IGNORECASE,
-        )
-        if m_blocked:
-            return {}
-
-    clean_message = (
-        sanitize_telegram_html(message) if (parse_mode or "").upper() == "HTML" else message
-    )
-    payload: dict[str, Any] = {"chat_id": target_chat_id, "text": clean_message}
-    if parse_mode:
-        payload["parse_mode"] = parse_mode
-    if message_thread_id:
-        payload["message_thread_id"] = message_thread_id
-
-    # Extract signal_id if not explicitly provided
-    resolved_sig = (signal_id or "").lstrip("#").strip()
-    if not resolved_sig:
-        m = re.search(r"#(SIG_[a-zA-Z0-9_]+)", message)
-        if m:
-            resolved_sig = m.group(1).lstrip("#").strip()
-
-    # Thread Partitioning via reply_to_message_id:
-    # 1. Explicit False: Initial trade calls NEVER thread under prior messages
-    if is_update is False:
-        reply_to_message_id = None
-    elif reply_to_message_id is None and (
-        resolved_sig or alert_id or re.search(r"#(SIG_[a-zA-Z0-9_]+)", message)
-    ):
-        # 2. Defensive heuristic when caller did not pass is_update explicitly
-        if is_update is None:
-            is_new_call = bool(
-                re.search(
-                    r"\b(?:NEW\s+CALL|NEW\s+SETUP|CALL\s+SETUP|PUT\s+SETUP|NEW\s+TRADE\s+SETUP|NEW\s+RADAR|PRECURSOR\s+RADAR|EOD\s+WATCHLIST|WATCHLIST|ALPHA\s+VORTEX)\b",
-                    message,
-                    re.IGNORECASE,
-                )
-            )
-            if is_new_call:
-                is_update = False
-            else:
-                # Genuine update must carry an explicit UPDATE marker or milestone event header
-                is_update = bool(
-                    re.search(r"\bUPDATE\s*(?:#?\d+|·|:|-)\b", message, re.IGNORECASE)
-                    or re.search(
-                        r"\b(?:TARGET\s+\d+|FINAL\s+TARGET|TRAILING\s+STOP|VIEW\s+INVALIDATED|STOP\s+LOSS\s+HIT|RUNNER\s+EXIT|PROFIT\s+SECURED|BREAKEVEN\s+LOCKED|SPREAD\s+FREE-ROLL\s+UNLOCKED)\b",
-                        message,
-                        re.IGNORECASE,
-                    )
-                )
-
-        if is_update:
-            if resolved_sig or alert_id:
-                reply_to_message_id = get_signal_message_id(
-                    resolved_sig, chat_id=target_chat_id, alert_id=alert_id
-                )
-            if not reply_to_message_id:
-                m_tag = re.search(r"#(SIG_[a-zA-Z0-9_]+)", message)
-                if m_tag:
-                    reply_to_message_id = get_signal_message_id(
-                        m_tag.group(1), chat_id=target_chat_id, alert_id=alert_id
-                    )
-
-    if reply_to_message_id:
-        payload["reply_to_message_id"] = int(reply_to_message_id)
-        payload["allow_sending_without_reply"] = True
-        payload["reply_parameters"] = {
-            "message_id": int(reply_to_message_id),
-            "allow_sending_without_reply": True,
-        }
-
-    # Audio / Tone Differentiator:
-    # Silent (disable_notification=True): TRAIL RATCHET, PRECURSOR RADAR, EOD, morning brief
-    # Audible (disable_notification=False): NEW CALL (non-precursor), TARGET 1/2/FINAL, STOP LOSS EXIT, INVALIDATED
-    if disable_notification is None:
-        header_lines = [ln.strip().upper() for ln in message.splitlines() if ln.strip()][:3]
-        header_upper = "\n".join(header_lines) if header_lines else message.upper()
-        _is_always_quiet = any(
-            q in header_upper
-            for q in (
-                "PRECURSOR RADAR",
-                "EARLY WARNING",
-                "ADVANCE CALL",
-                "WATCH ONLY",
-                "MORNING BRIEF",
-                "EOD REPORT",
-                "POST-MARKET EOD WATCHLIST",
-                "EOD WATCHLIST",
-                "[SILENT]",
-            )
-        )
-        _is_high_urgency = any(
-            u in header_upper
-            for u in (
-                "TARGET 1 HIT",
-                "TARGET 2 HIT",
-                "T1 HIT",
-                "T2 HIT",
-                "FINAL TARGET HIT",
-                "SL HIT",
-                "INVALIDATED",
-            )
-        ) or (
-            any(tok in header_upper for tok in ("NEW CALL", "NEW SETUP", "CALL SETUP", "PUT SETUP"))
-            and not _is_always_quiet
-        )
-        _is_quiet_card = _is_always_quiet or any(
-            q in header_upper
-            for q in (
-                "TRAIL_RATCHET",
-                "TRAILING STOP RATCHET",
-                "RISK_COMPRESSED",
-                "RISK COMPRESSED",
-                "BREAKEVEN_LOCKED",
-            )
-        )
-        disable_notification = bool(_is_quiet_card and not _is_high_urgency)
-
-    if disable_notification:
-        payload["disable_notification"] = True
-
-    if reply_markup is not None:
-        payload["reply_markup"] = sanitize_reply_markup(reply_markup)
-
-    return payload
 
 
 def send_push(

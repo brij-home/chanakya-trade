@@ -3902,10 +3902,24 @@ def test_telegram_bot_edit_message_text_and_status():
     assert res is True
 
 
-def test_iron_condor_clean_rendering_and_zero_dte_suppression():
+def test_iron_condor_clean_rendering_and_zero_dte_suppression(monkeypatch):
     """Verify Iron Condor setups have genuine strikes, real expiry, and zero phantom 0DTE/APEX ASYMMETRY."""
     from bot.alert_templates import resolve_expiry_cycle, render_asymmetric_alert
+    from config.constants import IST
+    import engine.alert_view_models.contracts as avm_contracts
+    import engine.asymmetric_radar as ar_mod
     from engine.asymmetric_radar import asymmetric_radar
+
+    # Freeze radar & expiry-cycle clocks to mid-month so Dec-2026 expiry is not 0DTE on Dec 29.
+    fixed_dt = datetime(2026, 12, 14, 11, 0, 0, tzinfo=IST)
+
+    class _FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_dt.replace(tzinfo=None) if tz is None else fixed_dt.astimezone(tz)
+
+    monkeypatch.setattr(ar_mod, "datetime", _FixedDateTime)
+    monkeypatch.setattr(avm_contracts, "datetime", _FixedDateTime)
 
     # 1. Unknown expiry resolution must never hallucinate 0DTE
     res_none = resolve_expiry_cycle(

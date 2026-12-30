@@ -19,6 +19,106 @@ from market.single_flight_cache import BoundedTTLCache
 logger = logging.getLogger(__name__)
 GRID_QUOTE_MAX_AGE_SECONDS = 10.0
 
+import re as _re
+
+_FLATTRADE_OPT_TSYM_RE = _re.compile(
+    r"^([A-Z0-9&-]+?)(\d{2})([A-Z]{3})(\d{2})([CP])(\d+(?:\.\d+)?)$"
+)
+_FLATTRADE_MONTHS: dict[str, int] = {
+    "JAN": 1,
+    "FEB": 2,
+    "MAR": 3,
+    "APR": 4,
+    "MAY": 5,
+    "JUN": 6,
+    "JUL": 7,
+    "AUG": 8,
+    "SEP": 9,
+    "OCT": 10,
+    "NOV": 11,
+    "DEC": 12,
+}
+
+
+def parse_flattrade_option_tsym(bare_symbol: str) -> dict[str, Any] | None:
+    """Parse strict Flattrade option tsym (e.g. 'BANKNIFTY25JAN27C63500') without guessing.
+
+    Returns dict with keys (underlying, expiry, option_type, strike) or None.
+    """
+    m = _FLATTRADE_OPT_TSYM_RE.match(str(bare_symbol or "").strip().upper())
+    if not m:
+        return None
+    und_raw, dd_s, mon_s, yy_s, cp_s, strike_s = m.groups()
+    mon = _FLATTRADE_MONTHS.get(mon_s)
+    if mon is None:
+        return None
+    try:
+        exp_d = date(2000 + int(yy_s), mon, int(dd_s))
+        strike_val = float(strike_s)
+    except (ValueError, TypeError):
+        return None
+    if not math.isfinite(strike_val) or strike_val <= 0:
+        return None
+    return {
+        "underlying": canonical_symbol(und_raw),
+        "expiry": exp_d,
+        "option_type": "CE" if cp_s == "C" else "PE",
+        "strike": strike_val,
+    }
+
+
+def _lookup_master_row_by_flattrade_tsym(
+    parsed: dict[str, Any],
+    *,
+    venue: str,
+    as_of: datetime,
+    require_fresh: bool,
+) -> "ActiveContractResolution | None":
+    """Match parsed Flattrade option tuple exactly against active NSE_FO / BSE_FO master rows."""
+    master_name = "BSE_FO" if venue == "BSE" else "NSE_FO"
+    und = parsed["underlying"]
+    target_exp: date = parsed["expiry"]
+    target_opt: str = parsed["option_type"]
+    target_strike: float = parsed["strike"]
+    from market.symbol_master import (
+        _try_sqlite_underlying_records,
+        load_master,
+    )
+
+    records = _try_sqlite_underlying_records(master_name, und, require_trade_status=True)
+    if not records:
+        records = load_master(master_name, offline_fallback=not require_fresh)
+    if not isinstance(records, dict) or not records:
+        return None
+
+    for key, row in records.items():
+        if not isinstance(row, dict):
+            continue
+        raw_und = row.get("underSym") or row.get("exSymbol")
+        if not raw_und or canonical_symbol(str(raw_und)) != und:
+            continue
+        if str(row.get("optType") or "").upper().strip() != target_opt:
+            continue
+        try:
+            row_strike = float(row.get("strikePrice"))
+            row_exp = datetime.fromtimestamp(float(row["expiryDate"]), IST).date()
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            continue
+        if row_exp != target_exp or abs(row_strike - target_strike) > 1e-4:
+            continue
+        row_copy = dict(row)
+        row_copy.setdefault("symTicker", key)
+        res = validate_master_contract_row(
+            row_copy,
+            key=row_copy.get("symTicker", key),
+            expected_exchange=venue,
+            expected_underlying=und,
+            as_of=as_of,
+        )
+        if res.is_valid:
+            return res
+    return None
+
 
 @dataclass(frozen=True)
 class ListedContract:
@@ -313,6 +413,35 @@ def resolve_active_contract(
         return ActiveContractResolution(None, False, f"MASTER_LOOKUP_ERROR: {exc}")
 
     if not row or not isinstance(row, dict):
+        ft_parsed = parse_flattrade_option_tsym(bare)
+        if ft_parsed is not None:
+            if expected_underlying and ft_parsed["underlying"] != canonical_symbol(
+                expected_underlying
+            ):
+                return ActiveContractResolution(
+                    None,
+                    False,
+                    f"UNDERLYING_MISMATCH: expected {expected_underlying}, got {ft_parsed['underlying']}",
+                )
+            try:
+                ft_res = _lookup_master_row_by_flattrade_tsym(
+                    ft_parsed,
+                    venue=venue,
+                    as_of=ref_time,
+                    require_fresh=require_fresh,
+                )
+                if ft_res is not None:
+                    return ft_res
+            except RuntimeError as exc_ft:
+                return ActiveContractResolution(
+                    None, False, f"DEGRADED_OR_UNAVAILABLE_MASTER: {exc_ft}"
+                )
+            except Exception as exc_ft_err:
+                logger.debug(
+                    "[ContractSelection] Flattrade alias lookup failed for %s: %s",
+                    canonical_ticker,
+                    exc_ft_err,
+                )
         return ActiveContractResolution(None, False, f"CONTRACT_NOT_FOUND: {canonical_ticker}")
 
     # Use row with default symTicker if missing

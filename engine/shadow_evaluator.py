@@ -129,6 +129,59 @@ class LatencyTelemetrySnapshot:
         return elapsed <= self.entry_validity_budget_seconds
 
 
+def _is_long_premium_candidate(cand: ShadowCandidate) -> bool:
+    """Detect long CE/PE premium barriers stored on a BEARISH/BULLISH underlying candidate."""
+    pt = str((cand.feature_snapshot or {}).get("payoff_type") or "").upper()
+    if pt in ("LONG_OPTION", "LONG_CALL", "LONG_PUT", "OPTION_BUY"):
+        return True
+    if (
+        cand.underlying_spot > 0
+        and cand.entry_level > 0
+        and cand.underlying_spot > (4.0 * cand.entry_level)
+        and cand.stop_loss < cand.entry_level < cand.target_level
+    ):
+        return True
+    return False
+
+
+def _is_unit_mismatched_bars(cand: ShadowCandidate, first_hl: tuple[float, float]) -> bool:
+    """Reject option-premium barriers compared against underlying-spot bars (e.g. 536 vs 62,170)."""
+    entry = float(cand.entry_level or 0.0)
+    hi, lo = float(first_hl[0] or 0.0), float(first_hl[1] or 0.0)
+    mid = 0.5 * (hi + lo)
+    if entry <= 0.0 or mid <= 0.0:
+        return True
+    ratio = max(mid / entry, entry / mid)
+    return ratio >= 2.5
+
+
+def _is_legacy_corrupted_option_eval(cand: ShadowCandidate) -> bool:
+    """Identify pre-fix rows where option-premium levels were evaluated against spot-scale bars."""
+    if not cand.evaluated:
+        return False
+    pt = (cand.feature_snapshot or {}).get("payoff_type")
+    return bool(
+        pt is None
+        and cand.underlying_spot > 0
+        and cand.entry_level > 0
+        and cand.underlying_spot > (4.0 * cand.entry_level)
+        and cand.stop_loss < cand.entry_level < cand.target_level
+    )
+
+
+def _resolve_candidate_is_long(cand: ShadowCandidate) -> bool:
+    from engine.position_sizer import resolve_payoff_orientation
+
+    if _is_long_premium_candidate(cand):
+        return True
+    coord = resolve_payoff_orientation(
+        payoff_type=(cand.feature_snapshot or {}).get("payoff_type", "LONG_ASSET"),
+        direction=cand.direction,
+        symbol=cand.symbol,
+    )
+    return coord == "LONG"
+
+
 class ShadowCandidateEvaluator:
     """
     Central recorder and ablation evaluator for empirical strategy filters.
@@ -261,7 +314,15 @@ class ShadowCandidateEvaluator:
                 or "Policy hold"
             )
             session_id = session_id or datetime.now(IST).strftime("%Y%m%d")
-            feature_snapshot = feature_snapshot or kwargs.get("feature_vector") or {}
+            snap = dict(feature_snapshot) if isinstance(feature_snapshot, dict) else {}
+            if not snap.get("payoff_type") and alert is not None:
+                _csym = str(getattr(alert, "contract_symbol", "") or "").upper()
+                _otype = str(getattr(alert, "option_type", "") or "").upper()
+                if _otype in ("CE", "PE") or _csym.endswith(("CE", "PE")):
+                    snap["payoff_type"] = "LONG_OPTION"
+                    if _csym:
+                        snap.setdefault("contract_symbol", _csym)
+            feature_snapshot = snap
 
         symbol = symbol or ""
         direction = direction or "BULLISH"
@@ -478,8 +539,6 @@ class ShadowCandidateEvaluator:
         Evaluates forward price action using payoff-aware coordinates, adverse first-touch
         resolution, and explicit horizon censoring (missing/unfinished paths are CENSORED).
         """
-        from engine.position_sizer import resolve_payoff_orientation
-
         evaluated_records = []
         with self._lock:
             for cand in self._candidates:
@@ -491,13 +550,18 @@ class ShadowCandidateEvaluator:
 
                 # Truncate bars to qualified evaluation horizon
                 horizon_bars = bars[:max_horizon_bars]
+                if _is_unit_mismatched_bars(cand, horizon_bars[0]):
+                    cand.evaluated = False
+                    cand.avoided_adverse_move = None
+                    cand.missed_favorable_move = None
+                    cand.net_outcome_r = None
+                    cand.evaluation_notes = (
+                        "UNIT_MISMATCH_SKIPPED: barrier scale does not match forward bar scale "
+                        "(e.g. option premium vs underlying spot)."
+                    )
+                    continue
 
-                coord = resolve_payoff_orientation(
-                    payoff_type=cand.feature_snapshot.get("payoff_type", "LONG_ASSET"),
-                    direction=cand.direction,
-                    symbol=cand.symbol,
-                )
-                is_long_coord = coord == "LONG"
+                is_long_coord = _resolve_candidate_is_long(cand)
 
                 stop_dist = abs(float(cand.entry_level or 0.0) - float(cand.stop_loss or 0.0))
                 t1_dist = abs(float(cand.target_level or 0.0) - float(cand.entry_level or 0.0))
@@ -592,6 +656,9 @@ class ShadowCandidateEvaluator:
                 entry["unique_episodes"].add(cand.episode_id)
 
                 if cand.evaluated:
+                    if _is_legacy_corrupted_option_eval(cand):
+                        entry["excluded_unit_mismatch"] = entry.get("excluded_unit_mismatch", 0) + 1
+                        continue
                     entry["evaluated_count"] += 1
                     if cand.avoided_adverse_move:
                         entry["avoided_adverse_moves"] += 1
@@ -616,6 +683,7 @@ class ShadowCandidateEvaluator:
                     "total_suppressed": stats["total_suppressed"],
                     "unique_episodes": len(stats["unique_episodes"]),
                     "evaluated_count": ev_count,
+                    "excluded_unit_mismatch": stats.get("excluded_unit_mismatch", 0),
                     "avoided_adverse_moves": avoided,
                     "missed_favorable_moves": missed,
                     "gate_precision_pct": precision,
@@ -701,6 +769,9 @@ class ShadowCandidateEvaluator:
                 for b in (by_pair[pair_k], by_regime[regime]):
                     b["total_suppressed"] += 1
                     if cand.evaluated:
+                        if _is_legacy_corrupted_option_eval(cand):
+                            b["excluded_unit_mismatch"] = b.get("excluded_unit_mismatch", 0) + 1
+                            continue
                         b["evaluated_count"] += 1
                         if cand.avoided_adverse_move:
                             b["avoided_adverse_moves"] += 1
@@ -767,18 +838,21 @@ def evaluate_shadow_outcomes(
     max_horizon_bars: int = 75,
 ) -> list[dict[str, Any]]:
     """Evaluates candidates functionally against forward price paths."""
-    from engine.position_sizer import resolve_payoff_orientation
-
     results = []
     for cand in candidates:
         bars = forward_price_paths.get(cand.candidate_id, [])
         horizon_bars = bars[:max_horizon_bars]
-        coord = resolve_payoff_orientation(
-            payoff_type=cand.feature_snapshot.get("payoff_type", "LONG_ASSET"),
-            direction=cand.direction,
-            symbol=cand.symbol,
-        )
-        is_long_coord = coord == "LONG"
+        if _is_unit_mismatched_bars(cand, horizon_bars[0]) if horizon_bars else False:
+            cand.evaluated = False
+            cand.avoided_adverse_move = None
+            cand.missed_favorable_move = None
+            cand.net_outcome_r = None
+            cand.evaluation_notes = (
+                "UNIT_MISMATCH_SKIPPED: barrier scale does not match forward bar scale."
+            )
+            results.append(cand.to_dict())
+            continue
+        is_long_coord = _resolve_candidate_is_long(cand)
         stop_dist = abs(cand.entry_level - cand.stop_loss)
         t1_dist = abs(cand.target_level - cand.entry_level)
 

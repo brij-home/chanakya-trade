@@ -578,12 +578,14 @@ class PurgedMetaModel:
     mae_p50_r: float
     mfe_p50_r: float
     oos_brier_score: float
-    status: str  # "CALIBRATED" | "UNCALIBRATED"
+    status: str  # "CALIBRATED" | "UNCALIBRATED" | "UNQUALIFIED_NO_EDGE"
     trained_at: str
     provenance: str = "RESEARCH_ONLY_PURGED_WALK_FORWARD"
     oos_folds_evaluated: int = 0
     model_family: str = "l2_logistic"
     linear_baseline_oos_brier: Optional[float] = None
+    base_rate_oos_brier: Optional[float] = None
+    brier_skill_score: Optional[float] = None
     conformal_q_global: float = 0.14
     gbdt_bundle: Optional[dict[str, Any]] = None
 
@@ -816,12 +818,29 @@ def train_purged_meta_model(
             oos_folds_evaluated=0,
         )
 
-    brier = float(np.mean((np.array(oos_probs) - np.array(oos_targets)) ** 2))
+    oos_t_arr = np.array(oos_targets, dtype=float)
+    brier = float(np.mean((np.array(oos_probs) - oos_t_arr) ** 2))
     lin_brier = (
-        float(np.mean((np.array(oos_lin_probs) - np.array(oos_targets)) ** 2))
-        if oos_lin_probs
-        else brier
+        float(np.mean((np.array(oos_lin_probs) - oos_t_arr) ** 2)) if oos_lin_probs else brier
     )
+    # Naive constant base-rate benchmark on identical OOS labels: p*(1-p).
+    # A model with Brier >= base_rate_brier (BSS <= 0) has zero probability skill!
+    oos_base_p = float(np.mean(oos_t_arr))
+    base_rate_brier = float(np.mean((oos_base_p - oos_t_arr) ** 2))
+    bss = (1.0 - (brier / base_rate_brier)) if base_rate_brier > 1e-6 else -1.0
+    model_status = (
+        "CALIBRATED"
+        if (base_rate_brier > 1e-6 and brier < base_rate_brier)
+        else "UNQUALIFIED_NO_EDGE"
+    )
+    if model_status != "CALIBRATED":
+        logger.warning(
+            "[MetaLabeler] OOS Brier %.4f >= constant base-rate Brier %.4f (BSS=%+.4f): "
+            "marking model UNQUALIFIED_NO_EDGE.",
+            brier,
+            base_rate_brier,
+            bss,
+        )
     means, stds, X_norm = _fit_impute_scale(X_raw)
     w_full, b_full = _fit_l2_logistic(X_norm, y)
 
@@ -829,7 +848,7 @@ def train_purged_meta_model(
     model_family = "l2_logistic"
     conf_q_global = float(
         np.clip(
-            np.quantile(np.abs(np.array(oos_targets) - np.array(oos_probs)), 0.75) * 0.30,
+            np.quantile(np.abs(oos_t_arr - np.array(oos_probs)), 0.75) * 0.30,
             0.04,
             0.25,
         )
@@ -856,12 +875,14 @@ def train_purged_meta_model(
         mae_p50_r=round(float(np.median(maes)), 3) if maes else 0.0,
         mfe_p50_r=round(float(np.median(mfes)), 3) if mfes else 0.0,
         oos_brier_score=round(brier, 4),
-        status="CALIBRATED",
+        status=model_status,
         trained_at=ref_now,
         provenance=provenance,
         oos_folds_evaluated=oos_folds_evaluated,
         model_family=model_family,
         linear_baseline_oos_brier=round(lin_brier, 4),
+        base_rate_oos_brier=round(base_rate_brier, 4),
+        brier_skill_score=round(bss, 4),
         conformal_q_global=round(conf_q_global, 4),
         gbdt_bundle=full_gbdt_bundle,
     )
@@ -915,13 +936,23 @@ def score_meta_label_and_kelly(
         or (require_reconciled_fills and is_research)
     ):
         cnt = active_model.sample_count if active_model is not None else 0
+        raw_st = (
+            getattr(active_model, "status", "UNCALIBRATED")
+            if active_model is not None
+            else "UNCALIBRATED"
+        )
         why = (
             f"RESEARCH_ONLY model ({model_prov}) blocked from live sizing without RECONCILED_ACCOUNT_FILLS."
             if (active_model is not None and require_reconciled_fills and is_research)
-            else f"UNCALIBRATED meta-model (samples={cnt} < {MIN_META_CALIBRATION_TRADES}, folds={getattr(active_model, 'oos_folds_evaluated', 0) if active_model else 0} or one-sided): zero alpha bonus."
+            else (
+                f"UNQUALIFIED_NO_EDGE meta-model (OOS Brier {getattr(active_model, 'oos_brier_score', None)} >= base-rate "
+                f"{getattr(active_model, 'base_rate_oos_brier', None)}, BSS={getattr(active_model, 'brier_skill_score', None)}): zero alpha bonus."
+                if raw_st == "UNQUALIFIED_NO_EDGE"
+                else f"UNCALIBRATED meta-model (samples={cnt} < {MIN_META_CALIBRATION_TRADES}, folds={getattr(active_model, 'oos_folds_evaluated', 0) if active_model else 0} or one-sided): zero alpha bonus."
+            )
         )
         return MetaLabelPrediction(
-            status="UNCALIBRATED",
+            status=raw_st if raw_st == "UNQUALIFIED_NO_EDGE" else "UNCALIBRATED",
             calibrated_win_probability=None,
             expected_net_r=None,
             avg_win_r=None,
@@ -1156,6 +1187,36 @@ class StageTelemetryStore:
                 for st in sorted({str(r.get("stage") or "UNKNOWN") for r in rows})
             },
         }
+
+
+def is_meta_model_skill_qualified(
+    model: Optional[PurgedMetaModel],
+    *,
+    min_bss: float = 0.0,
+) -> tuple[bool, str]:
+    """Return (qualified, reason) verifying the model beats the naive constant base-rate Brier score."""
+    if model is None or model.status != "CALIBRATED":
+        return False, "Meta-model missing or UNCALIBRATED"
+    if (
+        model.sample_count < MIN_META_CALIBRATION_TRADES
+        or model.win_count < MIN_SIDE_COUNT
+        or model.loss_count < MIN_SIDE_COUNT
+        or int(getattr(model, "oos_folds_evaluated", 0) or 0) < 1
+    ):
+        return False, f"Insufficient OOS samples/folds (n={model.sample_count})"
+    total = model.win_count + model.loss_count
+    win_p = model.win_count / float(max(1, total))
+    base_brier = win_p * (1.0 - win_p)
+    brier = float(model.oos_brier_score)
+    if not math.isfinite(brier) or base_brier <= 0:
+        return False, "Invalid Brier score"
+    bss = 1.0 - (brier / base_brier)
+    if bss <= float(min_bss):
+        return (
+            False,
+            f"Negative/zero Brier skill vs constant base rate (Brier={brier:.4f} >= {base_brier:.4f}, BSS={bss:+.4f})",
+        )
+    return True, f"Skill-qualified (Brier={brier:.4f} < {base_brier:.4f}, BSS={bss:+.4f})"
 
 
 def evaluate_meta_promotion_gate(

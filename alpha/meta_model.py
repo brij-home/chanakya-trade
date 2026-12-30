@@ -146,6 +146,68 @@ def load_persisted_meta_artifact(
         return None
 
 
+def is_meta_artifact_skill_qualified(
+    artifact: Optional[LGBMPurgedMetaArtifact],
+    *,
+    max_ece: float = 0.05,
+    min_bss_causal: float = 0.0,
+) -> tuple[bool, str]:
+    """Return (qualified, reason) rejecting overfitted or miscalibrated OOS artifacts."""
+    if artifact is None or artifact.status != "CALIBRATED":
+        return False, "Meta artifact missing or UNCALIBRATED"
+    if (
+        int(artifact.oos_folds_evaluated or 0) < 1
+        or int(artifact.sample_count or 0) < MIN_META_CALIBRATION_TRADES
+    ):
+        return (
+            False,
+            f"Insufficient OOS samples/folds (n={artifact.sample_count}, folds={artifact.oos_folds_evaluated})",
+        )
+    if not bool(artifact.beats_baseline):
+        return (
+            False,
+            f"Model Brier {artifact.oos_brier_lgbm:.4f} does not beat baseline {artifact.oos_brier_baseline:.4f}",
+        )
+    bss_causal = getattr(artifact, "brier_skill_score_causal", None)
+    if (
+        bss_causal is not None
+        and math.isfinite(float(bss_causal))
+        and float(bss_causal) < float(min_bss_causal)
+    ):
+        return False, f"Negative causal BSS ({float(bss_causal):+.4f} < {min_bss_causal:+.4f})"
+    bss_full = getattr(artifact, "brier_skill_score", None)
+    if bss_full is not None and math.isfinite(float(bss_full)) and float(bss_full) < 0.0:
+        return False, f"Negative BSS vs full base rate ({float(bss_full):+.4f})"
+    ece = getattr(artifact, "expected_calibration_error", None)
+    if ece is not None and math.isfinite(float(ece)) and float(ece) > float(max_ece):
+        return False, f"Miscalibrated ECE ({float(ece):.4f} > {max_ece:.4f})"
+    return True, "Meta artifact skill-qualified"
+
+
+def is_sleeve_meta_qualified(
+    artifact: Optional[LGBMPurgedMetaArtifact],
+    sleeve: str,
+    *,
+    min_bss_causal: float = 0.0,
+) -> tuple[bool, str]:
+    """Per-sleeve causal Brier-skill gate: bypass ML resizing on sleeves where BSS_causal < 0."""
+    slv_u = str(sleeve or "").upper().strip()
+    if artifact is None or artifact.status != "CALIBRATED":
+        return False, f"Meta artifact unavailable/uncalibrated for {slv_u or 'UNKNOWN'}"
+    sc = (artifact.sleeve_calibration or {}).get(slv_u)
+    if not isinstance(sc, dict):
+        return False, f"No per-sleeve OOS calibration entry for {slv_u}"
+    bss_c = sc.get("brier_skill_score_causal")
+    if bss_c is None or not math.isfinite(float(bss_c)):
+        return False, f"Missing causal BSS for {slv_u}"
+    if float(bss_c) < float(min_bss_causal):
+        return (
+            False,
+            f"Sleeve {slv_u} causal BSS {float(bss_c):+.4f} < {min_bss_causal:+.4f}: bypass ML resizing",
+        )
+    return True, f"Sleeve {slv_u} causal BSS {float(bss_c):+.4f} qualified"
+
+
 @dataclass(frozen=True)
 class LGBMScoreResult:
     status: str  # "CALIBRATED" | "UNCALIBRATED"
@@ -205,6 +267,24 @@ def score_sleeve_with_lgbm(
     if artifact._means is not None:
         vec = np.where(np.isfinite(vec), vec, artifact._means)
     sv_name = str(sleeve or _extract_sleeve_name(features)).upper().strip() or "GLOBAL"
+    # Wire per-sleeve causal BSS gate: if a sleeve has a persisted OOS calibration entry with
+    # negative causal Brier skill (e.g. S3/S4), bypass ML resizing rather than degrading sizing.
+    if sv_name in (artifact.sleeve_calibration or {}):
+        _slv_ok, _slv_why = is_sleeve_meta_qualified(artifact, sv_name)
+        if not _slv_ok:
+            return LGBMScoreResult(
+                status="CALIBRATED",
+                calibrated_win_probability=None,
+                expected_net_r=None,
+                cost_r=0.0,
+                half_kelly_fraction=0.0,
+                recommended_lots=max(0, int(budget_lots)),
+                cost_gate_passed=True,
+                oos_brier_lgbm=artifact.oos_brier_lgbm,
+                beats_baseline=artifact.beats_baseline,
+                reason=f"ML_RESIZING_BYPASSED: {_slv_why}",
+                abstain_recommended=False,
+            )
     if isinstance(artifact._calibrator, dict) and (
         artifact._calibrator.get("kind") == "stratified_platt_shrinkage_v1"
     ):
@@ -419,6 +499,7 @@ __all__ = [
     "_predict_stratified_raw",
     "_prob_to_logit",
     "default_calibration_artifact_path",
+    "is_meta_artifact_skill_qualified",
     "load_persisted_meta_artifact",
     "save_calibration_artifact",
     "score_sleeve_with_lgbm",

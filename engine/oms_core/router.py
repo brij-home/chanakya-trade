@@ -343,13 +343,20 @@ def _execute_via_marketable_limit_chase(
     ask_price: float = 0.0,
     trigger_price: Optional[float] = None,
     tag: str = "",
-    max_slippage_bps: float = 35.0,
+    max_slippage_bps: Optional[float] = None,
     enable_multi_step: bool = False,
+    is_emergency_exit: bool = False,
 ) -> tuple[Any, dict[str, Any]]:
     """
     Route a naive MARKET request through ``execute_marketable_limit_chase`` so zero
-    unbounded market orders hit exchange MPP. Returns ``(broker_response, router_meta)``.
+    unbounded market orders hit exchange MPP. Routine entries cap slippage at 20 bps;
+    emergency/recovery exits retain a 35 bps allowance.
     """
+    eff_max_slip_bps = (
+        float(max_slippage_bps)
+        if max_slippage_bps is not None
+        else (35.0 if is_emergency_exit else 20.0)
+    )
     from brokers.base import OrderRequest
     from engine.smart_order_router import execute_marketable_limit_chase
 
@@ -396,7 +403,7 @@ def _execute_via_marketable_limit_chase(
         ltp=float(ltp),
         bid_price=float(bid_price or 0.0),
         ask_price=float(ask_price or 0.0),
-        max_slippage_bps=float(max_slippage_bps),
+        max_slippage_bps=eff_max_slip_bps,
         max_steps=4 if enable_multi_step else 1,
         step_interval_ms=100.0 if enable_multi_step else 0.0,
         place_fn=_place_fn,

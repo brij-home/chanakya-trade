@@ -198,6 +198,7 @@ def resolve_option_contract(
     horizon: Optional[str] = None,
     dte_days: Optional[int] = None,
     ref_time: Optional[datetime] = None,
+    expiry_date: Optional[str] = None,
 ) -> Optional[ResolvedOptionPlan]:
     """
     Resolves real option contract and premium levels for an index or F&O stock.
@@ -239,18 +240,36 @@ def resolve_option_contract(
     is_bull = direction.upper() in ("BULLISH", "BUY", "LONG")
     opt_type = "CE" if is_bull else "PE"
 
-    # Lot size resolution
+    # Lot size resolution (effective-dated for Jan 2027+ SENSEX 20->25 & NSE stock revisions)
     lot_sz = 1
+    _eff_exp = expiry_date
+    if not _eff_exp and contracts_override:
+        for _c in contracts_override:
+            _ce = _c.get("expiry") if isinstance(_c, dict) else getattr(_c, "expiry", None)
+            if _ce:
+                _eff_exp = str(_ce)
+                break
     try:
         from engine.position_sizer import get_lot_size
-
         from market.instruments import STANDARD_LOT_SIZES
+        from market.rule_schedule import effective_lot_size
 
-        lot_sz = get_lot_size(clean_sym) or STANDARD_LOT_SIZES.get(clean_sym, 65 if is_idx else 1)
+        lot_sz = get_lot_size(clean_sym, expiry_date=_eff_exp)
+        if not lot_sz or lot_sz <= 0:
+            lot_sz = effective_lot_size(
+                clean_sym,
+                expiry_date=_eff_exp,
+                default_lot=STANDARD_LOT_SIZES.get(clean_sym, 65 if is_idx else 1),
+            )
     except Exception:
         from market.instruments import STANDARD_LOT_SIZES
+        from market.rule_schedule import effective_lot_size
 
-        lot_sz = STANDARD_LOT_SIZES.get(clean_sym, 65 if is_idx else 1)
+        lot_sz = effective_lot_size(
+            clean_sym,
+            expiry_date=_eff_exp,
+            default_lot=STANDARD_LOT_SIZES.get(clean_sym, 65 if is_idx else 1),
+        )
 
     # If it's a cash equity with no F&O lot size and not requested, do not force options
     if not is_idx and not prefer_options and lot_sz <= 1:
@@ -303,20 +322,23 @@ def resolve_option_contract(
             return None
         is_est = True
 
-    # VIX Regime Classification: Mandate Defined-Risk Spreads when VIX >= 16.0 or momentum velocity is slow (< 0.20%)
+    # VIX Regime Classification (SSOT: config/quant_policy.py)
+    from config.quant_policy import classify_vix_regime_with_hysteresis
+
+    _vix_cls, _, _ = classify_vix_regime_with_hysteresis(vix_val, hysteresis=0.0)
     is_slow_momentum = roc_velocity is not None and abs(float(roc_velocity)) < 0.20
     is_elevated_vix = (
-        (vix_val is not None and vix_val >= 16.0) or (prefer_spread is True) or is_slow_momentum
+        (_vix_cls in ("ELEVATED_VIX", "CRISIS_VIX")) or (prefer_spread is True) or is_slow_momentum
     )
     if is_elevated_vix:
         vix_regime = "ELEVATED_VOL_SPREAD"
         strategy_type = "BULL_CALL_SPREAD" if is_bull else "BEAR_PUT_SPREAD"
         exec_mandate = "HEDGED_SPREAD_MANDATORY"
-    elif vix_val is None:
+    elif _vix_cls == "VIX_UNAVAILABLE":
         vix_regime = "VIX_UNAVAILABLE"
         strategy_type = "NAKED_DIRECTIONAL"
         exec_mandate = "STANDARD"
-    elif vix_val <= 13.5:
+    elif _vix_cls == "LOW_VIX":
         vix_regime = "COMPRESSED_VOL"
         strategy_type = "NAKED_DIRECTIONAL"
         exec_mandate = "STANDARD"
@@ -818,6 +840,9 @@ def resolve_option_contract(
                 )
                 return None
             lot_sz = active_res.contract.lot_size
+            # Canonicalize broker-proprietary aliases (e.g. Flattrade tsym) to authoritative master ticker
+            if active_res.contract.symbol:
+                opt_sym = active_res.contract.symbol
         except Exception as exc:
             logger.warning(
                 "[OptionResolver] Holding %s: exact master contract lookup failed: %s",

@@ -580,6 +580,27 @@ async def get_fyers_smart_orders_endpoint(
     }
 
 
+@router.get("/api/fyers/tx-audit", tags=["Fyers Advanced", "Audit & Accounting"])
+async def get_fyers_tx_audit_endpoint(
+    from_date: str = "",
+    to_date: str = "",
+    symbol: str = "",
+    page_no: int = 1,
+    page_size: int = 100,
+):
+    """Read-only Fyers Prime TX_AUX historical order & trade audit lookup (zero mutations)."""
+    from engine.fyers_tx_audit import fetch_fyers_tx_audit_snapshot
+
+    return await asyncio.to_thread(
+        fetch_fyers_tx_audit_snapshot,
+        from_date=from_date.strip(),
+        to_date=to_date.strip(),
+        symbol=symbol.strip(),
+        page_no=max(1, page_no),
+        page_size=max(1, min(200, page_size)),
+    )
+
+
 @router.get("/api/fyers/qualification", tags=["Fyers Advanced", "Safety"])
 async def get_fyers_qualification_endpoint():
     """Return runtime code provenance and effective-dated broker/venue qualification matrix."""

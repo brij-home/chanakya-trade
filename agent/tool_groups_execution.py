@@ -72,6 +72,39 @@ def register_execution_tools(reg: "ToolRegistry") -> None:
         fn=_get_fyers_smart_orders,
     )
 
+    def _get_fyers_tx_audit(
+        from_date: str = "",
+        to_date: str = "",
+        symbol: str = "",
+        page_no: int = 1,
+        page_size: int = 100,
+    ) -> dict:
+        from engine.fyers_tx_audit import fetch_fyers_tx_audit_snapshot
+
+        return fetch_fyers_tx_audit_snapshot(
+            from_date=str(from_date or "").strip(),
+            to_date=str(to_date or "").strip(),
+            symbol=str(symbol or "").strip(),
+            page_no=max(1, int(page_no)),
+            page_size=max(1, min(200, int(page_size))),
+        )
+
+    reg.register(
+        name="get_fyers_tx_audit",
+        description="Read-only Fyers Prime TX_AUX historical order and trade execution audit lookup (zero mutations).",
+        parameters={
+            "type": "object",
+            "properties": {
+                "from_date": {"type": "string", "default": ""},
+                "to_date": {"type": "string", "default": ""},
+                "symbol": {"type": "string", "default": ""},
+                "page_no": {"type": "integer", "default": 1},
+                "page_size": {"type": "integer", "default": 100},
+            },
+        },
+        fn=_get_fyers_tx_audit,
+    )
+
     def _get_fyers_gtt_orders() -> dict:
         brk = _safe_exec_broker()
         if brk and hasattr(brk, "get_gtt_orders"):

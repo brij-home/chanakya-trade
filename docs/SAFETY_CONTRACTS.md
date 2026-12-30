@@ -56,3 +56,13 @@ Effective review date: 1 November 2026. These contracts apply to human and AI ch
 - SEBI future CAS changes: https://www.sebi.gov.in/sebi_data/attachdocs/oct-2026/1792079571420.pdf
 
 CODEOWNERS already names @brij-home. GitHub branch rules must require owner approval and passing CI to enforce review against direct pushes or a future tool changing both code and tests. Repository instructions alone cannot guarantee this.
+
+### Verified regulatory & broker addendum, 29 December 2026
+
+- **BSE Transaction Charges (eff. 1 January 2027):** Cash reduced `₹375 -> ₹300/Cr` (`0.003%`) per BSE Notice `20261217-21`; `SENSEX`/`BANKEX` options increased `₹3,250 -> ₹3,550/Cr` (`0.0355%` on premium) per BSE Notice `20261217-22` (both dated 17 Dec 2026). Modeled effective-dated inside `engine/charges.py`.
+- **FYERS Prime Updates (Dec 2026):** API brokerage reduced `₹15 -> ₹10` per executed order eff. 24 Dec 2026 (Web/App stays `₹15`); modeled via `order_channel="API"` in `engine/charges.py`. Profile API returns `is_prime` boolean (`brokers.base.UserProfile.is_prime`). Official Kill Switch API shipped 24 Dec 2026 (`brokers/fyers_parts/account.py`). GitHub org moved `FyersDev/` -> `FyersTech/` on 13 Dec 2026.
+- **2027 Exchange Holiday Calendars (issued 22 Dec 2026):** `NSE/CMTR/78111` (Circular 173/2026) and `MCX/TRD/719/2026`. `2027-01-01` (New Year's Day) is MCX `MORNING_ONLY` (evening closed; equity/F&O open). `2027-10-29` Diwali Muhurat timings remain TBD by exchange and are not assumed.
+- **NSE F&O Universe Transitions (verified 29 Dec 2026):** Exclusions: `INOXWIND` eff. `2026-12-30` (`NSE/FAOP/77091`, Circ 145/2026), `GODFRYPHLP` eff. `2027-01-27` (`NSE/FAOP/77541`, Circ 163/2026). Additions: `GESHIP`, `HSCL`, `MEESHO`, `OLAELEC`, `THERMAX`, `TMCV`, `WELCORP` eff. `2027-01-27` (NSE circular dated 28 Dec 2026; lot sizes/strikes due 25 Jan 2027). Tracked in `market/rule_schedule.py`.
+- **Macro Benchmarks (29 Dec 2026):** RBI Repo `6.00%` (MPC Dec 2–4, 2026), 91-day T-bill `~6.11%` (`RISK_FREE_RATE = 0.0611`), India 10Y G-Sec `~7.29%` (`RBI_GSEC_YIELD_10Y_PCT = 7.29`). Effective-dated in `config/quant_policy.py` and `config/constants.py`.
+- **STT (Finance Act 2026, eff. 1 April 2026):** Confirmed unchanged — Futures sell `0.05%`, Options sell & exercise intrinsic `0.15%`.
+- **LLM Lifecycle Cliffs:** `gemini-3.8-flash` promo ends 31 Dec 2026 (2x step-up 1 Jan 2027); `gemini-4-argon` auto-routes to `gemini-4-carbon` since 15 Dec 2026; `tts-1`/`gpt-4o-mini-tts` retire 6 Jan 2027; Gemini 4 cache-write surcharge (1.25x) starts 12 Jan 2027; `gpt-4o`/`gpt-4.1` shut down 14 Jan 2027; `claude-opus-4-5` retires 22 Jan 2027; `gemini-3.1-flash-lite` retires 7 May 2027.

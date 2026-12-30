@@ -18,12 +18,12 @@ Statutory Rates (Effective 2024–2026 Finance Act / SEBI schedules; Apr 1, 2026
       • Equity Intraday : 0.025% on Sell turnover
       • Futures         : 0.05% on Sell turnover (0.02% prior to 2026-04-01)
       • Options         : 0.15% on Sell premium turnover & exercise intrinsic (0.1%/0.125% prior to 2026-04-01)
-  - Exchange Turnover Charges (True-to-Label):
+  - Exchange Turnover Charges (True-to-Label; BSE Notices 20261217-21 & 20261217-22 eff. 2027-01-01):
       • NSE Cash        : 0.00297% (₹297 / crore) + NSE IPFT ₹10 / crore (0.0001%)
       • NSE Futures     : 0.00173% (₹173 / crore) + NSE IPFT ₹10 / crore (0.0001%)
       • NSE Options     : 0.03503% (on premium)   + NSE IPFT ₹50 / crore (0.0005%)
-      • BSE Cash        : 0.00375% (₹375 / crore)
-      • BSE Options     : 0.0325%  (on premium; no NSE IPFT)
+      • BSE Cash        : 0.003%   (₹300 / crore from 2027-01-01; 0.00375% / ₹375 prior)
+      • BSE Options     : 0.0355%  (₹3,550 / crore on premium from 2027-01-01; 0.0325% prior; no NSE IPFT)
       • BSE Futures     : 0.0000%  (SENSEX / BANKEX / Equity Futures)
   - GST: 18% on (Brokerage + Exchange Turnover Charges + SEBI Turnover Fee + NSE IPFT)
   - SEBI Turnover Fee : ₹10 / crore (0.0001%) on turnover
@@ -33,15 +33,29 @@ Statutory Rates (Effective 2024–2026 Finance Act / SEBI schedules; Apr 1, 2026
       • Futures         : 0.002% (₹200 / crore)
       • Options         : 0.003% (₹300 / crore on premium)
   - Brokerage:
-      • Options         : Flat per executed order (FYERS Standard ₹20, FYERS Prime ₹15, Flattrade ₹0)
+      • Options         : Flat per executed order (FYERS Standard ₹20, FYERS Prime ₹10 API eff. 2026-12-24 / ₹15 web or prior, Flattrade ₹0)
       • Equity Intraday & Futures: min(0.03%, flat cap) or ₹0 for equity delivery / zero-brokerage plan.
+
+Tax estimation, F&O Section 44AB turnover, and Rich display helpers live in
+``engine/charges_tax_and_display.py`` and are re-exported here verbatim.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_HALF_UP
-from typing import Literal, Dict, Any
+from decimal import ROUND_HALF_UP, Decimal
+from typing import Any, Dict, Literal
+
+from engine.charges_tax_and_display import (  # noqa: F401
+    CapitalGainsEstimate,
+    calculate_capital_gains_tax,
+    calculate_fo_turnover,
+    print_fo_turnover,
+    print_tax_estimate,
+    print_tax_harvesting,
+    print_transaction_charges,
+    suggest_tax_loss_harvesting,
+)
 
 SegmentType = Literal["EQUITY_DELIVERY", "EQUITY_INTRADAY", "FUTURES", "OPTIONS"]
 OrderSide = Literal["BUY", "SELL"]
@@ -94,14 +108,28 @@ def _resolve_flat_fee(
     broker: str | None,
     broker_plan: str | None,
     broker_flat_fee: float | None,
+    *,
+    trade_date=None,
+    order_channel: str = "API",
 ) -> tuple[Decimal, str]:
-    """Resolve flat per-order brokerage cap and normalized tariff label."""
+    """Resolve flat per-order brokerage cap and normalized tariff label.
+
+    FYERS Prime API orders dropped from ₹15 to ₹10 per executed order effective
+    2026-12-24 (FYERS Notice Board); Web/App orders remain ₹15.
+    """
+    from datetime import date
+
     b_u = (broker or "").upper().strip()
     p_u = (broker_plan or "").upper().strip()
+    ch_u = (order_channel or "API").upper().strip()
     if b_u == "FLATTRADE":
         return Decimal("0.00"), "FLATTRADE_ZERO"
     if p_u == "PRIME":
-        fee = Decimal("15.00") if broker_flat_fee is None else Decimal(str(broker_flat_fee))
+        prime_api_10 = (
+            ch_u == "API" and isinstance(trade_date, date) and trade_date >= date(2026, 12, 24)
+        )
+        default_prime = Decimal("10.00") if prime_api_10 else Decimal("15.00")
+        fee = default_prime if broker_flat_fee is None else Decimal(str(broker_flat_fee))
         return fee, "PRIME"
     if p_u == "STANDARD":
         fee = Decimal("20.00") if broker_flat_fee is None else Decimal(str(broker_flat_fee))
@@ -125,6 +153,7 @@ def calculate_transaction_charges(
     exchange: str = "NSE",
     broker: str | None = None,
     broker_plan: str | None = None,
+    order_channel: str = "API",
 ) -> TransactionCostBreakdown:
     """
     Calculate full statutory Indian transaction costs for an order leg.
@@ -135,10 +164,11 @@ def calculate_transaction_charges(
         segment: EQUITY_DELIVERY, EQUITY_INTRADAY, FUTURES, or OPTIONS.
         side: BUY or SELL.
         brokerage_rate: Custom brokerage % (if variable).
-        broker_flat_fee: Explicit flat brokerage fee override (defaults by broker_plan: ₹20 Standard / ₹15 Prime / ₹0 Flattrade).
+        broker_flat_fee: Explicit flat brokerage fee override (defaults by broker_plan: ₹20 Standard / ₹10 Prime API eff. 2026-12-24 [₹15 web or prior] / ₹0 Flattrade).
         exchange: NSE / NFO / BSE / BFO / MCX / CDS.
         broker: Optional broker key (e.g. 'fyers', 'flattrade').
         broker_plan: Optional account tariff ('STANDARD', 'PRIME').
+        order_channel: Order channel ('API' default, or 'WEB'/'APP').
     """
     from datetime import date, datetime
     from config.constants import IST
@@ -156,13 +186,20 @@ def calculate_transaction_charges(
         raise ValueError("trade_date must be a calendar date or YYYY-MM-DD string")
 
     revised = as_of >= date(2026, 4, 1)
+    bse_revised = as_of >= date(2027, 1, 1)  # BSE Notices 20261217-21 & 20261217-22
     exch_u = (exchange or "NSE").upper().strip()
     if exch_u in ("NFO", "NSE_FO"):
         exch_u = "NSE"
     elif exch_u in ("BFO", "BSE_FO"):
         exch_u = "BSE"
 
-    flat_fee_dec, resolved_plan = _resolve_flat_fee(broker, broker_plan, broker_flat_fee)
+    flat_fee_dec, resolved_plan = _resolve_flat_fee(
+        broker,
+        broker_plan,
+        broker_flat_fee,
+        trade_date=as_of,
+        order_channel=order_channel,
+    )
     p = Decimal(str(price))
     q = Decimal(str(abs(quantity)))
     turnover = p * q
@@ -189,33 +226,28 @@ def calculate_transaction_charges(
 
     # 1. Brokerage calculation
     if segment == "EQUITY_DELIVERY":
-        # Zero brokerage for delivery or explicit rate capped by flat fee
         if brokerage_rate is not None:
             brokerage = min(turnover * Decimal(str(brokerage_rate)), flat_fee_dec)
         else:
             brokerage = Decimal("0.00")
     elif segment in ("OPTIONS", "OPT"):
-        # Options: Flat per executed order (FYERS Standard ₹20 / Prime ₹15 / Flattrade ₹0)
+        # Options: Flat per executed order (FYERS Standard ₹20 / Prime ₹10 API eff. 2026-12-24 [₹15 web/prior] / Flattrade ₹0)
         if brokerage_rate is not None:
             brokerage = min(turnover * Decimal(str(brokerage_rate)), flat_fee_dec)
         else:
             brokerage = flat_fee_dec
     else:
-        # Intraday & Futures: 0.03% or flat cap whichever is lower
         rate = Decimal("0.0003") if brokerage_rate is None else Decimal(str(brokerage_rate))
         brokerage = min(turnover * rate, flat_fee_dec)
 
     # 2. Securities Transaction Tax (STT / CTT)
     stt = Decimal("0.00")
     if segment == "EQUITY_DELIVERY":
-        # 0.1% on both Buy and Sell
         stt = turnover * Decimal("0.001")
     elif segment == "EQUITY_INTRADAY":
-        # 0.025% on Sell only
         if side == "SELL":
             stt = turnover * Decimal("0.00025")
     elif segment in ("FUTURES", "FUT"):
-        # 0.05% on Sell from 2026-04-01 (0.02% prior)
         if side == "SELL":
             stt = turnover * (Decimal("0.0005") if revised else Decimal("0.0002"))
     elif segment in ("OPTIONS", "OPT"):
@@ -230,24 +262,24 @@ def calculate_transaction_charges(
         elif side == "SELL":
             stt = turnover * (Decimal("0.0015") if revised else Decimal("0.001"))
     elif segment == "COMMODITY":
-        # CTT on Commodity Futures: 0.01% on Sell
         if side == "SELL":
             stt = turnover * Decimal("0.0001")
     elif segment == "CURRENCY":
-        # No STT on Currency Futures
         stt = Decimal("0.00")
 
     # 3. Exchange Turnover Charges & NSE IPFT (True-to-label NSE vs BSE rates)
     ipft_charges = Decimal("0.00")
     if exch_u == "BSE":
+        bse_cash_rate = Decimal("0.00003") if bse_revised else Decimal("0.0000375")
+        bse_opt_rate = Decimal("0.000355") if bse_revised else Decimal("0.000325")
         if segment in ("EQUITY_DELIVERY", "EQUITY_INTRADAY", "EQUITY"):
-            exchange_charges = turnover * Decimal("0.0000375")  # 0.00375%
+            exchange_charges = turnover * bse_cash_rate  # ₹300/Cr from 2027-01-01 (₹375 prior)
         elif segment in ("FUTURES", "FUT"):
             exchange_charges = Decimal("0.00")
         elif segment in ("OPTIONS", "OPT"):
-            exchange_charges = turnover * Decimal("0.000325")  # 0.0325% on premium
+            exchange_charges = turnover * bse_opt_rate  # ₹3,550/Cr from 2027-01-01 (₹3,250 prior)
         else:
-            exchange_charges = turnover * Decimal("0.0000375")
+            exchange_charges = turnover * bse_cash_rate
     elif segment in ("EQUITY_DELIVERY", "EQUITY_INTRADAY", "EQUITY"):
         exchange_charges = turnover * Decimal("0.0000297")  # 0.00297%
         ipft_charges = turnover * Decimal("0.000001")  # ₹10 / crore
@@ -288,7 +320,6 @@ def calculate_transaction_charges(
         else:
             stamp_duty = turnover * Decimal("0.00003")
 
-    # Quantize line items to ₹0.01
     b_rounded = _round_currency(brokerage)
     stt_rounded = _round_currency(stt)
     ex_rounded = _round_currency(exchange_charges)
@@ -341,13 +372,9 @@ def calculate_roundtrip_charges(
     exchange: str = "NSE",
     broker: str | None = None,
     broker_plan: str | None = None,
+    order_channel: str = "API",
 ) -> tuple[Decimal, Decimal, Decimal]:
-    """
-    Calculate the total roundtrip transaction costs (entry leg + exit leg).
-
-    Returns:
-        (entry_charges, exit_charges, total_roundtrip_charges)
-    """
+    """Calculate total roundtrip transaction costs (entry leg + exit leg)."""
     exit_side: OrderSide = "SELL" if entry_side == "BUY" else "BUY"
     entry_breakdown = calculate_transaction_charges(
         price=entry_price,
@@ -359,6 +386,7 @@ def calculate_roundtrip_charges(
         exchange=exchange,
         broker=broker,
         broker_plan=broker_plan,
+        order_channel=order_channel,
     )
     exit_breakdown = calculate_transaction_charges(
         price=exit_price,
@@ -370,6 +398,7 @@ def calculate_roundtrip_charges(
         exchange=exchange,
         broker=broker,
         broker_plan=broker_plan,
+        order_channel=order_channel,
     )
     total_cost = entry_breakdown.total_charges + exit_breakdown.total_charges
     return entry_breakdown.total_charges, exit_breakdown.total_charges, total_cost
@@ -387,13 +416,9 @@ def calculate_net_expectancy(
     exchange: str = "NSE",
     broker: str | None = None,
     broker_plan: str | None = None,
+    order_channel: str = "API",
 ) -> dict[str, float]:
-    """
-    Calculate net profit, net loss, net Risk:Reward, and friction drag.
-    Accounts for statutory transaction costs (0.15% STT on options sales, 0.05% on futures sales,
-    brokerage, exchange turnover, stamp duty, GST) and bid-ask spread friction.
-    """
-    # Conservative segment-appropriate half-spread default when live BBO is unavailable
+    """Calculate net profit, net loss, net Risk:Reward, and friction drag."""
     eff_half_spread = (
         float(half_spread_pct)
         if half_spread_pct is not None
@@ -420,6 +445,7 @@ def calculate_net_expectancy(
         exchange=exchange,
         broker=broker,
         broker_plan=broker_plan,
+        order_channel=order_channel,
     )
     _, _, fees_stop = calculate_roundtrip_charges(
         entry_price,
@@ -431,6 +457,7 @@ def calculate_net_expectancy(
         exchange=exchange,
         broker=broker,
         broker_plan=broker_plan,
+        order_channel=order_channel,
     )
 
     net_reward = gross_reward - float(fees_target) - slippage_entry - slippage_exit
@@ -455,364 +482,3 @@ def calculate_net_expectancy(
         "friction_drag_pct": round(friction_drag_pct, 2),
         "is_positive_expectancy": net_reward > 0 and net_rr >= 1.0,
     }
-
-
-# ── Capital Gains & Tax Engine (Post-Budget 2024/2026 Rules) ──
-
-
-@dataclass
-class CapitalGainsEstimate:
-    """Breakdown of realized/unrealized capital gains tax under Indian Income Tax Act."""
-
-    gross_pnl: float
-    holding_period_days: int
-    tax_type: Literal["STCG", "LTCG", "SPECULATIVE_INTRADAY", "BUSINESS_FO"]
-    tax_rate_pct: float
-    tax_exemption_applied: float
-    estimated_tax: float
-    net_post_tax_pnl: float
-    effective_tax_pct: float
-    rules_applied: str
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "gross_pnl": round(self.gross_pnl, 2),
-            "holding_period_days": self.holding_period_days,
-            "tax_type": self.tax_type,
-            "tax_rate_pct": round(self.tax_rate_pct, 2),
-            "tax_exemption_applied": round(self.tax_exemption_applied, 2),
-            "estimated_tax": round(self.estimated_tax, 2),
-            "net_post_tax_pnl": round(self.net_post_tax_pnl, 2),
-            "effective_tax_pct": round(self.effective_tax_pct, 2),
-            "rules_applied": self.rules_applied,
-        }
-
-
-def calculate_capital_gains_tax(
-    gross_pnl: float,
-    holding_period_days: int,
-    segment: SegmentType = "EQUITY_DELIVERY",
-    prior_accumulated_ltcg: float = 0.0,
-    ltcg_exemption_limit: float = 125000.0,  # ₹1.25 Lakhs post-budget 2024
-) -> CapitalGainsEstimate:
-    """
-    Compute Indian capital gains tax under post-budget rules.
-    - Equity Delivery:
-        • STCG (< 365 days): Flat 20% (Section 111A).
-        • LTCG (>= 365 days): 12.5% on gains above ₹1.25L exemption (Section 112A).
-    - Equity Intraday:
-        • Speculative Business Income taxed at investor slab (assumed standard 30% conservative).
-    - F&O:
-        • Non-Speculative Business Income taxed at slab (Section 43(5)).
-    """
-    pnl = float(gross_pnl)
-    if pnl <= 0:
-        return CapitalGainsEstimate(
-            gross_pnl=pnl,
-            holding_period_days=holding_period_days,
-            tax_type="LTCG"
-            if holding_period_days >= 365 and segment == "EQUITY_DELIVERY"
-            else ("STCG" if segment == "EQUITY_DELIVERY" else "BUSINESS_FO"),
-            tax_rate_pct=0.0,
-            tax_exemption_applied=0.0,
-            estimated_tax=0.0,
-            net_post_tax_pnl=pnl,
-            effective_tax_pct=0.0,
-            rules_applied="Loss incurred: No tax liability. Can be carried forward for set-off up to 8 assessment years.",
-        )
-
-    if segment == "EQUITY_DELIVERY":
-        if holding_period_days < 365:
-            # Short-Term Capital Gains (Section 111A)
-            tax_rate = 20.0
-            tax = pnl * 0.20
-            net = pnl - tax
-            return CapitalGainsEstimate(
-                gross_pnl=pnl,
-                holding_period_days=holding_period_days,
-                tax_type="STCG",
-                tax_rate_pct=tax_rate,
-                tax_exemption_applied=0.0,
-                estimated_tax=tax,
-                net_post_tax_pnl=net,
-                effective_tax_pct=tax_rate,
-                rules_applied="Section 111A: Short-term equity capital gain flat 20.0% (Post-Budget 2024).",
-            )
-        else:
-            # Long-Term Capital Gains (Section 112A)
-            remaining_exemption = max(0.0, ltcg_exemption_limit - prior_accumulated_ltcg)
-            taxable_gain = max(0.0, pnl - remaining_exemption)
-            exemption_used = min(pnl, remaining_exemption)
-            tax = taxable_gain * 0.125
-            net = pnl - tax
-            eff_pct = (tax / pnl * 100.0) if pnl > 0 else 0.0
-            return CapitalGainsEstimate(
-                gross_pnl=pnl,
-                holding_period_days=holding_period_days,
-                tax_type="LTCG",
-                tax_rate_pct=12.5,
-                tax_exemption_applied=exemption_used,
-                estimated_tax=tax,
-                net_post_tax_pnl=net,
-                effective_tax_pct=eff_pct,
-                rules_applied=f"Section 112A: Long-term capital gain 12.5% above ₹1.25L exemption (Used ₹{exemption_used:,.0f}).",
-            )
-    elif segment == "EQUITY_INTRADAY":
-        # Speculative Business Income (assumed 30% standard bracket)
-        tax = pnl * 0.30
-        return CapitalGainsEstimate(
-            gross_pnl=pnl,
-            holding_period_days=holding_period_days,
-            tax_type="SPECULATIVE_INTRADAY",
-            tax_rate_pct=30.0,
-            tax_exemption_applied=0.0,
-            estimated_tax=tax,
-            net_post_tax_pnl=pnl - tax,
-            effective_tax_pct=30.0,
-            rules_applied="Section 43(5): Speculative Business Income taxed at applicable personal income slab rate (~30%).",
-        )
-    else:
-        # F&O: Non-speculative business income
-        tax = pnl * 0.30
-        return CapitalGainsEstimate(
-            gross_pnl=pnl,
-            holding_period_days=holding_period_days,
-            tax_type="BUSINESS_FO",
-            tax_rate_pct=30.0,
-            tax_exemption_applied=0.0,
-            estimated_tax=tax,
-            net_post_tax_pnl=pnl - tax,
-            effective_tax_pct=30.0,
-            rules_applied="Section 43(5): Non-Speculative Business Income taxed at applicable slab rate (~30%). Eligible for business expense deductions.",
-        )
-
-
-def calculate_fo_turnover(trades: list[dict]) -> dict[str, Any]:
-    """
-    Calculate Section 43(5) & Section 44AB Tax Audit Turnover for F&O.
-    Under ICAI Guidance Note:
-    - F&O Turnover = Absolute sum of positive and negative P&L on all squared-off contracts
-                     + Premium received on sale of options contracts.
-    """
-    total_abs_pnl = 0.0
-    options_premium_turnover = 0.0
-    trade_count = len(trades)
-
-    for t in trades:
-        pnl = float(t.get("pnl", 0.0))
-        total_abs_pnl += abs(pnl)
-        if t.get("segment") == "OPTIONS" and t.get("side", "").upper() == "SELL":
-            price = float(t.get("price", 0.0))
-            qty = abs(int(t.get("quantity", 0)))
-            options_premium_turnover += price * qty
-
-    total_turnover = total_abs_pnl + options_premium_turnover
-    audit_threshold_standard = 100000000.0  # ₹10 Crore for digital transactions (Section 44AB)
-
-    return {
-        "trades_analyzed": trade_count,
-        "total_abs_pnl": round(total_abs_pnl, 2),
-        "options_premium_turnover": round(options_premium_turnover, 2),
-        "icai_tax_turnover": round(total_turnover, 2),
-        "audit_threshold": audit_threshold_standard,
-        "tax_audit_required": total_turnover > audit_threshold_standard,
-        "turnover_utilization_pct": round((total_turnover / audit_threshold_standard) * 100.0, 2),
-    }
-
-
-def suggest_tax_loss_harvesting(
-    holdings: list[dict], realized_stcg_gain: float = 0.0
-) -> list[dict[str, Any]]:
-    """
-    Identify positions with unrealized short-term losses that can be harvested
-    to offset realized STCG gains before March 31.
-    """
-    harvestable = []
-    for h in holdings:
-        pnl = float(h.get("pnl", 0.0))
-        qty = int(h.get("qty", 0))
-        ltp = float(h.get("ltp", 0.0))
-        symbol = h.get("symbol", "")
-        days_held = int(h.get("days_held", 30))
-
-        if pnl < 0 and qty > 0 and days_held < 365:
-            loss_amount = abs(pnl)
-            potential_tax_saved = loss_amount * 0.20  # 20% STCG
-            harvestable.append(
-                {
-                    "symbol": symbol,
-                    "qty": qty,
-                    "current_price": ltp,
-                    "unrealized_loss": round(loss_amount, 2),
-                    "potential_stcg_tax_saved": round(potential_tax_saved, 2),
-                    "holding_days": days_held,
-                    "recommendation": f"Sell {qty} shares of {symbol} to harvest ₹{loss_amount:,.2f} loss, saving ~₹{potential_tax_saved:,.2f} in STCG tax.",
-                }
-            )
-
-    harvestable.sort(key=lambda x: x["unrealized_loss"], reverse=True)
-    return harvestable
-
-
-# ── Rich Display Helpers ─────────────────────────────────────────
-
-
-def print_transaction_charges(breakdown: TransactionCostBreakdown) -> None:
-    """Display statutory charges breakdown as a clean Rich table."""
-    from rich.console import Console
-    from rich.panel import Panel
-    from rich.table import Table
-
-    console = Console()
-    side_style = "green" if breakdown.side == "BUY" else "red"
-
-    header_lines = [
-        f"  [bold]Segment / Side[/bold]   : [cyan]{breakdown.segment}[/cyan] | [{side_style}]{breakdown.side}[/{side_style}]",
-        f"  [bold]Turnover Value[/bold]   : [bold white]₹{breakdown.notional_turnover:,.2f}[/bold white]",
-        f"  [bold]Total Charges[/bold]    : [bold yellow]₹{breakdown.total_charges:,.2f}[/bold yellow] ([dim]{breakdown.effective_pct:.3f}% of turnover[/dim])",
-    ]
-    console.print()
-    console.print(
-        Panel(
-            "\n".join(header_lines),
-            title="[bold cyan]🇮🇳 Statutory Transaction Charges[/bold cyan]",
-            border_style="cyan",
-        )
-    )
-
-    table = Table(show_header=True, header_style="bold cyan")
-    table.add_column("Charge Component", style="bold white")
-    table.add_column("Amount (₹)", justify="right")
-    table.add_column("Statutory Basis", style="dim")
-
-    table.add_row(
-        "Brokerage", f"₹{breakdown.brokerage:,.2f}", "Discount broker max ₹20 / free delivery"
-    )
-    table.add_row(
-        "Securities Transaction Tax (STT)", f"₹{breakdown.stt:,.2f}", "Govt of India STT Schedule"
-    )
-    table.add_row(
-        "Exchange Turnover Charges",
-        f"₹{breakdown.exchange_charges:,.2f}",
-        "NSE / BSE Transaction Fee",
-    )
-    table.add_row("GST (18%)", f"₹{breakdown.gst:,.2f}", "18% on (Brokerage + Exchange Fees)")
-    table.add_row("Stamp Duty", f"₹{breakdown.stamp_duty:,.2f}", "State Stamp Act (Buy Side)")
-    table.add_row("SEBI Turnover Fee", f"₹{breakdown.sebi_charges:,.2f}", "₹10 / Crore")
-    table.add_row(
-        "[bold]Total Statutory Cost[/bold]",
-        f"[bold yellow]₹{breakdown.total_charges:,.2f}[/bold yellow]",
-        "[bold]All Inclusive[/bold]",
-    )
-
-    console.print(table)
-    console.print()
-
-
-def print_tax_estimate(estimate: CapitalGainsEstimate) -> None:
-    """Display capital gains tax estimate as a Rich dashboard."""
-    from rich.console import Console
-    from rich.panel import Panel
-
-    console = Console()
-    pnl_style = "green" if estimate.gross_pnl >= 0 else "red"
-
-    lines = [
-        f"  [bold]Gross Trade P&L[/bold]       : [{pnl_style}]₹{estimate.gross_pnl:,.2f}[/{pnl_style}]",
-        f"  [bold]Holding Period[/bold]        : {estimate.holding_period_days} days",
-        f"  [bold]Tax Classification[/bold]    : [bold cyan]{estimate.tax_type}[/bold cyan] ({estimate.tax_rate_pct:.1f}% rate)",
-        f"  [bold]Exemption Applied[/bold]     : ₹{estimate.tax_exemption_applied:,.2f}",
-        f"  [bold]Estimated Tax Payable[/bold] : [bold red]₹{estimate.estimated_tax:,.2f}[/bold red] ([dim]Effective {estimate.effective_tax_pct:.1f}%[/dim])",
-        f"  [bold]Net Post-Tax Profit[/bold]   : [bold green]₹{estimate.net_post_tax_pnl:,.2f}[/bold green]",
-    ]
-
-    console.print()
-    console.print(
-        Panel(
-            "\n".join(lines),
-            title="[bold cyan]📊 Indian Income Tax & Capital Gains Estimator[/bold cyan]",
-            border_style="cyan",
-        )
-    )
-    console.print(f"[dim]  Rules Applied: {estimate.rules_applied}[/dim]\n")
-
-
-def print_fo_turnover(turnover_dict: dict[str, Any]) -> None:
-    """Display F&O Section 44AB tax audit turnover summary."""
-    from rich.console import Console
-    from rich.panel import Panel
-
-    console = Console()
-    audit_req = turnover_dict.get("tax_audit_required", False)
-    status_style = "bold red" if audit_req else "bold green"
-    status_text = (
-        "MANDATORY (Threshold Exceeded)" if audit_req else "NOT REQUIRED (Safe within limits)"
-    )
-
-    lines = [
-        f"  [bold]Trades Analyzed[/bold]         : {turnover_dict.get('trades_analyzed', 0)}",
-        f"  [bold]Absolute P&L Turnover[/bold]   : ₹{turnover_dict.get('total_abs_pnl', 0.0):,.2f}",
-        f"  [bold]Options Premium Turnover[/bold]: ₹{turnover_dict.get('options_premium_turnover', 0.0):,.2f}",
-        f"  [bold]Total ICAI Tax Turnover[/bold] : [bold white]₹{turnover_dict.get('icai_tax_turnover', 0.0):,.2f}[/bold white]",
-        f"  [bold]Section 44AB Threshold[/bold]  : ₹{turnover_dict.get('audit_threshold', 100000000.0):,.2f} (₹10 Cr for digital)",
-        f"  [bold]Turnover Utilization[/bold]   : {turnover_dict.get('turnover_utilization_pct', 0.0):.2f}%",
-        f"  [bold]Tax Audit Status[/bold]       : [{status_style}]{status_text}[/{status_style}]",
-    ]
-
-    console.print()
-    console.print(
-        Panel(
-            "\n".join(lines),
-            title="[bold cyan]💼 F&O Section 43(5) / 44AB Tax Audit Turnover[/bold cyan]",
-            border_style="cyan",
-        )
-    )
-    console.print()
-
-
-def print_tax_harvesting(opportunities: list[dict[str, Any]]) -> None:
-    """Display tax-loss harvesting candidates table."""
-    from rich.console import Console
-    from rich.panel import Panel
-    from rich.table import Table
-
-    console = Console()
-    if not opportunities:
-        console.print(
-            "\n[bold green]✓ No tax-loss harvesting needed.[/bold green] [dim]All holdings are profitable or long-term.[/dim]\n"
-        )
-        return
-
-    total_saved = sum(o.get("potential_stcg_tax_saved", 0.0) for o in opportunities)
-    console.print()
-    console.print(
-        Panel(
-            f"  [bold]Identified Opportunities[/bold]: {len(opportunities)} positions\n"
-            f"  [bold]Potential Tax Savings[/bold]   : [bold green]₹{total_saved:,.2f}[/bold green] (STCG 20% offset)",
-            title="[bold cyan]🌾 Tax-Loss Harvesting Recommendations[/bold cyan]",
-            border_style="cyan",
-        )
-    )
-
-    table = Table(show_header=True, header_style="bold cyan")
-    table.add_column("Symbol", style="bold white")
-    table.add_column("Qty", justify="right")
-    table.add_column("LTP", justify="right")
-    table.add_column("Unrealized Loss", justify="right", style="red")
-    table.add_column("Tax Saved (20%)", justify="right", style="green")
-    table.add_column("Days Held", justify="right", style="dim")
-
-    for o in opportunities:
-        table.add_row(
-            o["symbol"],
-            str(o["qty"]),
-            f"₹{o['current_price']:,.2f}",
-            f"-₹{o['unrealized_loss']:,.2f}",
-            f"₹{o['potential_stcg_tax_saved']:,.2f}",
-            str(o["holding_days"]),
-        )
-
-    console.print(table)
-    console.print(
-        "\n[dim]Note: Re-buy after T+1 settlement to maintain long-term fundamental positioning while booking tax offset.[/dim]\n"
-    )

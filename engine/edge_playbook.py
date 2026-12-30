@@ -114,11 +114,24 @@ def _load_tournament_tiers() -> tuple[list[dict[str, Any]], dict[str, Any]]:
                 continue
             gov = str(v.get("governance") or "UNCALIBRATED").upper()
             exp_r = v.get("net_expectancy_r")
-            tier = (
-                "CORE_EDGE"
-                if (gov == "ACTIVE" or (isinstance(exp_r, (int, float)) and exp_r > 0.0))
-                else ("SHADOW_QUARANTINE" if gov == "SHADOW_QUARANTINE" else "PROBATION")
+            dsr_z = v.get("deflated_sharpe_z")
+            n_trades = int(v.get("trades") or 0)
+            has_pos_dsr = isinstance(dsr_z, (int, float)) and float(dsr_z) >= 0.0
+            has_severe_neg_dsr = isinstance(dsr_z, (int, float)) and float(dsr_z) <= -2.5
+            has_severe_neg_ev = (
+                n_trades >= 100 and isinstance(exp_r, (int, float)) and float(exp_r) <= -0.07
             )
+            if gov == "SHADOW_QUARANTINE" or has_severe_neg_ev or has_severe_neg_dsr:
+                tier = "SHADOW_QUARANTINE"
+                gov_eff = "SHADOW_QUARANTINE"
+            elif gov == "ACTIVE" or (
+                isinstance(exp_r, (int, float)) and float(exp_r) > 0.0 and has_pos_dsr
+            ):
+                tier = "CORE_EDGE"
+                gov_eff = gov
+            else:
+                tier = "PROBATION"
+                gov_eff = gov
             size_mult = (
                 1.0
                 if tier == "CORE_EDGE"
@@ -132,12 +145,12 @@ def _load_tournament_tiers() -> tuple[list[dict[str, Any]], dict[str, Any]]:
                 {
                     "detector": name,
                     "tier": tier,
-                    "governance": gov,
+                    "governance": gov_eff,
                     "size_multiplier": size_mult,
-                    "oos_trades": int(v.get("trades") or 0),
+                    "oos_trades": n_trades,
                     "oos_win_rate_pct": v.get("win_rate_pct"),
                     "oos_expectancy_r": exp_r,
-                    "deflated_sharpe_z": v.get("deflated_sharpe_z"),
+                    "deflated_sharpe_z": dsr_z,
                     "recommended_structure": v.get("best_profile") or "OPTIONS_ATM_EQUIVALENT",
                 }
             )

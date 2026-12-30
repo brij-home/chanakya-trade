@@ -283,15 +283,19 @@ def get_default_core_grid(
         now = now.replace(hour=ref_time.hour, minute=ref_time.minute, second=ref_time.second)
 
     if session in ("EQUITY_NFO", "OFF_MARKET"):
+        from config.discovery_policy import resolve_desk_index_roots
         from market.contract_selection import get_subscription_option_grid
         from market.instruments import canonical_symbol
 
+        _desk_core_roots = resolve_desk_index_roots(
+            get_discovery_policy(), ("NIFTY", "BANKNIFTY", "MIDCPNIFTY")
+        )
         core = [
             s
             for s in (
-                _resolve_index_future("NIFTY", ref_date=now.date()),
-                _resolve_index_future("BANKNIFTY", ref_date=now.date()),
-                _resolve_index_future("MIDCPNIFTY", ref_date=now.date()),
+                _resolve_index_future(root, ref_date=now.date())
+                for root in _desk_core_roots
+                if root not in ("SENSEX", "BANKEX")
             )
             if s
         ]
@@ -752,9 +756,21 @@ class FyersTbtManager:
                             for w in self._workers
                             if getattr(w, "connected", False)
                             and getattr(w, "subscribed", None)
-                            and float(getattr(w, "last_packet_at", 0.0) or 0.0) > 0
-                            and (now_wd - float(getattr(w, "last_packet_at", 0.0) or 0.0))
-                            > per_worker_limit
+                            and (
+                                (
+                                    float(getattr(w, "last_packet_at", 0.0) or 0.0) > 0
+                                    and (now_wd - float(getattr(w, "last_packet_at", 0.0) or 0.0))
+                                    > per_worker_limit
+                                )
+                                or (
+                                    float(getattr(w, "last_packet_at", 0.0) or 0.0) <= 0.0
+                                    and float(getattr(w, "last_connected_at", 0.0) or 0.0) > 0
+                                    and (
+                                        now_wd - float(getattr(w, "last_connected_at", 0.0) or 0.0)
+                                    )
+                                    > per_worker_limit
+                                )
+                            )
                         ]
                         if silence_duration > self._silence_watchdog_threshold or stale_workers:
                             connected_workers = [
@@ -1199,10 +1215,9 @@ class FyersTbtManager:
                 if b_list or a_list:
                     get_depth_book(clean_sym or symbol, max_depth=50).batch_update(b_list, a_list)
                     # Throttled archival of live 50-depth top-of-book & microstate to TickWarehouse
-                    if (
-                        os.environ.get("CHANAKYA_TESTING") != "1"
-                        and "PYTEST_CURRENT_TEST" not in os.environ
-                    ):
+                    from market.session_guards import should_persist_tick as _tbt_should_persist
+
+                    if _tbt_should_persist(symbol):
                         now_arch = time.time()
                         last_arch = getattr(self, "_tbt_archive_ts", None)
                         if last_arch is None:
@@ -1243,239 +1258,15 @@ class FyersTbtManager:
             logger.debug(f"Error parsing 50-depth packet for {symbol}: {e}")
 
     def _parse_depth_object(self, symbol: str, depth: Any) -> dict[str, Any]:
-        """Convert SDK Depth protobuf object to structured institutional dict."""
-        bid_prices = list(getattr(depth, "bidprice", []))
-        ask_prices = list(getattr(depth, "askprice", []))
-        bid_qtys = list(getattr(depth, "bidqty", []))
-        ask_qtys = list(getattr(depth, "askqty", []))
-        bid_orders = list(getattr(depth, "bidordn", []))
-        ask_orders = list(getattr(depth, "askordn", []))
+        """Convert SDK Depth protobuf object to structured institutional dict (delegated SSOT)."""
+        from market.tbt_depth_parser import parse_depth_object
 
-        bids = []
-        asks = []
-        tot_bid_q = 0
-        tot_ask_q = 0
-
-        for i in range(min(50, len(bid_prices))):
-            bp = float(bid_prices[i] or 0.0)
-            bq = int(bid_qtys[i] or 0)
-            bo = int(bid_orders[i] or 0)
-            if bp > 0 and bq > 0:
-                bids.append({"level": i + 1, "price": bp, "qty": bq, "orders": bo})
-                tot_bid_q += bq
-
-        for i in range(min(50, len(ask_prices))):
-            ap = float(ask_prices[i] or 0.0)
-            aq = int(ask_qtys[i] or 0)
-            ao = int(ask_orders[i] or 0)
-            if ap > 0 and aq > 0:
-                asks.append({"level": i + 1, "price": ap, "qty": aq, "orders": ao})
-                tot_ask_q += aq
-
-        tbq = int(getattr(depth, "tbq", tot_bid_q) or tot_bid_q)
-        tsq = int(getattr(depth, "tsq", tot_ask_q) or tot_ask_q)
-
-        # 50-level Order Book Imbalance ratio [-1.0 to +1.0]
-        denom = tbq + tsq
-        obi_50 = round((tbq - tsq) / max(1, denom), 4) if denom > 0 else 0.0
-
-        # Book Density Score: active populated levels out of 100 total slots
-        active_slots = len(bids) + len(asks)
-        density_score = round((active_slots / 100.0) * 100, 1)
-
-        # Institutional Multi-Factor Order Book Wall Classification:
-        # Evaluated across 4 orthogonal dimensions:
-        #   1. Book Share Dominance (>= 12% of total depth on that side)
-        #   2. Multi-Order Clustering (orders >= 2 confirms structural consensus vs 1-order spoof)
-        #   3. Capital Commitment (notional turnover & instrument-calibrated minimum volume)
-        #   4. Auction Proximity (levels 3 to 25 within actionable execution horizon)
-        is_commodity_sym = symbol.startswith("MCX:") or any(
-            c in symbol.upper()
-            for c in ("CRUDE", "NATURAL", "GOLD", "SILVER", "COPPER", "ZINC", "ALUMINIUM")
-        )
-        min_wall_qty = 10 if is_commodity_sym else 2500
-
-        avg_bid_q = (tot_bid_q / max(1, len(bids))) if bids else 0
-        avg_ask_q = (tot_ask_q / max(1, len(asks))) if asks else 0
-
-        # Read genuine trade price if present; never assume top bid is last-traded price
-        explicit_ltp = (
-            getattr(depth, "ltp", None)
-            or getattr(depth, "last_price", None)
-            or getattr(depth, "last_traded_price", None)
-        )
-        ltp = float(explicit_ltp) if explicit_ltp is not None and float(explicit_ltp) > 0 else None
-        ref_px = (
-            ltp
-            if ltp is not None
-            else (bids[0]["price"] if bids else (asks[0]["price"] if asks else 0.0))
-        )
-
-        def _classify_wall(
-            row: dict[str, Any], tot_q: int, avg_q: float
-        ) -> Optional[dict[str, Any]]:
-            lvl = row["level"]
-            # Exclude level 1-2 spread flicker / top-of-book oscillation
-            if lvl <= 2:
-                return None
-            qty = row["qty"]
-            price = row["price"]
-            orders = row.get("orders", 1)
-
-            book_share_pct = round((qty / max(1, tot_q)) * 100, 2)
-            multiple_of_avg = round(qty / max(1.0, avg_q), 2)
-            notional = round(qty * price, 2)
-            dist_pct = (
-                round(abs(price - ref_px) / max(0.01, ref_px) * 100, 3) if ref_px > 0 else 0.0
-            )
-
-            # Must satisfy minimum volume or 2.5x multiple with at least 8% book share
-            if (qty < max(min_wall_qty, avg_q * 2.5)) and book_share_pct < 8.0:
-                return None
-            if multiple_of_avg < 2.5 and qty < min_wall_qty:
-                return None
-
-            # Institutional Strength Hierarchy:
-            # FORTRESS: Massive book dominance (>= 20% share) or heavy clustered institutional iceberg (orders >= 2 and >= 15% share)
-            if (book_share_pct >= 20.0 and multiple_of_avg >= 4.0) or (
-                orders >= 2 and book_share_pct >= 15.0 and multiple_of_avg >= 3.5
-            ):
-                strength = "FORTRESS"
-            # STRONG: Dominates book (>= 12% share) and >= 3.0x average
-            elif (book_share_pct >= 12.0 and multiple_of_avg >= 3.0) or (
-                multiple_of_avg >= 3.0 and qty >= min_wall_qty
-            ):
-                strength = "STRONG"
-            else:
-                strength = "MODERATE"
-
-            return {
-                "level": lvl,
-                "price": price,
-                "qty": qty,
-                "orders": orders,
-                "book_share_pct": book_share_pct,
-                "multiple_of_avg": multiple_of_avg,
-                "notional_value": notional,
-                "strength": strength,
-                "distance_pct": dist_pct,
-            }
-
-        bid_walls = []
-        for b in bids:
-            w = _classify_wall(b, tot_bid_q, avg_bid_q)
-            if w:
-                bid_walls.append(w)
-
-        ask_walls = []
-        for a in asks:
-            w = _classify_wall(a, tot_ask_q, avg_ask_q)
-            if w:
-                ask_walls.append(w)
-
-        # Sort walls by structural significance: highest quantity & book share first
-        bid_walls.sort(key=lambda x: (x["book_share_pct"], x["qty"]), reverse=True)
-        ask_walls.sort(key=lambda x: (x["book_share_pct"], x["qty"]), reverse=True)
-
-        strongest_bid_wall = bid_walls[0] if bid_walls else None
-        strongest_ask_wall = ask_walls[0] if ask_walls else None
-
-        spread = round(asks[0]["price"] - bids[0]["price"], 2) if bids and asks else 0.0
-        micro_price = (
-            round(
-                (bids[0]["price"] * asks[0]["qty"] + asks[0]["price"] * bids[0]["qty"])
-                / max(1, bids[0]["qty"] + asks[0]["qty"]),
-                4,
-            )
-            if bids and asks
-            else (ltp or ref_px)
-        )
-
-        # Update O(1) rolling tick buffer for micro-price tracking
-        buf = self._tick_buffers.setdefault(symbol, RollingTickBuffer(capacity=1000))
-        if micro_price and micro_price > 0:
-            buf.append(micro_price, max(1, tbq + tsq))
-
-        rolling_vwap = round(buf.vwap, 4) if buf.count > 0 else (micro_price or 0.0)
-        rolling_vol = round(buf.std_dev, 4) if buf.count > 1 else 0.0
-
-        # Micro-Price Skew in Basis Points (bps)
-        micro_price_skew_bps = (
-            round(((micro_price - ref_px) / max(0.01, ref_px)) * 10000.0, 2)
-            if ref_px > 0 and micro_price is not None
-            else 0.0
-        )
-        flow_posture = (
-            "BULLISH_PRESSURE"
-            if micro_price_skew_bps >= 0.25
-            else ("BEARISH_PRESSURE" if micro_price_skew_bps <= -0.25 else "BALANCED")
-        )
-
-        # Compute executed volume delta if depth packet carries cumulative volume
-        exec_qty_delta: Optional[int] = None
-        _cum_vol_raw = (
-            getattr(depth, "vol_traded_today", None)
-            or getattr(depth, "vtt", None)
-            or getattr(depth, "volume", None)
-        )
-        if _cum_vol_raw is not None:
-            try:
-                _cum_vol = int(_cum_vol_raw)
-                if _cum_vol >= 0:
-                    _wh = self._wall_history.setdefault(
-                        symbol, {"active_walls": {}, "recent_fleeing": []}
-                    )
-                    _prev_vol = _wh.get("last_cum_vol")
-                    _wh["last_cum_vol"] = _cum_vol
-                    if _prev_vol is not None and _cum_vol >= int(_prev_vol):
-                        exec_qty_delta = _cum_vol - int(_prev_vol)
-            except (TypeError, ValueError):
-                exec_qty_delta = None
-
-        # Audit wall durability, resting absorption, and fleeing/spoof behavior
-        wall_audit = self._audit_wall_durability(
+        return parse_depth_object(
             symbol,
-            ref_px,
-            bid_walls,
-            ask_walls,
-            bids=bids,
-            asks=asks,
-            executed_qty_since_last=exec_qty_delta,
+            depth,
+            tick_buffers=self._tick_buffers,
+            wall_history=self._wall_history,
         )
-
-        return {
-            "symbol": symbol,
-            "status": "LIVE",
-            "timestamp": getattr(depth, "timestamp", int(time.time())),
-            "received_at": time.time(),
-            "ltp": ltp,
-            "micro_price": micro_price,
-            "micro_price_skew_bps": micro_price_skew_bps,
-            "order_flow_posture": flow_posture,
-            "fleeing_bid_wall_detected": wall_audit["fleeing_bid_wall_detected"],
-            "fleeing_ask_wall_detected": wall_audit["fleeing_ask_wall_detected"],
-            "fortress_bid_wall_confirmed": wall_audit["fortress_bid_wall_confirmed"],
-            "fortress_ask_wall_confirmed": wall_audit["fortress_ask_wall_confirmed"],
-            "spoof_trap_warning": wall_audit["spoof_trap_warning"],
-            "absorption_note": wall_audit["absorption_note"],
-            "rolling_tick_vwap": rolling_vwap,
-            "rolling_tick_volatility": rolling_vol,
-            "spread": spread,
-            "tbq": tbq,
-            "tsq": tsq,
-            "obi_50": obi_50,
-            "density_score": density_score,
-            "bids_count": len(bids),
-            "asks_count": len(asks),
-            "bids": bids,
-            "asks": asks,
-            "bid_walls": bid_walls,
-            "ask_walls": ask_walls,
-            "strongest_bid_wall": strongest_bid_wall,
-            "strongest_ask_wall": strongest_ask_wall,
-            "has_bid_wall": len(bid_walls) > 0,
-            "has_ask_wall": len(ask_walls) > 0,
-        }
 
     def _audit_wall_durability(
         self,
@@ -1487,244 +1278,19 @@ class FyersTbtManager:
         asks: Optional[list[dict[str, Any]]] = None,
         executed_qty_since_last: Optional[int] = None,
     ) -> dict[str, Any]:
-        """
-        Audits wall duration, resting absorption, and fleeing/spoof behavior.
-        Detects Phantom Walls (bluffs that cancel as spot approaches) vs Fortress Absorption.
-        """
-        now = time.time()
-        state = self._wall_history.setdefault(
+        """Audit wall duration, resting absorption, and fleeing/spoof behavior (delegated SSOT)."""
+        from market.tbt_depth_parser import audit_wall_durability
+
+        return audit_wall_durability(
+            self._wall_history,
             symbol,
-            {
-                "active_walls": {},  # key: f"{side}:{price}" -> dict
-                "recent_fleeing": [],  # list of recent fleeing events
-            },
+            ltp,
+            bid_walls,
+            ask_walls,
+            bids=bids,
+            asks=asks,
+            executed_qty_since_last=executed_qty_since_last,
         )
-        sym_u = str(symbol or "").upper()
-        # Adaptive spoof threshold scaled by empirical resting level depth (p90 * 2.0) and lot size
-        level_qtys = sorted(
-            int(r.get("qty", 0) or r.get("quantity", 0) or 0)
-            for r in ((bids or [])[:25] + (asks or [])[:25])
-            if int(r.get("qty", 0) or r.get("quantity", 0) or 0) > 0
-        )
-        lot_floor = 1000
-        try:
-            from market.instruments import get_fno_lot_size
-
-            lot_sz = int(get_fno_lot_size(sym_u) or 0)
-            if lot_sz > 1:
-                lot_floor = lot_sz * (35 if "FUT" in sym_u else 15)
-        except Exception as exc_lot:
-            logger.debug("[TBT] Lot size fallback for %s: %s", sym_u, exc_lot)
-            lot_floor = 2500 if "FUT" in sym_u else 1500
-        if level_qtys:
-            med_q = level_qtys[len(level_qtys) // 2]
-            prev_ema = float(state.get("ema_wall_floor") or med_q * 2.5)
-            ema_floor = 0.85 * prev_ema + 0.15 * (med_q * 2.5)
-            state["ema_wall_floor"] = ema_floor
-            spoof_min_qty = max(lot_floor, int(round(ema_floor)))
-        else:
-            spoof_min_qty = max(lot_floor, int(state.get("ema_wall_floor") or lot_floor))
-        top2_bid_floor = (
-            min(float(r["price"]) for r in (bids or [])[:2] if float(r.get("price", 0) or 0) > 0)
-            if bids
-            else None
-        )
-        top2_ask_ceil = (
-            max(float(r["price"]) for r in (asks or [])[:2] if float(r.get("price", 0) or 0) > 0)
-            if asks
-            else None
-        )
-
-        active = state["active_walls"]
-        current_keys = set()
-
-        for w in bid_walls:
-            p = round(float(w["price"]), 2)
-            k = f"BID:{p:.2f}"
-            current_keys.add(k)
-            q = int(w["qty"])
-            dist = float(w.get("distance_pct", 0.0))
-            st = str(w.get("strength", "MODERATE"))
-            if k in active:
-                rec = active[k]
-                rec["last_seen"] = now
-                rec["last_qty"] = q
-                if q > rec["peak_qty"]:
-                    rec["peak_qty"] = q
-                rec["distance_pct"] = dist
-                rec["duration"] = round(now - rec["first_seen"], 2)
-                rec["strength"] = st
-            else:
-                active[k] = {
-                    "side": "BID",
-                    "price": p,
-                    "first_seen": now,
-                    "last_seen": now,
-                    "peak_qty": q,
-                    "last_qty": q,
-                    "distance_pct": dist,
-                    "duration": 0.0,
-                    "strength": st,
-                }
-
-        for w in ask_walls:
-            p = round(float(w["price"]), 2)
-            k = f"ASK:{p:.2f}"
-            current_keys.add(k)
-            q = int(w["qty"])
-            dist = float(w.get("distance_pct", 0.0))
-            st = str(w.get("strength", "MODERATE"))
-            if k in active:
-                rec = active[k]
-                rec["last_seen"] = now
-                rec["last_qty"] = q
-                if q > rec["peak_qty"]:
-                    rec["peak_qty"] = q
-                rec["distance_pct"] = dist
-                rec["duration"] = round(now - rec["first_seen"], 2)
-                rec["strength"] = st
-            else:
-                active[k] = {
-                    "side": "ASK",
-                    "price": p,
-                    "first_seen": now,
-                    "last_seen": now,
-                    "peak_qty": q,
-                    "last_qty": q,
-                    "distance_pct": dist,
-                    "duration": 0.0,
-                    "strength": st,
-                }
-
-        # Check for walls that just disappeared (potential fleeing / spoof)
-        disappeared_keys = [k for k in list(active.keys()) if k not in current_keys]
-        for k in disappeared_keys:
-            rec = active[k]
-            w_side = rec.get("side", "")
-            w_price = float(rec.get("price", 0.0) or 0.0)
-            # If a level-3+ wall stepped up into levels 1-2 (excluded by _classify_wall),
-            # it moved toward top-of-book rather than fleeing backward.
-            promoted_to_top2 = (
-                w_side == "BID" and top2_bid_floor is not None and w_price >= top2_bid_floor
-            ) or (w_side == "ASK" and top2_ask_ceil is not None and w_price <= top2_ask_ceil)
-            # Cancel-vs-fill wall durability attribution (never tag genuine absorption as spoofing)
-            if (
-                not promoted_to_top2
-                and rec["peak_qty"] >= spoof_min_qty
-                and rec.get("distance_pct", 1.0) <= 0.15
-            ):
-                peak_q = int(rec["peak_qty"])
-                if executed_qty_since_last is not None and executed_qty_since_last >= 0:
-                    consumed_q = min(peak_q, int(executed_qty_since_last))
-                    canceled_q = max(0, peak_q - consumed_q)
-                    cancel_ratio: Optional[float] = round(canceled_q / max(1, peak_q), 4)
-                    event_kind = (
-                        "ABSORBED_BY_FILL" if cancel_ratio < 0.65 else "LIQUIDITY_WITHDRAWN"
-                    )
-                else:
-                    consumed_q = None
-                    canceled_q = None
-                    cancel_ratio = None
-                    event_kind = "LIQUIDITY_WITHDRAWN"
-
-                if event_kind == "LIQUIDITY_WITHDRAWN":
-                    # When fill attribution is unavailable (executed_qty_since_last is None),
-                    # require at least 2.0s wall persistence before flagging a fleeing spoof
-                    # so single-frame book flicker never triggers false rugpull vetoes.
-                    _unattributed_flicker = (
-                        executed_qty_since_last is None
-                        and float(rec.get("duration", 0.0) or 0.0) < 2.0
-                    )
-                    if not _unattributed_flicker:
-                        flee_evt = {
-                            "side": rec["side"],
-                            "price": rec["price"],
-                            "qty": peak_q,
-                            "consumed_qty": consumed_q,
-                            "canceled_qty": canceled_q,
-                            "cancel_ratio": cancel_ratio,
-                            "event_type": event_kind,
-                            "timestamp": now,
-                            "duration": rec.get("duration", 0.0),
-                        }
-                        state["recent_fleeing"].append(flee_evt)
-                        logger.info(
-                            f"[TbtManager] LIQUIDITY_WITHDRAWN on {symbol}: {rec['side']} wall of {peak_q:,} @ ₹{rec['price']} "
-                            f"(cancel_ratio={cancel_ratio}) at distance {rec.get('distance_pct', 0):.2f}%"
-                        )
-                else:
-                    logger.debug(
-                        f"[TbtManager] ABSORBED_BY_FILL on {symbol}: {rec['side']} wall of {peak_q:,} @ ₹{rec['price']} "
-                        f"(consumed={consumed_q:,}, cancel_ratio={cancel_ratio})"
-                    )
-            del active[k]
-
-        # Prune events older than 20s (prevents stale fleeing walls from blocking new impulses)
-        state["recent_fleeing"] = [
-            e for e in state["recent_fleeing"] if (now - e["timestamp"]) <= 20.0
-        ]
-
-        # Identify confirmed fortress walls (persisting >= 15.0s with fortress/strong conviction)
-        top_fortress_bid = next(
-            (
-                rec
-                for rec in active.values()
-                if rec["side"] == "BID"
-                and rec.get("duration", 0.0) >= 15.0
-                and rec.get("strength") in ("FORTRESS", "STRONG")
-            ),
-            None,
-        )
-        top_fortress_ask = next(
-            (
-                rec
-                for rec in active.values()
-                if rec["side"] == "ASK"
-                and rec.get("duration", 0.0) >= 15.0
-                and rec.get("strength") in ("FORTRESS", "STRONG")
-            ),
-            None,
-        )
-        fortress_bid = top_fortress_bid is not None
-        fortress_ask = top_fortress_ask is not None
-
-        # Evaluate fleeing / spoof alerts
-        fleeing_bid = any(e["side"] == "BID" for e in state["recent_fleeing"])
-        fleeing_ask = any(e["side"] == "ASK" for e in state["recent_fleeing"])
-        recent_fleeing_evt = state["recent_fleeing"][-1] if state["recent_fleeing"] else None
-
-        spoof_warning = None
-        if fleeing_bid:
-            spoof_warning = (
-                "BID_SPOOF_RUGPULL_RISK: Substantial resting bid wall fled as price approached"
-            )
-        elif fleeing_ask:
-            spoof_warning = (
-                "ASK_SPOOF_BEARTRAP_RISK: Substantial resting ask wall fled as price approached"
-            )
-
-        absorption_note = None
-        if fortress_bid:
-            absorption_note = (
-                "FORTRESS_BID_ABSORPTION: Resting institutional bid floor holding >15s"
-            )
-        elif fortress_ask:
-            absorption_note = (
-                "FORTRESS_ASK_ABSORPTION: Resting institutional ask ceiling holding >15s"
-            )
-
-        return {
-            "fleeing_bid_wall_detected": fleeing_bid,
-            "fleeing_ask_wall_detected": fleeing_ask,
-            "fortress_bid_wall_confirmed": fortress_bid,
-            "fortress_ask_wall_confirmed": fortress_ask,
-            "recent_fleeing_count": len(state["recent_fleeing"]),
-            "spoof_trap_warning": spoof_warning,
-            "absorption_note": absorption_note,
-            "active_fortress_bid": top_fortress_bid,
-            "active_fortress_ask": top_fortress_ask,
-            "recent_fleeing_event": recent_fleeing_evt,
-        }
 
     def refresh_grid(self, session: Optional[str] = None) -> None:
         """Populate the core grid and today's expiry symbols based on active market session and primary focus."""
@@ -2163,6 +1729,50 @@ class FyersTbtManager:
         self._last_sector_scouts_refresh = now
         return [s for s in self._sector_scouts if s not in self._evicted_cooldowns]
 
+    def _get_default_tbt_index_option_fill(self) -> list[str]:
+        """Non-blocking RAM-only fill of paired NSE NIFTY/BANKNIFTY ATM+/-1 CE/PE for spare TBT slots.
+
+        Strictly NSE/NFO only (never BSE SENSEX/BANKEX, never FINNIFTY, never equities).
+        Uses fresh WS spot quotes only (zero REST calls under _slots_lock).
+        """
+        if self._current_session != "EQUITY_NFO" or os.environ.get("PYTEST_CURRENT_TEST"):
+            return []
+        now_m = time.monotonic()
+        cached = getattr(self, "_idx_opt_fill_cache", None)
+        if isinstance(cached, tuple) and len(cached) == 2 and (now_m - float(cached[0])) < 30.0:
+            return list(cached[1])
+        filled: list[str] = []
+        try:
+            from config.constants import IST as _IST_TBT
+            from market.contract_selection import (
+                fresh_underlying_price,
+                get_subscription_option_grid,
+            )
+            from market.quotes import get_quote
+
+            now_dt = datetime.now(_IST_TBT)
+            roots = [("NIFTY", "NSE:NIFTY50-INDEX"), ("BANKNIFTY", "NSE:NIFTYBANK-INDEX")]
+            for und, spot_sym in roots:
+                q_map = get_quote([spot_sym], ws_only=True, auto_subscribe=False) or {}
+                q_obj = q_map.get(spot_sym) or q_map.get(und)
+                spot = fresh_underlying_price(q_obj, as_of=now_dt, max_age_seconds=120.0)
+                if spot is None:
+                    continue
+                for opt_sym in get_subscription_option_grid(
+                    und, strikes_per_side=1, max_expiries=1, as_of=now_dt, spot=spot
+                ):
+                    if (
+                        opt_sym
+                        and opt_sym.startswith("NSE:")
+                        and opt_sym not in filled
+                        and is_tbt_eligible_symbol(opt_sym)
+                    ):
+                        filled.append(opt_sym)
+        except Exception as exc_fill:
+            logger.debug(f"[TbtManager] Spare index option TBT fill skipped: {exc_fill}")
+        self._idx_opt_fill_cache = (now_m, filled)
+        return list(filled)
+
     def compute_desired_subscriptions(
         self, fill_sector_leaders: Optional[bool] = None
     ) -> list[str]:
@@ -2270,18 +1880,42 @@ class FyersTbtManager:
                 if fill_sector_leaders is None
                 else fill_sector_leaders
             )
-            if remaining_for_sector > 0 and fill_sector and not _get_tbt_policy().index_gg4_desk:
-                sector_candidates = self._get_cached_sector_scouts()
-                for s in sector_candidates:
-                    if len(desired) >= MAX_TBT_SYMBOLS:
-                        break
-                    if (
-                        s
-                        and s not in desired
-                        and s not in self._evicted_cooldowns
-                        and is_tbt_eligible_symbol(s)
-                    ):
-                        desired.append(s)
+            if remaining_for_sector > 0 and fill_sector:
+                if _get_tbt_policy().index_gg4_desk:
+                    idx_opt_fill = self._get_default_tbt_index_option_fill()
+                    for s in idx_opt_fill:
+                        if len(desired) >= MAX_TBT_SYMBOLS:
+                            break
+                        if (
+                            s
+                            and s not in desired
+                            and s not in self._evicted_cooldowns
+                            and is_tbt_eligible_symbol(s)
+                        ):
+                            desired.append(s)
+                else:
+                    sector_candidates = self._get_cached_sector_scouts()
+                    for s in sector_candidates:
+                        if len(desired) >= MAX_TBT_SYMBOLS:
+                            break
+                        if (
+                            s
+                            and s not in desired
+                            and s not in self._evicted_cooldowns
+                            and is_tbt_eligible_symbol(s)
+                        ):
+                            desired.append(s)
+                    if len(desired) < MAX_TBT_SYMBOLS:
+                        for s in self._get_default_tbt_index_option_fill():
+                            if len(desired) >= MAX_TBT_SYMBOLS:
+                                break
+                            if (
+                                s
+                                and s not in desired
+                                and s not in self._evicted_cooldowns
+                                and is_tbt_eligible_symbol(s)
+                            ):
+                                desired.append(s)
 
             return desired[:MAX_TBT_SYMBOLS]
 
@@ -2725,7 +2359,17 @@ class FyersTbtManager:
             except Exception as e_dte:
                 logger.debug(f"[TbtManager] DTE guard check skipped for {tradable}: {e_dte}")
 
-        # If a cash equity of an F&O stock is promoted, upgrade to its active Stock Future for JIT TBT
+        if (
+            str(reason or "").upper() != "IN_FLIGHT"
+            and tradable not in self._in_flight
+            and not _is_allowed_tbt_scout_by_policy(tradable)
+        ):
+            logger.debug(
+                f"[TbtManager] Focus policy INDEX_GG4_DESK rejected JIT scout promotion for {tradable} (Reason: {reason})."
+            )
+            return False
+
+        # If a cash equity of an F&O stock is promoted (outside INDEX_GG4_DESK), upgrade to its active Stock Future
         if tradable.endswith("-EQ") or tradable.endswith(":EQ"):
             stock_fut = resolve_stock_future(tradable)
             if stock_fut and is_tbt_eligible_symbol(stock_fut):
@@ -3135,21 +2779,26 @@ class FyersTbtManager:
             if getattr(self, "_last_slots_status_cache", None):
                 return dict(self._last_slots_status_cache)
             sub_list = list(getattr(self, "_subscribed", []))
+            has_workers = bool(getattr(self, "_workers", None))
             return {
                 "max_slots": MAX_TBT_SYMBOLS,
                 "active_total": len(sub_list),
                 "free_slots": max(0, MAX_TBT_SYMBOLS - len(sub_list)),
                 "pool_status": [],
                 "workers_active": 0,
-                "workers_total": 0,
+                "workers_total": len(getattr(self, "_workers", []) or []),
                 "current_session": getattr(self, "_current_session", "EQUITY_NFO"),
                 "session_state": (
                     "STANDBY_EOD"
                     if getattr(self, "_current_session", "EQUITY_NFO")
                     in ("COMMODITY_CDS", "OFF_MARKET")
-                    else "DISCONNECTED"
+                    else ("BUSY" if has_workers else "DISCONNECTED")
                 ),
-                "session_note": "TBT slot audit busy; workers_active=0 (status fallback).",
+                "session_note": (
+                    "TBT slot audit busy (lock contention; workers exist)."
+                    if has_workers
+                    else "TBT slot audit busy; workers_active=0 (status fallback)."
+                ),
                 "primary_focus": getattr(self, "_primary_focus_index", None),
                 "last_atm_strikes": {},
                 "in_flight": list(getattr(self, "_in_flight", set())),

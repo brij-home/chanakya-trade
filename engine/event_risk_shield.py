@@ -50,6 +50,7 @@ def evaluate_symbol_event_shield(
     *,
     as_of_dt: Optional[datetime] = None,
     include_network_calendar: bool = False,
+    governance_filings: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     """Evaluate official exchange ban, settlement quarantine, and event risk for a symbol."""
     ref = as_of_dt or datetime.now(IST)
@@ -180,7 +181,53 @@ def evaluate_symbol_event_shield(
     except Exception as exc:
         logger.debug("[EventShield] Expiry check skipped for %s: %s", clean, exc)
 
-    # 5. Historical/Scheduled Sovereign Monetary Policy Event Window (RBI MPC Dec 2-4, 2026)
+    # 5. Live LODR Corporate-Governance Event-Risk Shield (zero LLM, zero hot-path network)
+    eff_gov_filings = governance_filings
+    gov_provenance = "NOT_PROVIDED"
+    if eff_gov_filings is None and not is_index:
+        try:
+            from engine.governance_rss_poller import get_cached_governance_filings
+
+            cached_filings = get_cached_governance_filings(clean)
+            if cached_filings is not None:
+                eff_gov_filings = cached_filings
+                gov_provenance = "CACHED_NSE_FEED"
+        except Exception as exc_gc:
+            logger.debug("[EventShield] Cached LODR lookup skipped for %s: %s", clean, exc_gc)
+    elif eff_gov_filings is not None:
+        gov_provenance = "CALLER_SUPPLIED"
+
+    governance_report: dict[str, Any] = {
+        "symbol": clean,
+        "status": "UNAVAILABLE",
+        "allow_fresh_entry": True,
+        "flags": [],
+        "filings_evaluated": 0,
+        "provenance": gov_provenance,
+    }
+    if eff_gov_filings is not None and not is_index:
+        try:
+            from engine.governance_event_shield import evaluate_governance_filings
+
+            g_rep = evaluate_governance_filings(
+                clean,
+                eff_gov_filings,
+                as_of_dt=ref,
+            )
+            governance_report = g_rep.to_dict()
+            if g_rep.status == "CRITICAL_RED_FLAG":
+                block_fresh = True
+                elevated = True
+                for fl in g_rep.flags:
+                    reasons.append(f"LODR_GOVERNANCE_{fl.get('category', 'CRITICAL')}")
+            elif g_rep.status == "ELEVATED_RISK":
+                elevated = True
+                for fl in g_rep.flags:
+                    reasons.append(f"LODR_GOVERNANCE_{fl.get('category', 'ELEVATED')}")
+        except Exception as exc_gov:
+            logger.debug("[EventShield] Governance filing check skipped for %s: %s", clean, exc_gov)
+
+    # 6. Historical/Scheduled Sovereign Monetary Policy Event Window (RBI MPC Dec 2-4, 2026)
     # Preserved strictly date-bounded for historical replay accuracy; zero impact after Dec 4, 2026.
     if date(2026, 12, 2) <= today_d <= date(2026, 12, 4):
         reasons.append("RBI_MPC_DEC2026_WINDOW")
@@ -213,6 +260,7 @@ def evaluate_symbol_event_shield(
             "is_weekly_expiry": is_weekly_expiry,
             "is_monthly_expiry": is_monthly_expiry,
         },
+        "governance_risk": governance_report,
         "upcoming_exchange_events": upcoming_events,
         "reasons": reasons,
     }

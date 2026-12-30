@@ -105,6 +105,8 @@ class MCPServer:
             return self.registry.execute("get_fno_desk_edge_brief", {})
         if uri == "chanakya://fyers/smart-orders":
             return self.registry.execute("get_fyers_smart_orders", {})
+        if uri == "chanakya://fyers/tx-audit":
+            return self.registry.execute("get_fyers_tx_audit", {})
         if uri == "chanakya://system/qualification":
             return self.registry.execute("get_deployment_qualification", {})
         if uri.startswith("chanakya://options/iv-surface/"):

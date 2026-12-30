@@ -109,6 +109,7 @@ class RiskPreflightRequest(BaseModel):
     price: float = 0.0
     current_position: Optional[dict] = None
     allow_override: bool = False
+    setup_tier: Optional[str] = None
 
 
 class ReconciliationBaselineRequest(BaseModel):
@@ -369,6 +370,7 @@ async def api_risk_preflight(req: RiskPreflightRequest):
         price=max(0.0, req.price),
         current_position=req.current_position,
         allow_override=req.allow_override,
+        setup_tier=req.setup_tier,
     )
     return JSONResponse(res.to_dict())
 
@@ -462,10 +464,22 @@ async def api_reconciliation(broker: Optional[str] = None):
                 "avg_price": float(getattr(p, "avg_price", 0.0)),
             }
 
-        def _funds_cash(f) -> float:
+        def _funds_cash(f) -> Optional[float]:
+            import math as _math
+
             if isinstance(f, dict):
-                return float(f.get("available_cash", f.get("net", 0.0)))
-            return float(getattr(f, "available_cash", 0.0))
+                raw_val = f.get("available_cash")
+                if raw_val is None:
+                    raw_val = f.get("net")
+            else:
+                raw_val = getattr(f, "available_cash", None)
+            if raw_val is None or isinstance(raw_val, bool):
+                return None
+            try:
+                parsed = float(raw_val)
+                return parsed if _math.isfinite(parsed) else None
+            except (TypeError, ValueError):
+                return None
 
         broker_positions = [_pos_to_dict(p) for p in (broker_positions_raw or [])]
         broker_cash = _funds_cash(broker_funds_raw)
@@ -522,11 +536,15 @@ async def api_reconciliation(broker: Optional[str] = None):
             }
         )
 
+    _internal_cash_raw = internal.get("cash")
+    _internal_cash: Optional[float] = (
+        float(_internal_cash_raw) if _internal_cash_raw is not None else None
+    )
     report = await asyncio.to_thread(
         reconcile_ledger,
         internal_positions=internal["positions"],
         broker_positions=broker_positions,
-        internal_cash=float(internal["cash"]),
+        internal_cash=_internal_cash,
         broker_cash=broker_cash,
         broker_name=broker_account_id,
     )
@@ -556,7 +574,7 @@ async def api_reconciliation(broker: Optional[str] = None):
             status=str(result.get("status", "UNKNOWN")),
             is_reconciled=bool(result.get("is_reconciled", False)),
             broker_cash=float(broker_cash) if broker_cash is not None else None,
-            internal_cash=float(internal["cash"]),
+            internal_cash=_internal_cash,
             cash_diff=float(result.get("cash_diff", 0.0) or 0.0),
             mismatches_count=len(result.get("discrepancies", []) or []),
             broker_snapshot_at=str(snapshot_at),

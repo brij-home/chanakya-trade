@@ -206,6 +206,16 @@ def compute_constituent_lead_lag(
     else:
         bias = "NEUTRAL"
 
+    conc_payload: dict[str, Any] = {"status": "UNAVAILABLE", "concentrated_distortion": False}
+    try:
+        from engine.expiry_distortion_shield import evaluate_heavyweight_concentration
+
+        conc_payload = evaluate_heavyweight_concentration(clean_idx, q_source).to_dict()
+    except Exception as exc_conc:
+        logger.debug(
+            "[FeatureBus] Heavyweight concentration skipped for %s: %s", clean_idx, exc_conc
+        )
+
     return {
         "index": clean_idx,
         "status": "AVAILABLE",
@@ -216,6 +226,7 @@ def compute_constituent_lead_lag(
         "bullish_vwap_weight_pct": round(bull_pct, 1),
         "bearish_vwap_weight_pct": round(bear_pct, 1),
         "lead_bias": bias,
+        "expiry_distortion": conc_payload,
     }
 
 

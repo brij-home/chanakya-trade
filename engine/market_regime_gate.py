@@ -17,10 +17,15 @@ from market.single_flight_cache import BoundedTTLCache
 
 logger = logging.getLogger(__name__)
 
-_VIX_EDGELESS_THRESHOLD: float = 12.5
+from config.quant_policy import (
+    VIX_COMPRESSED_MAX,
+    classify_vix_regime_with_hysteresis,
+)
+
+_VIX_EDGELESS_THRESHOLD: float = VIX_COMPRESSED_MAX
 _AD_LOW: float = 0.85
 _AD_HIGH: float = 1.15
-_LOW_VIX_SPREAD_THRESHOLD: float = 13.0
+_LOW_VIX_SPREAD_THRESHOLD: float = VIX_COMPRESSED_MAX
 
 _CACHE_TTL: float = 60.0
 _cache_lock = threading.Lock()
@@ -191,26 +196,35 @@ def evaluate_market_regime(force_refresh: bool = False) -> RegimeSnapshot:
         vix_status = "UNAVAILABLE"
         vix_condition = False
         prefer_spreads = False
-    elif vix < _VIX_EDGELESS_THRESHOLD:
-        vix_status = "LOW"
-        vix_condition = True
-        prefer_spreads = True
-    elif vix < _LOW_VIX_SPREAD_THRESHOLD:
-        vix_status = "LOW"
-        vix_condition = False
-        prefer_spreads = True
-    elif vix < 15.0:
-        vix_status = "NORMAL"
-        vix_condition = False
-        prefer_spreads = False
-    elif vix < 20.0:
-        vix_status = "ELEVATED"
-        vix_condition = False
-        prefer_spreads = False
     else:
-        vix_status = "HIGH"
-        vix_condition = False
-        prefer_spreads = False
+        _prev_cls: Optional[str] = None
+        if not force_refresh and _cached_result is not None and (now - _cached_at) < 300.0:
+            _prev_map = {
+                "LOW": "LOW_VIX",
+                "NORMAL": "NORMAL_VIX",
+                "ELEVATED": "ELEVATED_VIX",
+                "HIGH": "CRISIS_VIX",
+            }
+            _prev_cls = _prev_map.get(_cached_result.vix_status)
+        _vix_cls, _, _ = classify_vix_regime_with_hysteresis(
+            vix, prev_regime=_prev_cls, hysteresis=0.0 if force_refresh else 0.30
+        )
+        if _vix_cls == "LOW_VIX":
+            vix_status = "LOW"
+            vix_condition = True
+            prefer_spreads = True
+        elif _vix_cls == "NORMAL_VIX":
+            vix_status = "NORMAL"
+            vix_condition = False
+            prefer_spreads = False
+        elif _vix_cls == "ELEVATED_VIX":
+            vix_status = "ELEVATED"
+            vix_condition = False
+            prefer_spreads = False
+        else:
+            vix_status = "HIGH"
+            vix_condition = False
+            prefer_spreads = False
 
     if not ad_available:
         ad_status = "UNAVAILABLE"

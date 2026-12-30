@@ -4,10 +4,12 @@ Single authoritative owner for cross-module thresholds so detectors, gates,
 risk sizing, options pricing, and regime classification share identical definitions.
 
 All regulatory and macro entries carry explicit effective dates and primary sources:
-  - RBI MPC (Dec 2–4, 2026): Repo 6.00%, SDF 5.75%, MSF 6.25%, 91d T-bill ~6.12%,
-    10Y G-Sec ~7.22% (rbi.org.in).
+  - RBI MPC (Dec 2–4, 2026): Repo 6.00%, SDF 5.75%, MSF 6.25%, 91d T-bill ~6.12%
+    (6.11% late Dec 2026), 10Y G-Sec ~7.22% -> ~7.29% on 29 Dec 2026 (rbi.org.in).
   - SEBI CAS Overhaul (Oct 15, 2026; eff. Dec 7, 2026; Phase 2 eff. Feb 8, 2027).
   - BSE Notice 20260930-58 / NSE 134/2026 (SENSEX 20->25 Jan 2027+).
+  - BSE Notices 20261217-21 & 20261217-22 (eff. Jan 1, 2027 cash/options fee update).
+  - FYERS Notice Board (eff. Dec 24, 2026 Prime API brokerage ₹15->₹10).
 """
 
 from __future__ import annotations
@@ -29,6 +31,13 @@ class MacroRateSnapshot:
 
 
 _MACRO_RATE_SCHEDULE: tuple[MacroRateSnapshot, ...] = (
+    MacroRateSnapshot(
+        effective_date=date(2026, 12, 29),
+        repo_rate=0.0600,
+        tbill_91d=0.0611,
+        gsec_10y_pct=7.29,
+        source="RBI 91d T-bill & 10Y G-Sec closing curve, 29 Dec 2026 (rbi.org.in / CCIL)",
+    ),
     MacroRateSnapshot(
         effective_date=date(2026, 12, 4),
         repo_rate=0.0600,
@@ -66,6 +75,61 @@ VIX_COMPRESSED_MAX: float = 12.5
 VIX_NORMAL_MAX: float = 17.5
 VIX_ELEVATED_MAX: float = 24.0
 VIX_SPIKE_PCT_INTRADAY: float = 5.0
+VIX_REGIME_HYSTERESIS: float = 0.30
+
+
+def classify_vix_regime_with_hysteresis(
+    vix: Optional[float],
+    *,
+    prev_regime: Optional[str] = None,
+    hysteresis: float = VIX_REGIME_HYSTERESIS,
+) -> tuple[str, Optional[float], bool]:
+    """Hysteresis-aware India VIX regime classifier built on the canonical policy bands.
+
+    Returns ``(regime, vix_value, is_unavailable)`` where ``regime`` is one of:
+      - ``VIX_UNAVAILABLE`` (missing/non-positive/non-finite VIX — fail closed)
+      - ``LOW_VIX``         (< VIX_COMPRESSED_MAX = 12.5; theta-drag / defined-risk spreads)
+      - ``NORMAL_VIX``      ([12.5, 17.5]; standard directional momentum)
+      - ``ELEVATED_VIX``    ((17.5, 24.0]; wider stops / defined-risk spreads)
+      - ``CRISIS_VIX``      (> 24.0; deep ITM or defined-risk spreads, size haircut)
+
+    When ``prev_regime`` is supplied, a boundary must be crossed by ``hysteresis``
+    points before transitioning, preventing regime flip-flopping on noisy 1m prints.
+    """
+    import math
+
+    if vix is None:
+        return "VIX_UNAVAILABLE", None, True
+    try:
+        val = float(vix)
+    except (TypeError, ValueError):
+        return "VIX_UNAVAILABLE", None, True
+    if not math.isfinite(val) or val <= 0.0:
+        return "VIX_UNAVAILABLE", None, True
+
+    h = max(0.0, float(hysteresis))
+    prev = str(prev_regime or "").upper().strip()
+    if prev == "LOW_VIX":
+        if val < (VIX_COMPRESSED_MAX + h):
+            return "LOW_VIX", val, False
+    elif prev == "NORMAL_VIX":
+        if (VIX_COMPRESSED_MAX - h) <= val <= (VIX_NORMAL_MAX + h):
+            return "NORMAL_VIX", val, False
+    elif prev == "ELEVATED_VIX":
+        if (VIX_NORMAL_MAX - h) < val <= (VIX_ELEVATED_MAX + h):
+            return "ELEVATED_VIX", val, False
+    elif prev == "CRISIS_VIX":
+        if val > (VIX_ELEVATED_MAX - h):
+            return "CRISIS_VIX", val, False
+
+    if val < VIX_COMPRESSED_MAX:
+        return "LOW_VIX", val, False
+    if val <= VIX_NORMAL_MAX:
+        return "NORMAL_VIX", val, False
+    if val <= VIX_ELEVATED_MAX:
+        return "ELEVATED_VIX", val, False
+    return "CRISIS_VIX", val, False
+
 
 ADX_CHOP_MAX: float = 18.0
 ADX_STRONG_TREND_MIN: float = 25.0
@@ -155,6 +219,43 @@ def interpret_oi_pcr(
 # S2_PM_PB_CR SL 0.70x dominated 0.55x and 0.90x across PF (1.584), Sharpe (1.265),
 # DSR-L/LS (0.435/0.447), portfolio DSR-L (0.907), and LightGBM BSS_causal (+0.0091).
 S2_SL_CREDIT_MULT: float = 0.70
+
+# Multi-leg net-credit TCO discipline: block penny-wing condors/flies whose total round-trip
+# brokerage + Apr-2026 STT + tick spread consumes >12.5% of gross credit (credit / TCO < 8x).
+MIN_SPREAD_CREDIT_TO_TCO_RATIO: float = 8.0
+MIN_SPREAD_SHORT_LEG_PREMIUM: float = 5.0
+MIN_SPREAD_LONG_WING_PREMIUM: float = 2.0
+
+
+def get_min_spread_long_wing_premium() -> float:
+    """Return minimum acceptable protective BUY-wing premium (INR) to block dust-wing brokerage drag."""
+    import os
+
+    raw = os.environ.get("GG4_MIN_LONG_WING_PREMIUM", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val >= 0.0:
+                return val
+        except ValueError:
+            pass
+    return MIN_SPREAD_LONG_WING_PREMIUM
+
+
+def get_min_spread_credit_to_tco_ratio() -> float:
+    """Return minimum acceptable net_credit / est_roundtrip_tco ratio for credit spreads."""
+    import os
+
+    raw = os.environ.get("GG4_MIN_CREDIT_TO_TCO_RATIO", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return MIN_SPREAD_CREDIT_TO_TCO_RATIO
+
 
 # ── Orthogonal DTE>=1 GAMMA_BLAST 30m Carry Sleeve (Default-OFF SHADOW Flag) ──
 # Deduplicated 280-expiry check (GG4=356 exact; t=4, w=0.35 cuts DD 10.5% -> 6.49%, PF 1.556,

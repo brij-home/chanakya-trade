@@ -674,7 +674,11 @@ def build_commodity_option_chain_synthetic(
     vol = iv if iv is not None else base_iv_map.get(sym, 0.30)
     lot_size = get_lot_size(sym, expiry_date=expiry_date)
     if lot_size <= 1:
-        lot_size = STANDARD_LOT_SIZES.get(sym, 1)
+        from market.rule_schedule import effective_lot_size
+
+        lot_size = effective_lot_size(
+            sym, expiry_date=expiry_date, default_lot=STANDARD_LOT_SIZES.get(sym, 1)
+        )
 
     if not expiry_date:
         target_exp, calc_dte = get_mcx_prompt_expiry_and_dte(sym)

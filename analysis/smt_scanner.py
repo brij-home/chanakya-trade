@@ -104,13 +104,7 @@ class SMTScanItem:
         return asdict(self)
 
 
-def _safe_float(val: Any, default: float = 0.0) -> float:
-    if val is None:
-        return default
-    try:
-        return float(val)
-    except (ValueError, TypeError):
-        return default
+from config.env_flags import safe_float as _safe_float
 
 
 def _fetch_metrics(

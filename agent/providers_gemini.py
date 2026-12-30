@@ -45,9 +45,8 @@ def discover_available_gemini_models(api_key: str | None = None) -> list[str]:
     Dynamically discover active Gemini models from Google's live Generative Language API.
     Caches results for 6 hours so overhead is negligible.
     Prioritizes active modern flash / fast models:
-      1. gemini-3.8-flash, gemini-3.5-flash-lite, gemini-3.1-flash-lite
-      2. gemini-flash-lite-latest
-      3. Other discovered active flash models
+      1. gemini-3.5-flash-lite, gemini-flash-lite-latest, gemini-3.8-flash
+      2. Other discovered active flash models (gemini-3.1-flash-lite retires 7 May 2027)
     Falls back gracefully to modern defaults if offline or isolated.
     """
     global _cached_gemini_models, _cached_gemini_models_time
@@ -60,7 +59,7 @@ def discover_available_gemini_models(api_key: str | None = None) -> list[str]:
     )
     key = raw_key.split(",")[0].strip() if raw_key else ""
     if not key or _is_placeholder(key):
-        return ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-flash-lite-latest"]
+        return ["gemini-3.5-flash-lite", "gemini-flash-lite-latest", "gemini-3.8-flash"]
 
     try:
         from google import genai
@@ -76,9 +75,9 @@ def discover_available_gemini_models(api_key: str | None = None) -> list[str]:
         if discovered:
             preferred_order = [
                 "gemini-3.5-flash-lite",
-                "gemini-3.1-flash-lite",
                 "gemini-flash-lite-latest",
                 "gemini-3.8-flash",
+                "gemini-3.1-flash-lite",
             ]
             ranked = [p for p in preferred_order if p in discovered]
             for d in discovered:
@@ -95,10 +94,10 @@ def discover_available_gemini_models(api_key: str | None = None) -> list[str]:
         logger.debug(f"[GeminiProvider] Dynamic model discovery failed: {e}; using modern defaults")
 
     fallback = [
-        "gemini-3.8-flash",
         "gemini-3.5-flash-lite",
-        "gemini-3.1-flash-lite",
         "gemini-flash-lite-latest",
+        "gemini-3.8-flash",
+        "gemini-3.1-flash-lite",
     ]
     _cached_gemini_models = fallback
     _cached_gemini_models_time = now
@@ -349,10 +348,10 @@ class GeminiProvider(LLMProvider):
             candidate_models = list(discovered_live_models)
         if not candidate_models:
             candidate_models = [
-                "gemini-3.8-flash",
                 "gemini-3.5-flash-lite",
-                "gemini-3.1-flash-lite",
                 "gemini-flash-lite-latest",
+                "gemini-3.8-flash",
+                "gemini-3.1-flash-lite",
             ]
         active_model = candidate_models[0]
 

@@ -291,6 +291,17 @@ def record_terminal_forward_outcome(
         )
 
     try:
+        from engine.e_process_monitor import get_e_process_monitor
+
+        get_e_process_monitor().record_observation(
+            atype_str,
+            float(realized_r),
+            record_id=f"{aid_str}:{atype_str}" if aid_str else None,
+        )
+    except Exception as exc_ep:
+        logger.debug("[AlertOutcomes] E-process monitor update skipped: %s", exc_ep)
+
+    try:
         from engine.meta_labeler import stage_telemetry_store
 
         metrics_d = getattr(alert, "metrics", None)

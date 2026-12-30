@@ -2,7 +2,7 @@
 engine/supercharge.py
 ──────────────────────
 Institutional Multi-Agent Strategy Optimization Loop ("Supercharge Mode").
-Ported and adapted from FyersDev/fyers-skills for ChanakyaTrade.
+Ported and adapted from FyersTech/fyers-skills for ChanakyaTrade.
 
 Features:
   - 12-seat specialist strategist council covering Risk, Return, Entry, Exit,

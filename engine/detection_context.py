@@ -774,6 +774,10 @@ def register_default_detectors() -> None:
     from engine.detectors.chart_pattern_detector import detect_chart_pattern_setups
     from engine.detectors.initial_balance import detect_initial_balance_setups
     from engine.detectors.institutional_reversal import detect_institutional_reversals
+    from engine.detectors.tournament_winners import (
+        detect_game_theory_trap_fade,
+        detect_vwap_pullback,
+    )
     from engine.detectors.liquidity_inversion import detect_liquidity_inversion
     from engine.detectors.strat_scalper import detect_strat_scalp_setups
     from engine.detectors.trend_day_continuation import detect_trend_day_pullback
@@ -843,6 +847,34 @@ def register_default_detectors() -> None:
                 ltp=ctx.ltp,
                 exchange=ctx.exchange,
                 timeframe=tf,
+            )
+        return None
+
+    def _vwap_pullback_adapter(ctx: DetectionContext):
+        df = ctx.candles_5m if ctx.candles_5m is not None else ctx.candles_15m
+        tf = "5m" if ctx.candles_5m is not None else "15m"
+        if df is not None and len(df) >= 25 and ctx.ltp > 0:
+            return detect_vwap_pullback(
+                symbol=ctx.canonical_symbol,
+                df=df,
+                ltp=ctx.ltp,
+                exchange=ctx.exchange,
+                timeframe=tf,
+                now_dt=ctx.timestamp,
+            )
+        return None
+
+    def _game_theory_trap_fade_adapter(ctx: DetectionContext):
+        df = ctx.candles_5m if ctx.candles_5m is not None else ctx.candles_15m
+        tf = "5m" if ctx.candles_5m is not None else "15m"
+        if df is not None and len(df) >= 16 and ctx.ltp > 0:
+            return detect_game_theory_trap_fade(
+                symbol=ctx.canonical_symbol,
+                df=df,
+                ltp=ctx.ltp,
+                exchange=ctx.exchange,
+                timeframe=tf,
+                now_dt=ctx.timestamp,
             )
         return None
 
@@ -991,6 +1023,18 @@ def register_default_detectors() -> None:
             "3-Phase Institutional Reversal",
             ("EQUITY", "FNO_STOCK", "FNO_INDEX"),
             _institutional_reversal_adapter,
+        ),
+        FunctionalDetectorAdapter(
+            "vwap_pullback",
+            "Causal Session-VWAP Pullback Reclaim",
+            ("FNO_INDEX", "FNO_STOCK"),
+            _vwap_pullback_adapter,
+        ),
+        FunctionalDetectorAdapter(
+            "game_theory_trap_fade",
+            "Causal Game-Theory Trap Fade",
+            ("FNO_INDEX", "FNO_STOCK"),
+            _game_theory_trap_fade_adapter,
         ),
         FunctionalDetectorAdapter(
             "liquidity_inversion",

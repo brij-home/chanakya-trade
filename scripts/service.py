@@ -41,6 +41,7 @@ logger = logging.getLogger("scripts.service")
 IS_WINDOWS = sys.platform == "win32"
 IS_MACOS = sys.platform == "darwin"
 IS_LINUX = sys.platform.startswith("linux")
+_NO_WINDOW = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)) if IS_WINDOWS else 0
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 LOG_DIR = ROOT_DIR / ".logs"
@@ -71,6 +72,7 @@ def get_python_exe() -> str:
                 [candidate, "-c", "import uvicorn, fastapi"],
                 capture_output=True,
                 timeout=5,
+                creationflags=_NO_WINDOW,
             )
             if probe.returncode == 0:
                 return candidate
@@ -119,6 +121,7 @@ def get_pids_for_port(port: int) -> list[int]:
                 shell=True,
                 text=True,
                 stderr=subprocess.DEVNULL,
+                creationflags=_NO_WINDOW,
             )
             target = f":{port}"
             for line in out.splitlines():
@@ -179,6 +182,7 @@ def terminate_pid(pid: int) -> bool:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=False,
+                creationflags=_NO_WINDOW,
             )
             return res.returncode == 0
         else:
@@ -274,6 +278,7 @@ def sync_web_bundle(skip_build: bool = False, force_build: bool = False) -> None
                 check=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                creationflags=_NO_WINDOW,
             )
             print(" [+] Web bundle synchronized to web/static/", flush=True)
         except Exception as e:
@@ -583,7 +588,8 @@ def main() -> None:
                         str(ps1_script),
                         "-Action",
                         "stop",
-                    ]
+                    ],
+                    creationflags=_NO_WINDOW,
                 )
                 sys.exit(0)
         stop_services(args.port, args.vite_port)

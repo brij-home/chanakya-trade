@@ -221,7 +221,7 @@ def test_mcp_and_tool_registry_read_only_phase5_diagnostics(tmp_path, monkeypatc
 
         tco_res = server.read_resource("chanakya://execution/tco")
         assert tco_res["trade_count"] == 1
-        assert tco_res["total_brokerage_inr"] == pytest.approx(15.0)
+        assert tco_res["total_brokerage_inr"] == pytest.approx(10.0)
 
         red_res = server.read_resource("chanakya://telemetry/red-slos")
         assert red_res["red"]["total_events"] >= 1

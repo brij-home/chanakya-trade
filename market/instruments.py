@@ -901,6 +901,35 @@ STANDARD_TICK_SIZES: dict[str, float] = {
     "CURRENCY": 0.0025,
 }
 
+
+def round_to_tick(
+    price: float,
+    tick_size: float = 0.05,
+    *,
+    mode: str = "nearest",
+    min_tick: bool = True,
+) -> float:
+    """Round a price onto the exact exchange tick grid (Decimal-safe, zero sub-tick drift).
+
+    ``mode``: ``"nearest"`` (arrival/mid), ``"up"`` (conservative BUY), or ``"down"`` (conservative SELL).
+    """
+    from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
+
+    t = float(tick_size)
+    if t <= 0:
+        t = 0.05
+    p = float(price)
+    if p <= 0:
+        return t if min_tick else 0.0
+    d_p = Decimal(str(p))
+    d_t = Decimal(str(t))
+    rounding = ROUND_CEILING if mode == "up" else (ROUND_FLOOR if mode == "down" else ROUND_HALF_UP)
+    steps = (d_p / d_t).to_integral_value(rounding=rounding)
+    if min_tick and steps < 1:
+        steps = Decimal(1)
+    return float(steps * d_t)
+
+
 from config.market_universes import (
     CDS_CURRENCY_SYMBOLS,
     CRYPTO_SYMBOLS as _UNIVERSE_CRYPTO_SYMBOLS,
@@ -1480,11 +1509,30 @@ def get_fno_lot_size(symbol: str, expiry_date: Optional[date | str] = None) -> i
 # e.g. BAJAJHLDNG exited after Oct 2026 expiry -> ceased trading from 2026-10-28 per NSE/FAOP/75912;
 # IEX & IREDA exited after Nov 2026 expiry -> ceased trading from 2026-11-25;
 # POLYCAB exclusion was revoked on 2026-11-02 per NSE/FAOP/77218).
-_FNO_EXCLUSIONS_EFFECTIVE: dict[str, date] = {
-    "BAJAJHLDNG": date(2026, 10, 28),
-    "IEX": date(2026, 11, 25),
-    "IREDA": date(2026, 11, 25),
-}
+def _build_fno_exclusions_effective() -> dict[str, date]:
+    """Derive effective-dated F&O exclusions from historical exits + rule_schedule SSOT."""
+    excl: dict[str, date] = {
+        "BAJAJHLDNG": date(2026, 10, 28),
+        "IEX": date(2026, 11, 25),
+        "IREDA": date(2026, 11, 25),
+    }
+    try:
+        from market.rule_schedule import FNO_SCHEDULED_EXCLUSIONS
+
+        for sym, meta in FNO_SCHEDULED_EXCLUSIONS.items():
+            eff_str = str(meta.get("effective_date") or "").strip()
+            if eff_str:
+                excl[str(sym).upper().strip()] = date.fromisoformat(eff_str[:10])
+    except Exception as exc_excl:
+        import logging as _logging
+
+        _logging.getLogger(__name__).debug(
+            "[instruments] Could not merge FNO_SCHEDULED_EXCLUSIONS: %s", exc_excl
+        )
+    return excl
+
+
+_FNO_EXCLUSIONS_EFFECTIVE: dict[str, date] = _build_fno_exclusions_effective()
 
 
 @lru_cache(maxsize=2048)

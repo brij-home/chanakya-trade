@@ -82,7 +82,7 @@ def render_eod_markdown(self: Any) -> str:
         lines.extend(
             [
                 "",
-                "### ⚖️ Execution TCO Ledger (`orders.db` SSOT)",
+                "### ⚖️ Execution TCO Ledger (`oms.db` SSOT)",
                 f"- **GG4 Index Legs (`PAPER`/`LIVE`):** {gg4.get('trade_count', 0)} | Avg Slippage: {gg4.get('avg_slippage_bps', 0.0):.2f} bps | Avg TCO: {gg4.get('avg_total_tco_bps', 0.0):.2f} bps | Total TCO: ₹{gg4.get('total_tco_inr', 0.0):,.2f}",
                 f"- **Legacy / Non-GG4 Legs (`PAPER`/`LIVE`):** {leg.get('trade_count', 0)} | Avg Slippage: {leg.get('avg_slippage_bps', 0.0):.2f} bps | Avg TCO: {leg.get('avg_total_tco_bps', 0.0):.2f} bps | Total TCO: ₹{leg.get('total_tco_inr', 0.0):,.2f}",
             ]

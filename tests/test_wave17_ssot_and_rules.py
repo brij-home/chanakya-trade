@@ -9,7 +9,7 @@ from config.constants import IST, RBI_GSEC_YIELD_10Y_PCT, RISK_FREE_RATE
 
 
 def test_quant_policy_effective_dated_rbi_rates():
-    """Dec 4, 2026 RBI MPC rates (Repo 6.00%, 91d T-bill 6.12%, 10Y G-Sec 7.22%) are SSOT."""
+    """Effective-dated RBI rates preserve Dec 4 baseline and Dec 29, 2026 market curve SSOT."""
     from config.quant_policy import (
         classify_vix_regime,
         compute_spread_mandate_spot_limit,
@@ -22,8 +22,13 @@ def test_quant_policy_effective_dated_rbi_rates():
     assert dec_rates.repo_rate == 0.0600
     assert dec_rates.tbill_91d == 0.0612
     assert dec_rates.gsec_10y_pct == 7.22
-    assert get_risk_free_rate(date(2026, 12, 19)) == RISK_FREE_RATE
-    assert dec_rates.gsec_10y_pct == RBI_GSEC_YIELD_10Y_PCT
+
+    dec29_rates = get_macro_rates(date(2026, 12, 29))
+    assert dec29_rates.repo_rate == 0.0600
+    assert dec29_rates.tbill_91d == 0.0611
+    assert dec29_rates.gsec_10y_pct == 7.29
+    assert get_risk_free_rate(date(2026, 12, 29)) == RISK_FREE_RATE
+    assert dec29_rates.gsec_10y_pct == RBI_GSEC_YIELD_10Y_PCT
 
     prior_rates = get_macro_rates(date(2026, 11, 1))
     assert prior_rates.repo_rate == 0.0550

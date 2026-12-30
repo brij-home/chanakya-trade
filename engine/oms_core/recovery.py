@@ -769,6 +769,7 @@ def escalate_unprotected_live_fill(
             raise RuntimeError("No authenticated live broker for protective exit.")
         if px_ref > 0 and ol_facade()._smart_router_chase_enabled():
             exit_res, _ = ol_facade()._execute_via_marketable_limit_chase(
+                is_emergency_exit=True,
                 broker_obj=live_broker,
                 symbol=symbol,
                 exchange=exchange,

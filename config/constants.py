@@ -67,13 +67,15 @@ TRADING_PLATFORM_DATA_ENV: str = "TRADING_PLATFORM_DATA"
 #: Default data directory name under user home
 DEFAULT_DATA_DIR_NAME: str = ".trading_platform"
 
-# ── F&O Lot Sizes (Official NSE/BSE October 2026 Master — SSOT from market.instruments) ─
+# ── F&O Lot Sizes (Official NSE/BSE Master — Dec 2026 active; Jan 2027+ SENSEX=25 via effective_lot_size) ─
 
 NIFTY_LOT_SIZE: int = 65
 BANKNIFTY_LOT_SIZE: int = 30
 FINNIFTY_LOT_SIZE: int = 60
 MIDCPNIFTY_LOT_SIZE: int = 120
-SENSEX_LOT_SIZE: int = 20
+SENSEX_LOT_SIZE: int = (
+    20  # Dec 2026 expiries = 20; Jan 2027+ expiries = 25 (BSE Notice 20260930-58)
+)
 BANKEX_LOT_SIZE: int = 30
 
 
@@ -160,13 +162,13 @@ INDEX_SCREENER_DESK_DETECTORS: frozenset[str] = INDEX_GG4_DESK_DETECTORS | froze
 #: Default analysis cache TTL in seconds (15 minutes)
 ANALYSIS_CACHE_TTL_SECONDS: int = 900
 
-# ── Interest Rate & Macro Valuation Benchmarks (SSOT — updated Dec 4, 2026 RBI MPC) ────
+# ── Interest Rate & Macro Valuation Benchmarks (SSOT — updated 29 Dec 2026) ────
 
-#: Canonical risk-free rate in decimal form (6.12% 91-day T-bill; RBI Repo 6.00% eff. 2026-12-04)
-RISK_FREE_RATE: float = 0.0612
+#: Canonical risk-free rate in decimal form (6.11% 91-day T-bill late Dec 2026; RBI Repo 6.00% eff. 2026-12-04)
+RISK_FREE_RATE: float = 0.0611
 
-#: Canonical India 10-year G-Sec risk-free benchmark in percent (CAPM / DCF; Dec 2026 ~7.22%)
-RBI_GSEC_YIELD_10Y_PCT: float = 7.22
+#: Canonical India 10-year G-Sec risk-free benchmark in percent (CAPM / DCF; 29 Dec 2026 ~7.29%)
+RBI_GSEC_YIELD_10Y_PCT: float = 7.29
 
 #: Alert dedup/cooldown window in seconds
 ALERT_DEDUP_TTL_SECONDS: int = 90
@@ -357,3 +359,146 @@ def is_bearish_direction(direction: Any, option_type: Any = None) -> bool:
     if str(option_type or "").upper().strip() == OptionSide.PE:
         return True
     return str(direction or "").upper().strip() in BEARISH_DIRECTIONS
+
+
+# ── Manual-Alert Reference Capital, Tariff & RR SSOT (Dec 2026 Audit) ────────
+
+#: Default reference capital for manual-alert sizing across Zerodha/Fyers/etc. (ignores live broker balance).
+DEFAULT_ALERT_REFERENCE_CAPITAL_INR: float = 200_000.0
+
+#: Conservative flat-fee tariff so alert economics remain valid on Zerodha (INR 20) as well as Fyers Prime (INR 10 API eff. 2026-12-24 / INR 15 web).
+DEFAULT_ALERT_BROKER_TARIFF: str = "STANDARD"
+
+#: Maximum roundtrip friction (statutory + brokerage + est. slippage) as fraction of 1R stop risk for naked intraday options.
+MAX_FRICTION_TO_STOP_RATIO: float = 0.12
+
+#: Maximum option-premium stop-loss fraction for intraday entries (empirical Dec 2026: SL >= 18% loses across naked, debit, credit & ratio -> STALK_PULLBACK).
+MAX_NAKED_OPTION_SL_PCT: float = 0.18
+
+#: Canonical minimum reward:risk thresholds by trade horizon & vehicle (single SSOT).
+MIN_RR_BY_HORIZON: dict[str, float] = {
+    "INTRADAY_MIN": 1.5,
+    "INTRADAY_NAKED": 2.0,
+    "INTRADAY_SPREAD": 1.25,
+    "SWING_SPREAD": 1.5,
+    "POSITIONAL_SPREAD": 1.5,
+    "CREDIT_SPREAD": 0.25,
+}
+
+#: Core active brokers enabled by default; remaining 9 legacy adapters stay gated behind env flag.
+ACTIVE_CORE_BROKERS: frozenset[str] = frozenset({"fyers", "flattrade", "mock"})
+
+
+def get_alert_reference_capital_inr() -> float:
+    """Return validated reference capital (INR) for alert sizing (ignores empty/unfunded broker accounts)."""
+    raw = os.environ.get("ALERT_REFERENCE_CAPITAL_INR", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_ALERT_REFERENCE_CAPITAL_INR
+
+
+def get_alert_broker_tariff() -> str:
+    """Return configured alert cost-basis tariff ('STANDARD' | 'PRIME' | 'FLATTRADE')."""
+    raw = os.environ.get("ALERT_BROKER_TARIFF", DEFAULT_ALERT_BROKER_TARIFF).strip().upper()
+    if raw in ("STANDARD", "PRIME", "FLATTRADE"):
+        return raw
+    return DEFAULT_ALERT_BROKER_TARIFF
+
+
+def is_legacy_brokers_enabled() -> bool:
+    """Return True only when owner explicitly opts into non-core legacy broker adapters."""
+    return os.environ.get("CHANAKYA_ENABLE_LEGACY_BROKERS", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+class BarInterval(StrEnum):
+    """Canonical OHLCV bar interval keys used across warehouses, replay, and history."""
+
+    S5 = "5s"
+    S10 = "10s"
+    S15 = "15s"
+    S30 = "30s"
+    S45 = "45s"
+    M1 = "1m"
+    M2 = "2m"
+    M3 = "3m"
+    M5 = "5m"
+    M10 = "10m"
+    M15 = "15m"
+    M20 = "20m"
+    M30 = "30m"
+    M60 = "60m"
+    DAY = "day"
+    WEEK = "week"
+
+
+EXCHANGE_TOKENS: frozenset[str] = frozenset(
+    {"nse", "bse", "nfo", "bfo", "mcx", "cds", "nse_cm", "nse_fo", "bse_fo"}
+)
+
+_BAR_INTERVAL_ALIASES: dict[str, str] = {
+    "minute": BarInterval.M1.value,
+    "1minute": BarInterval.M1.value,
+    "1m": BarInterval.M1.value,
+    "m": BarInterval.M1.value,
+    "2minute": BarInterval.M2.value,
+    "2m": BarInterval.M2.value,
+    "3minute": BarInterval.M3.value,
+    "3m": BarInterval.M3.value,
+    "5minute": BarInterval.M5.value,
+    "5m": BarInterval.M5.value,
+    "5": BarInterval.M5.value,
+    "10minute": BarInterval.M10.value,
+    "10m": BarInterval.M10.value,
+    "15minute": BarInterval.M15.value,
+    "15m": BarInterval.M15.value,
+    "20minute": BarInterval.M20.value,
+    "20m": BarInterval.M20.value,
+    "30minute": BarInterval.M30.value,
+    "30m": BarInterval.M30.value,
+    "60minute": BarInterval.M60.value,
+    "60m": BarInterval.M60.value,
+    "1h": BarInterval.M60.value,
+    "day": BarInterval.DAY.value,
+    "1d": BarInterval.DAY.value,
+    "d": BarInterval.DAY.value,
+    "week": BarInterval.WEEK.value,
+    "1w": BarInterval.WEEK.value,
+    "w": BarInterval.WEEK.value,
+    "5s": BarInterval.S5.value,
+    "5second": BarInterval.S5.value,
+    "5seconds": BarInterval.S5.value,
+    "10s": BarInterval.S10.value,
+    "10second": BarInterval.S10.value,
+    "10seconds": BarInterval.S10.value,
+    "15s": BarInterval.S15.value,
+    "15second": BarInterval.S15.value,
+    "15seconds": BarInterval.S15.value,
+    "30s": BarInterval.S30.value,
+    "30second": BarInterval.S30.value,
+    "30seconds": BarInterval.S30.value,
+    "45s": BarInterval.S45.value,
+    "45second": BarInterval.S45.value,
+    "45seconds": BarInterval.S45.value,
+}
+
+
+def normalize_bar_interval(interval: str) -> str:
+    """Normalize bar interval aliases to canonical BarInterval keys; reject exchange tokens."""
+    raw = str(interval or "").strip().lower()
+    if not raw or raw in EXCHANGE_TOKENS:
+        raise ValueError(
+            f"Invalid bar interval '{interval}' (exchange name or empty value rejected)"
+        )
+    if raw in _BAR_INTERVAL_ALIASES:
+        return _BAR_INTERVAL_ALIASES[raw]
+    return raw.replace("minute", "m")

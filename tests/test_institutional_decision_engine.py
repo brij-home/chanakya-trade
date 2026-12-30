@@ -14,7 +14,8 @@ class TestMarketRegimeGate:
         monkeypatch.setattr(gate, "_fetch_ad_ratio", lambda: 1.4)
         snap = gate.evaluate_market_regime(force_refresh=True)
         assert not snap.is_edgeless
-        assert snap.vix_status == "ELEVATED"
+        # Under unified config.quant_policy SSOT (VIX_NORMAL_MAX = 17.5), VIX 16.0 is NORMAL.
+        assert snap.vix_status == "NORMAL"
         assert snap.banner == ""
 
     def test_edgeless_both_met(self, monkeypatch):
@@ -46,7 +47,9 @@ class TestMarketRegimeGate:
         monkeypatch.setattr(gate, "_fetch_ad_ratio", lambda: 0.9)
         snap = gate.evaluate_market_regime(force_refresh=True)
         assert not snap.is_edgeless
-        assert snap.prefer_spreads
+        # Under unified config.quant_policy SSOT (VIX_COMPRESSED_MAX = 12.5), VIX 12.8 is NORMAL.
+        assert snap.vix_status == "NORMAL"
+        assert not snap.prefer_spreads
 
     def test_unavailable_not_edgeless(self, monkeypatch):
         import engine.market_regime_gate as gate

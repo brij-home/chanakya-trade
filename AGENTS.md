@@ -1,4 +1,4 @@
-> **Current baseline (25 Nov 2026; updated 2 Dec 2026):** Read [`docs/SAFETY_CONTRACTS.md`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/docs/SAFETY_CONTRACTS.md) and [`docs/FNO_DESK_ROADMAP.md`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/docs/FNO_DESK_ROADMAP.md) before changes. Live order placement requires owner-controlled `LIVE_EXECUTION_QUALIFIED=1`. All tools/agents must preserve [`tests/test_verified_market_safety.py`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/tests/test_verified_market_safety.py) and [`tests/test_system_invariants_guard.py`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/tests/test_system_invariants_guard.py). Market-rule updates require a primary source and effective date.
+> **Current baseline (25 Nov 2026; updated 29 Dec 2026):** Read [`docs/SAFETY_CONTRACTS.md`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/docs/SAFETY_CONTRACTS.md) and [`docs/FNO_DESK_ROADMAP.md`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/docs/FNO_DESK_ROADMAP.md) before changes. Live order placement requires owner-controlled `LIVE_EXECUTION_QUALIFIED=1`. All tools/agents must preserve [`tests/test_verified_market_safety.py`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/tests/test_verified_market_safety.py) and [`tests/test_system_invariants_guard.py`](file:///c:/Users/brije/.gemini/antigravity/scratch/chanakya-trade/tests/test_system_invariants_guard.py). Market-rule updates require a primary source and effective date.
 
 # AGENTS.md — ChanakyaTrade Agent Guidelines
 
@@ -42,7 +42,7 @@
 
 ### C. Market Rules, Lot Sizes & Quant Integrity
 7. **Effective-Dated Market Hours (`market/rule_schedule.py`)**: Never hardcode `15:30`/`15:15` cutoffs. Use `derivative_close`, `cash_continuous_close`, `is_cas_window`, `closing_vwap_window`, `intraday_entry_cutoff`, `intraday_squareoff_cutoff` (Dec 7, 2026 CAS `15:30–15:40 IST`, non-expiring derivatives `15:45 IST`, expiring index `15:30 IST`, expiry VWAP `15:00–15:30`; MCX `23:30`/`23:55 IST`). Freeze cash context as `CAS_FROZEN` during CAS windows.
-8. **SEBI Weekly Expiry & Canonical Lots (`market/instruments.py`)**: Only `NIFTY` (Tuesday) and `SENSEX` (Thursday) have weekly options; `BANKNIFTY`, `FINNIFTY`, `MIDCPNIFTY`, `BANKEX`, and single stocks are strictly monthly. Active lots via `STANDARD_LOT_SIZES` / `get_fno_lot_size(symbol, expiry_date=...)`: `NIFTY=65`, `BANKNIFTY=30`, `FINNIFTY=60`, `MIDCPNIFTY=120`, `SENSEX=20` (Nov/Dec 2026 expiries) / `25` (all Jan 2027+ expiries, BSE `20260930-58`), `BANKEX=30`. Charges via `engine/charges.py` (Apr 2026 STT: `0.05%` Fut sell, `0.15%` Opt sell/exercise).
+8. **SEBI Weekly Expiry & Canonical Lots (`market/instruments.py`)**: Only `NIFTY` (Tuesday) and `SENSEX` (Thursday) have weekly options; `BANKNIFTY`, `FINNIFTY`, `MIDCPNIFTY`, `BANKEX`, and single stocks are strictly monthly. Active lots via `STANDARD_LOT_SIZES` / `get_fno_lot_size(symbol, expiry_date=...)`: `NIFTY=65`, `BANKNIFTY=30`, `FINNIFTY=60`, `MIDCPNIFTY=120`, `SENSEX=20` (Dec 2026 expiries) / `25` (all Jan 2027+ expiries, BSE `20260930-58`), `BANKEX=30`. Charges via `engine/charges.py` (Apr 2026 STT: `0.05%` Fut sell, `0.15%` Opt sell/exercise; BSE `20261217-21/22` eff. 1 Jan 2027: cash `₹300/Cr`, options `₹3,550/Cr`; FYERS Prime API `₹10/order` eff. 24 Dec 2026). Holidays: `NSE/CMTR/78111` & `MCX/TRD/719/2026`. F&O exclusions/additions tracked in `market/rule_schedule.py` (`INOXWIND` Dec 30, 2026; `GODFRYPHLP` + 7 new stocks Jan 27, 2027).
 9. **Actionable Blueprints & Risk Calibration**: Require `Entry`, structural `SL`, `T1 (+2R)`, `T2 (+4R)`, `Runner (+6R+)`, `R:R >= 1:3.0`, and immutable `no_chase_boundary`. Use `engine/dynamic_risk.py` + `engine/position_sizer.py` (50% expiry-week stock F&O discount, timeframe-agnostic ATR bounds, Taylor-expansion option SL, defined-risk spread when Spot SL >55 Nifty / >125 BankNifty pts or >28% option risk). Enforce tri-directional Bull/Bear/Neutral symmetry and `NO_TRADE`/`HOLD`/`BLOCKED` honesty.
 10. **Quant Metrics, Microstructure & Freshness**: Never use raw daily RVOL before 14:00 IST; distinguish `tod_rvol`, `bar_rvol`, `hybrid_rvol`, and option contract turnover (`>= ₹2 Cr` stocks / `>= ₹10 Cr` index, `Vol/OI >= 1.0x`). Enforce causal VPIN (`>= 0.70` toxic veto/demote), 50-depth `multi_layer_obi`, CVD absorption, VWAP directional boundary (`0.08%–0.35%` retreat), 85% ADR exhaustion, Wide CPR (`>= 0.40%`), 4-pt `trap_invalidator.py`, 25-delta IV skew/VRP, `intermarket_transmission.py`, and `EpisodicTradeMemoryStore`. Enforce bar freshness (`<= 1.5×` interval / `90s`, `<= 60s` VWAP TTL, `15m` detector gate → `DATA_FEED_STALE`).
 11. **Detector Circuit Breaker (`engine/detector_circuit_breaker.py`)**: `HALTED` suppresses alerts; `PROBATION` (`0.75×`) MUST survive downstream AI scrutiny. Forward-path calibration accepts terminal quoted observations with immutable entry/stop anchors only; positive edge/Kelly requires reconciled broker fills.
@@ -61,7 +61,7 @@
 
 - **4-Stage Pre-LLM Filter**: Lockout Gate → TTL Dedup Cache → Deterministic Quant Gate → Pool Circuit Breaker. Never call LLMs on raw ticks.
 - **Groq Defaults (`agent/core.py`)**: `qwen/qwen3.8-27b` (Fast-LLM, tool-calling), `openai/gpt-oss-120b` (Deep-LLM, pure text `<= 1.5k` tokens, zero tools), `openai/gpt-oss-20b` (fallback). Never reference deprecated `qwen/qwen3.6-27b`, `groq/compound-mini`, or `llama-3.3-70b-versatile`.
-- **Other Providers**: Gemini (`gemini-3.8-flash`, `gemini-3.5-flash-lite` using `thinking_level`), Anthropic (`claude-sonnet-5-5`, `claude-haiku-5-5`), OpenAI (`gpt-6-luna` replacing `gpt-4o` ahead of 14 Jan 2027 shutdown), NVIDIA NIM, OpenRouter. Wrap futures in **18.0s timeouts** with deterministic quant fallbacks.
+- **Other Providers**: Gemini (`gemini-3.8-flash` promo ends 31 Dec 2026, `gemini-3.5-flash-lite` using `thinking_level`; `gemini-3.1-flash-lite` retires 7 May 2027), Anthropic (`claude-sonnet-5-5`, `claude-haiku-5-5`; `claude-opus-4-5` retires 22 Jan 2027), OpenAI (`gpt-6-luna` replacing `gpt-4o` ahead of 14 Jan 2027 shutdown), NVIDIA NIM, OpenRouter. Wrap futures in **18.0s timeouts** with deterministic quant fallbacks.
 - **Token Budgets & Prompt Caching**: `alert_scrutiny=500`, `quick_scan=500`, `persona_agent=650`, debate rounds `550–650`, consensus `850`, synthesis `1200`. Keep static instructions/schemas first and dynamic timestamps/state at the tail to preserve prefix caching.
 
 ---
@@ -73,12 +73,12 @@
 powershell -ExecutionPolicy Bypass -File scripts\service.ps1 -Action restart
 powershell -ExecutionPolicy Bypass -File scripts\service.ps1 -Action status
 
-# Targeted verification during active iteration (skip full validate_all.py on minor edits)
-python -m pytest tests/test_verified_market_safety.py tests/test_system_invariants_guard.py -q
+# Targeted verification during active iteration (use .venv for duckdb/polars/ruff; skip full validate_all.py on minor edits)
+.venv\Scripts\python.exe -m pytest tests/test_verified_market_safety.py tests/test_system_invariants_guard.py -q
 npm.cmd --prefix macos-app test -- --run
 
 # Pre-push / explicit full gate only
-python scripts/validate_all.py --fast
+.venv\Scripts\python.exe scripts/validate_all.py --fast
 ```
 
 ---

@@ -54,10 +54,10 @@ Used for parallel Round-1 debate, alert scrutiny (`thinking_level="minimal"`, `c
 | :--- | :--- | :--- |
 | **Groq** | `qwen/qwen3.8-27b` (tool-calling) | **Primary fast choice** — ~389ms latency, supports function calling |
 | **Groq** | `openai/gpt-oss-20b`, `openai/gpt-oss-120b` | Fast fallback (pure text, no tools) |
-| **Gemini** | `gemini-3.8-flash`, `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite` | Uses `thinking_level`; re-benchmark ahead of 1 Jan 2027 promo end (2x step-up) |
+| **Gemini** | `gemini-3.8-flash`, `gemini-3.5-flash-lite` | Uses `thinking_level`; 3.8 Flash promo ends 31 Dec 2026 (2x step-up on 1 Jan 2027); `gemini-3.1-flash-lite` retires 7 May 2027 |
 | **NVIDIA NIM** | `nvidia/nemotron-3.5-lightning-30b-a3b`, `nvidia/nemotron-3.5-bolt-e4b` | Distinct family for heterogeneous Red-Team critique |
 
-> **Deprecated / Shutting Down**: Never use `llama-3.3-70b-versatile`, `qwen/qwen3.6-27b`, `groq/compound-mini`, `claude-sonnet-4-7`, or **`gpt-4o` (OpenAI shutdown 14 Jan 2027)**.
+> **Deprecated / Shutting Down**: Never use `llama-3.3-70b-versatile`, `qwen/qwen3.6-27b`, `groq/compound-mini`, `claude-sonnet-4-5`, `claude-sonnet-4-7`, `claude-opus-4-5` (retires 22 Jan 2027), `gpt-5`/`o3` (shut down 11 Dec 2026), `tts-1`/`gpt-4o-mini-tts` (6 Jan 2027), **`gpt-4o`/`gpt-4.1` (14 Jan 2027)**, `gemini-4-argon` (auto-routes to `gemini-4-carbon` since 15 Dec 2026), or `gemini-3.1-flash-lite` (retires 7 May 2027).
 
 ### Deep Reasoning Layer (`AI_DEEP_PROVIDER`, `AI_DEEP_MODEL`)
 

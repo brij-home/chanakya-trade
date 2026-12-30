@@ -963,6 +963,8 @@ def execute_marketable_limit_chase(
     segment: Optional[str] = None,
     reference_price: Optional[float] = None,
     ref_dt: Optional[datetime] = None,
+    passive_first: bool = False,
+    ofi_abort_fn: Optional[Callable[[], bool]] = None,
 ) -> LimitChaseResult:
     """
     Bounded marketable-limit / limit-chase execution guarding against exchange MPP slippage.
@@ -993,13 +995,29 @@ def execute_marketable_limit_chase(
 
     slip_frac = max(0.0, float(max_slippage_bps)) / 10_000.0
     band_ref = float(reference_price or ltp)
+    has_two_sided = bool(
+        bid_price and ask_price and float(bid_price) > 0 and float(ask_price) > float(bid_price)
+    )
     if norm_side == "BUY":
-        anchor = float(ask_price) if ask_price and ask_price > 0 else float(ltp)
-        init_px = _round_px(min(anchor, float(ltp) + eff_tick))
+        if passive_first and has_two_sided:
+            # Capture half-spread by resting passively inside touch (mid-peg capped below ask)
+            mid_px = 0.5 * (float(bid_price) + float(ask_price))
+            init_px = _round_px(
+                min(float(ask_price) - eff_tick, max(float(bid_price) + eff_tick, mid_px))
+            )
+        else:
+            anchor = float(ask_price) if ask_price and ask_price > 0 else float(ltp)
+            init_px = _round_px(min(anchor, float(ltp) + eff_tick))
         mpp_cap = _round_px(max(init_px, float(ltp) * (1.0 + slip_frac)))
     else:
-        anchor = float(bid_price) if bid_price and bid_price > 0 else float(ltp)
-        init_px = _round_px(max(anchor, float(ltp) - eff_tick))
+        if passive_first and has_two_sided:
+            mid_px = 0.5 * (float(bid_price) + float(ask_price))
+            init_px = _round_px(
+                max(float(bid_price) + eff_tick, min(float(ask_price) - eff_tick, mid_px))
+            )
+        else:
+            anchor = float(bid_price) if bid_price and bid_price > 0 else float(ltp)
+            init_px = _round_px(max(anchor, float(ltp) - eff_tick))
         mpp_cap = _round_px(min(init_px, max(eff_tick, float(ltp) * (1.0 - slip_frac))))
 
     # Enforce fixed +/-3% CAS price band (zero dynamic flexing) on Stock Futures 15:30-15:45 IST
@@ -1121,6 +1139,33 @@ def execute_marketable_limit_chase(
                         norm_side, arrival_px, eff_fill_px
                     ),
                 )
+
+        if ofi_abort_fn is not None:
+            try:
+                if bool(ofi_abort_fn()):
+                    if cancel_fn and oid:
+                        cancel_fn(oid)
+                    return LimitChaseResult(
+                        symbol=symbol,
+                        side=norm_side,
+                        requested_qty=qty_req,
+                        filled_qty=filled_qty,
+                        avg_fill_price=avg_fill_px,
+                        initial_limit_price=init_px,
+                        final_limit_price=curr_px,
+                        mpp_cap_price=mpp_cap,
+                        steps_used=steps_used,
+                        status="PARTIAL_ABORTED" if filled_qty > 0 else "ABORTED",
+                        order_ids=order_ids,
+                        reason="Cancelled resting limit order on adverse OFI/toxicity shift.",
+                        arrival_price=arrival_px,
+                        implementation_shortfall_bps=_compute_is_bps(
+                            norm_side, arrival_px, avg_fill_px or curr_px
+                        ),
+                        cas_band_clamped=cas_clamped,
+                    )
+            except Exception as exc_ofi:
+                logger.debug("[SOR] ofi_abort_fn check skipped for %s: %s", symbol, exc_ofi)
 
         delta = max(1, int(step_ticks)) * eff_tick
         next_px = (

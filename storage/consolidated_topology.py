@@ -70,13 +70,32 @@ def get_target_db_path(store_key: str) -> Path:
     return app_data_path(spec.filename)
 
 
+def resolve_consolidated_mode_readonly() -> tuple[bool, str]:
+    """Detect active consolidated DB topology even when invoked outside dotenv boot."""
+    if os.environ.get("CHANAKYA_USE_CONSOLIDATED_DBS", "").strip() == "1":
+        return True, "env"
+    if os.environ.get("CHANAKYA_TESTING") != "1" and app_data_path("oms.db").exists():
+        for env_p in (Path(__file__).resolve().parent.parent / ".env", app_data_path(".env")):
+            if not env_p.exists():
+                continue
+            try:
+                for raw_ln in env_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    ln = raw_ln.strip().lstrip("\ufeff")
+                    if ln.startswith("CHANAKYA_USE_CONSOLIDATED_DBS="):
+                        if ln.split("=", 1)[1].strip() == "1":
+                            return True, f"dotenv:{env_p.name}"
+            except OSError:
+                continue
+    return False, "legacy"
+
+
 def resolve_store_path(store_key: str, legacy_filename: str) -> Path:
     """Resolve DB path: legacy file by default, consolidated 4-DB store when opted in.
 
-    Requires ``CHANAKYA_USE_CONSOLIDATED_DBS=1`` AND a pre-built consolidated target file
-    (use ``scripts/consolidate_dbs.py --execute && --verify`` first).
+    Requires ``CHANAKYA_USE_CONSOLIDATED_DBS=1`` (in env, or active ``.env`` outside tests)
+    AND a pre-built consolidated target file (``scripts/consolidate_dbs.py --execute && --verify``).
     """
-    use_cons = os.environ.get("CHANAKYA_USE_CONSOLIDATED_DBS", "").strip() == "1"
+    use_cons, _ = resolve_consolidated_mode_readonly()
     if use_cons and store_key in CONSOLIDATED_STORES:
         target = get_target_db_path(store_key)
         if target.exists():

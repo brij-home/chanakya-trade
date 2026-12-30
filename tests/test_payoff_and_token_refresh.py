@@ -119,8 +119,9 @@ async def test_options_surface_api_endpoint():
     assert res["data"]["atm_iv_30d"] is None
 
 
-def test_data_sync_scheduler_broker_token_refresh():
+def test_data_sync_scheduler_broker_token_refresh(tmp_path, monkeypatch):
     """Verify DataSyncScheduler.sync_broker_tokens runs without crashing and tracks session date."""
+    monkeypatch.setenv("TRADING_PLATFORM_DATA", str(tmp_path / "tok_refresh"))
     scheduler = DataSyncScheduler()
     status_before = scheduler.get_sync_status()
     assert "last_token_refresh_date" in status_before

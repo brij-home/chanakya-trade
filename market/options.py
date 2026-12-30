@@ -59,11 +59,9 @@ def _clone_options_chain(chain: list[OptionsContract]) -> list[OptionsContract]:
 
 
 def _is_test_runner() -> bool:
-    return (
-        os.environ.get("CHANAKYA_TESTING") == "1"
-        or os.environ.get("DEPLOY_MODE") == "test"
-        or ("PYTEST_CURRENT_TEST" in os.environ)
-    )
+    from config.env_flags import is_testing_env
+
+    return is_testing_env()
 
 
 _SNAPSHOT_CACHE: dict[
@@ -224,7 +222,7 @@ def _archive_live_chain_snapshot(
             timestamp_ms=int(now_ts * 1000),
         )
     except Exception as e_arch:
-        logger.debug(f"[market.options] Chain snapshot archive note for {clean_sym}: {e_arch}")
+        logger.warning(f"[market.options] Chain snapshot archive failed for {clean_sym}: {e_arch}")
 
 
 def _schedule_chain_snapshot_archive(
@@ -241,6 +239,17 @@ def _schedule_chain_snapshot_archive(
         _archive_live_chain_snapshot(
             clean_sym, chain, provider=provider, min_interval_sec=min_interval_sec
         )
+        return
+    # Skip redundant off-market evening writes (e.g., 21:16 IST) after derivative close
+    from market.instruments import COMMODITY_SYMBOLS
+    from market.session_guards import is_exchange_open_cached
+
+    exch_chk = (
+        "MCX"
+        if clean_sym in COMMODITY_SYMBOLS
+        else ("BFO" if clean_sym in ("SENSEX", "BANKEX") else "NFO")
+    )
+    if not is_exchange_open_cached(exch_chk):
         return
     now_ts = time.time()
     with _CHAIN_ARCHIVE_LOCK:
@@ -909,6 +918,56 @@ def _canonicalize_secondary_chain(chain: list[OptionsContract], underlying: str)
         )
 
 
+def _has_fresh_ws_chain_coverage(
+    chain: list[OptionsContract],
+    *,
+    max_age_sec: float = 15.0,
+    min_ratio: float = 0.60,
+) -> bool:
+    """Return True when live DataSocket STREAM ticks already cover >=min_ratio of active strikes."""
+    if not chain:
+        return False
+    try:
+        from datetime import datetime as _dt
+        from config.constants import IST as _IST
+        from market.quotes import get_quote
+
+        syms = [
+            str(getattr(c, "symbol", "") or "").strip() for c in chain if getattr(c, "symbol", "")
+        ]
+        if not syms:
+            return False
+        q_map = get_quote(syms, ws_only=True, auto_subscribe=False) or {}
+        if not q_map:
+            return False
+        now_dt = _dt.now(_IST)
+        fresh = 0
+        for s in syms:
+            bare = s.split(":", 1)[1] if ":" in s else s
+            q = (
+                q_map.get(s)
+                or q_map.get(bare)
+                or q_map.get(f"NFO:{bare}")
+                or q_map.get(f"BFO:{bare}")
+            )
+            if q is None:
+                continue
+            lp = float(getattr(q, "last_price", 0.0) or 0.0)
+            src = str(getattr(q, "source", "") or "").upper()
+            rec_raw = str(getattr(q, "received_at", "") or "").strip()
+            if lp <= 0 or src != "STREAM" or not rec_raw:
+                continue
+            rec_dt = _dt.fromisoformat(rec_raw.replace("Z", "+00:00"))
+            if rec_dt.tzinfo is None:
+                rec_dt = rec_dt.replace(tzinfo=_IST)
+            if -0.5 <= (now_dt - rec_dt).total_seconds() <= max_age_sec:
+                fresh += 1
+        return (fresh / len(syms)) >= min_ratio
+    except Exception as exc_ws:
+        logger.debug(f"[market.options] WS chain coverage check skipped: {exc_ws}")
+        return False
+
+
 def _should_defer_bg_swr_refresh(clean_sym: str) -> bool:
     """
     Skip redundant _bg_refresh_chain submissions when Fyers data bucket is RED
@@ -998,7 +1057,16 @@ def get_options_chain(
                 )
                 age_sec = now - cached_at
                 hit_age_sec = age_sec
-                if age_sec < ttl:
+                eff_ttl = ttl
+                if (
+                    cached_chain
+                    and age_sec >= ttl
+                    and age_sec < min(ttl * 2.0, 180.0)
+                    and not _is_test_runner()
+                    and _has_fresh_ws_chain_coverage(cached_chain)
+                ):
+                    eff_ttl = min(ttl * 2.0, 180.0)
+                if age_sec < eff_ttl:
                     _CHAIN_CACHE.move_to_end(cache_key)
                     _CHAIN_CACHE_ADAPTER.record_hit()
                     hit_chain = _clone_options_chain(cached_chain)

@@ -180,6 +180,7 @@ def compute_allowed_actions(
     dte: int | None = None,  # Days to expiry for derivative contracts
     direction: Literal["BULLISH", "BEARISH", "BOTH"] = "BULLISH",
     advisory_mode: bool = False,
+    setup_tier: str | None = None,
 ) -> AllowedAction:
     """
     Compute what actions are allowed for this symbol before LLM sees it.
@@ -224,7 +225,9 @@ def compute_allowed_actions(
         os.environ.get("RISK_GATE_ADVISORY_MODE", "0").lower() in ("1", "true")
     )
     if is_advisory_active:
-        preflight = rl.evaluate_preflight(sym, "BUY", 1, 0.0, allow_override=True)
+        preflight = rl.evaluate_preflight(
+            sym, "BUY", 1, 0.0, allow_override=True, setup_tier=setup_tier
+        )
         if preflight.flags:
             flags.extend(preflight.flags)
             warnings.extend(preflight.disclaimers)

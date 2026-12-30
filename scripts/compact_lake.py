@@ -222,6 +222,43 @@ def compact_lake_recursive(
     }
 
 
+def reap_stale_warehouse_locks(
+    warehouse_root: Path | None = None,
+    *,
+    min_age_seconds: int = 600,
+    execute: bool = False,
+) -> dict[str, object]:
+    """Remove stale 0-byte ``*.lock`` sidecars left under ``warehouse/`` (never touches active locks)."""
+    import time
+
+    root = warehouse_root if warehouse_root is not None else (app_data_dir() / "warehouse")
+    if not root.exists():
+        return {"ok": False, "reason": f"Warehouse root not found: {root}"}
+    cutoff = time.time() - max(60, int(min_age_seconds))
+    candidates = [
+        p
+        for p in root.rglob("*.lock")
+        if p.is_file() and p.stat().st_size == 0 and p.stat().st_mtime < cutoff
+    ]
+    removed = 0
+    errors = 0
+    if execute:
+        for p in candidates:
+            try:
+                p.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                errors += 1
+    return {
+        "ok": errors == 0,
+        "execute": execute,
+        "warehouse_root": str(root),
+        "stale_locks_found": len(candidates),
+        "locks_removed": removed,
+        "errors": errors,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="ChanakyaTrade SQLite vacuum & Parquet lake compactor"
@@ -230,12 +267,15 @@ def main() -> None:
     parser.add_argument("--vacuum-market-db", action="store_true")
     parser.add_argument("--compact-dir", type=Path, default=None)
     parser.add_argument("--compact-all", action="store_true")
+    parser.add_argument("--reap-locks", action="store_true")
     parser.add_argument("--min-files", type=int, default=2)
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--execute", action="store_true")
     args = parser.parse_args()
     if args.vacuum_market_db:
         print(json.dumps(vacuum_market_data_db(), indent=2))
+    elif args.reap_locks:
+        print(json.dumps(reap_stale_warehouse_locks(execute=args.execute), indent=2))
     elif args.compact_all:
         print(
             json.dumps(

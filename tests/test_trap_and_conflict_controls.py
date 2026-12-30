@@ -343,7 +343,7 @@ def test_in_flight_directional_lockout_blocks_opposing_alert(monkeypatch):
         target_level=140.0,
         is_live=True,
         environment="LIVE",
-        confidence=85,
+        confidence=90,
         metrics={"nifty_change_pct": 0.0, "volume": 5000, "oi": 25000},
     )
     res_ce = engine.record_alert(active_ce)
@@ -370,7 +370,7 @@ def test_in_flight_directional_lockout_blocks_opposing_alert(monkeypatch):
         target_level=120.0,
         is_live=True,
         environment="LIVE",
-        confidence=85,
+        confidence=90,
         metrics={"nifty_change_pct": 0.0, "volume": 5000, "oi": 25000},
     )
     res_pe = engine.record_alert(incoming_pe)
@@ -418,7 +418,7 @@ def test_directional_quarantine_blocks_rapid_flip_flop(monkeypatch):
         target_level=220.0,
         is_live=True,
         environment="LIVE",
-        confidence=85,
+        confidence=90,
         metrics={"nifty_change_pct": 0.0, "volume": 5000, "oi": 25000},
     )
     res = engine.record_alert(bull_alert)
@@ -450,7 +450,7 @@ def test_directional_quarantine_blocks_rapid_flip_flop(monkeypatch):
         target_level=210.0,
         is_live=True,
         environment="LIVE",
-        confidence=85,
+        confidence=90,
         metrics={"nifty_change_pct": 0.0, "volume": 5000, "oi": 25000},
     )
     # Monkeypatch time to simulate 5 minutes later
@@ -499,7 +499,7 @@ def test_tier1_sanity_at_step_00e_protects_existing_trades():
         target_level=110.0,
         is_live=True,
         environment="LIVE",
-        confidence=85,
+        confidence=90,
         metrics={"nifty_change_pct": 0.0, "volume": 5000, "oi": 25000},
     )
     res = engine.record_alert(radar_ce)
@@ -526,7 +526,7 @@ def test_tier1_sanity_at_step_00e_protects_existing_trades():
         target_level=130.0,
         is_live=True,
         environment="LIVE",
-        confidence=85,
+        confidence=90,
         metrics={
             "nifty_change_pct": 0.10,
             "vwap": 23900.0,
@@ -621,7 +621,7 @@ def test_active_opposing_direction_conflict_gate_blocks_simultaneous_opposite_al
         target_level=183.0,
         is_live=True,
         environment="LIVE",
-        confidence=85,
+        confidence=90,
         metrics={
             "hbcm": {
                 "confluence_pass": True,
@@ -654,7 +654,7 @@ def test_active_opposing_direction_conflict_gate_blocks_simultaneous_opposite_al
         target_level=200.0,
         is_live=True,
         environment="LIVE",
-        confidence=85,
+        confidence=90,
         metrics={
             "hbcm": {
                 "confluence_pass": True,
@@ -1015,7 +1015,14 @@ def test_hbcm_and_feature_bus_cover_midcpnifty():
     assert res_bull.total_heavyweights == 10
     assert res_bull.confluence_pass is False
 
-    lead = compute_constituent_lead_lag("MIDCPNIFTY", quotes_map=mock_quotes)
+    from datetime import datetime
+    from config.constants import IST
+
+    lead = compute_constituent_lead_lag(
+        "MIDCPNIFTY",
+        quotes_map=mock_quotes,
+        as_of_dt=datetime(2026, 12, 30, 12, 0, 0, tzinfo=IST),
+    )
     assert lead["status"] == "AVAILABLE"
     assert lead["lead_bias"] == "BEARISH_LEAD"
 
@@ -1150,9 +1157,11 @@ def test_midcpnifty_and_monthly_stock_option_intraday_calibration():
     1. MIDCPNIFTY 34-DTE ₹385 option MUST NOT get swing-sized 58-pt SL / +116-pt T1.
     2. Monthly stock options >= ₹150 MUST NOT get flat -22% SL / +44% T1 intraday targets.
     """
+    from datetime import date, timedelta
     from engine.trade_plan import calculate_trade_plan, calculate_option_execution_plan
     from engine.option_resolver import resolve_option_contract
 
+    exp_34d = (date.today() + timedelta(days=34)).isoformat()
     tp_mid = calculate_trade_plan(
         symbol="MIDCPNIFTY",
         spot=14180.0,
@@ -1163,11 +1172,11 @@ def test_midcpnifty_and_monthly_stock_option_intraday_calibration():
         trade_plan=tp_mid,
         option_type="CE",
         strike=14175.0,
-        expiry="2026-12-29",
+        expiry=exp_34d,
         option_ltp=385.0,
         lot_size=120,
         spot=14180.0,
-        contract_symbol="NSE:MIDCPNIFTY26DEC14175CE",
+        contract_symbol="NSE:MIDCPNIFTY27JAN14175CE",
     )
     mid_risk = 385.0 - opt_mid["sl_premium"]
     mid_t1_gain = opt_mid["t1_premium"] - 385.0
@@ -1185,11 +1194,11 @@ def test_midcpnifty_and_monthly_stock_option_intraday_calibration():
         trade_plan=tp_stk,
         option_type="CE",
         strike=8300.0,
-        expiry="2026-12-29",
+        expiry=exp_34d,
         option_ltp=280.0,
         lot_size=100,
         spot=8250.0,
-        contract_symbol="NSE:EICHERMOT26DEC8300CE",
+        contract_symbol="NSE:EICHERMOT27JAN8300CE",
     )
     assert (280.0 - opt_stk["sl_premium"]) / 280.0 <= 0.155
     assert (opt_stk["t1_premium"] - 280.0) / 280.0 <= 0.255

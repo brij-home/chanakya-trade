@@ -217,9 +217,46 @@ class EpisodicTradeMemoryStore:
                 "[EpisodicMemory] Rejected negative excursion/duration on %s", ep.episode_id
             )
             return False
-        vix_reg = str(ep.vix_regime or "").upper().strip() or "UNAVAILABLE"
-        day_arch = str(ep.day_archetype or "").upper().strip() or "UNAVAILABLE"
-        vpin_reg = str(ep.vpin_regime or "").upper().strip() or "UNAVAILABLE"
+        vix_reg = str(ep.vix_regime or "").upper().strip()
+        day_arch = str(ep.day_archetype or "").upper().strip()
+        vpin_reg = str(ep.vpin_regime or "").upper().strip()
+        # Capture genuine same-day live VIX & cached unified regime only (never apply today's regime to a past session!)
+        is_today_session = str(ep.session_date or "")[:10] == datetime.now(IST).strftime("%Y-%m-%d")
+        if is_today_session and (not vix_reg or vix_reg == "UNAVAILABLE"):
+            try:
+                from analysis.regime_governor import _fresh_live_vix
+
+                vix_val = _fresh_live_vix()
+                if vix_val is not None and float(vix_val) > 0:
+                    vx = float(vix_val)
+                    vix_reg = (
+                        "LOW_IV"
+                        if vx < 12.0
+                        else (
+                            "NORMAL_IV"
+                            if vx < 18.0
+                            else ("ELEVATED_IV" if vx < 25.0 else "HIGH_IV")
+                        )
+                    )
+            except Exception as exc_vx:
+                logger.debug("[EpisodicMemory] Fresh live VIX regime unavailable: %s", exc_vx)
+        if is_today_session and (not day_arch or day_arch == "UNAVAILABLE"):
+            try:
+                from engine.unified_regime_state import get_cached_unified_regime
+
+                snap = get_cached_unified_regime(sym)
+                if snap is not None and str(getattr(snap, "state", "") or "").upper() not in (
+                    "",
+                    "UNAVAILABLE",
+                ):
+                    day_arch = str(snap.state).upper().strip()
+            except Exception as exc_ur:
+                logger.debug(
+                    "[EpisodicMemory] Cached unified regime unavailable for %s: %s", sym, exc_ur
+                )
+        vix_reg = vix_reg or "UNAVAILABLE"
+        day_arch = day_arch or "UNAVAILABLE"
+        vpin_reg = vpin_reg or "UNAVAILABLE"
         win_loss = str(ep.win_loss or "").upper().strip()
         if win_loss not in ("WIN", "LOSS", "BREAKEVEN"):
             logger.error(

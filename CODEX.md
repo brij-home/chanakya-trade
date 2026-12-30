@@ -8,10 +8,11 @@
 
 `ChanakyaTrade` is an institutional-grade **AI-Powered Strategic Quant Terminal & Multi-Agent Intelligence** platform built for Indian Financial Markets (**NSE, BSE, NFO, MCX**).
 
-- **Backend**: Python 3.11+ (FastAPI sidecar on `http://127.0.0.1:8765`, SQLite audit ledgers, WebSockets, asyncio, pandas/numpy/scipy).
-- **Frontend / Terminal**: React 18 + TypeScript + Vite + Tailwind CSS + TradingView Lightweight Charts (`macos-app/`), plus Python Rich/Textual interactive REPL & TUI (`app/main.py`).
-- **Broker Integrations**: Fyers (primary market data & historical), Zerodha Kite, Angel One, Groww, Upstox, Dhan, Mock Broker.
-- **AI Routing**: Dual-LLM routing with 4-stage zero-token pre-LLM filter (Groq, Google Gemini, Claude, OpenAI, NVIDIA NIM).
+- **Backend**: Python 3.11+ (FastAPI sidecar on `http://127.0.0.1:8765`, consolidated WAL SQLite `oms.db`/`alerts.db`/`platform.db` + `eod_bars.db` + Parquet lake, WebSockets, asyncio, pandas/numpy/scipy).
+- **Frontend / Terminal**: React 19 + Electron + Vite + Tailwind CSS + TradingView Lightweight Charts (`macos-app/`), plus Python Rich/Textual interactive REPL & TUI (`app/main.py`, `ui/app.py`).
+- **Broker Integrations**: **Fyers Prime (`FYERS_PLAN=PRIME`)** primary data/execution (₹10/order API eff. 24 Dec 2026, Kill Switch API, `is_prime` profile flag) + **Flattrade Pi Connect v2** hot standby failover + Mock (isolated tests/demo). Legacy adapters stay disabled unless explicitly enabled.
+- **Discovery Scope**: `config.discovery_policy` defaults to `FNO_ONLY` (`INDEX_GG4_DESK` during PAPER burn-in).
+- **AI Routing**: Dual-LLM routing with 4-stage zero-token pre-LLM filter (Groq `qwen/qwen3.8-27b` + `openai/gpt-oss-120b`, Gemini `gemini-3.8-flash`/`gemini-3.5-flash-lite`, Anthropic `claude-sonnet-5-5`, OpenAI `gpt-6-luna`, NVIDIA NIM, OpenRouter).
 
 ---
 
@@ -21,11 +22,11 @@
 | :--- | :--- | :--- |
 | **`web/`** | FastAPI sidecar API (port `8765`), SSE streaming, OAuth, MCP bridge | [`api.py`](web/api.py), [`sse.py`](web/sse.py), [`auth.py`](web/auth.py), [`mcp.py`](web/mcp.py) |
 | **`engine/`** | Risk gate, fail-closed order lifecycle, position sizing, auto alert engine | [`order_lifecycle.py`](engine/order_lifecycle.py), [`risk_gate.py`](engine/risk_gate.py), [`auto_alert_engine.py`](engine/auto_alert_engine.py), [`security_360.py`](engine/security_360.py) |
-| **`market/`** | Quotes gateway, option chain manager, order book, indices feeds | [`quotes.py`](market/quotes.py), [`options.py`](market/options.py), [`instruments.py`](market/instruments.py), [`order_book.py`](market/order_book.py) |
+| **`market/`** | Quotes gateway, option chain manager, rule schedule, rate gate, TBT/OrderSocket | [`rule_schedule.py`](market/rule_schedule.py), [`quotes.py`](market/quotes.py), [`options.py`](market/options.py), [`instruments.py`](market/instruments.py), [`fyers_rate_gate.py`](market/fyers_rate_gate.py) |
 | **`analysis/`** | Quantitative sector rotation (RRG), SMC, DCF, forensics (Beneish/Altman) | [`sector_rotation.py`](analysis/sector_rotation.py), [`market_structure.py`](analysis/market_structure.py), [`forensic.py`](analysis/forensic.py), [`dcf.py`](analysis/dcf.py) |
-| **`agent/`** | Multi-agent reasoning, Smart Funnel (Stages 1-4), Bull/Bear debates | [`smart_funnel.py`](agent/smart_funnel.py), [`multi_agent.py`](agent/multi_agent.py), [`dag_orchestrator.py`](agent/dag_orchestrator.py) |
-| **`brokers/`** | Broker sessions, unified order routing & quote mapping | [`session.py`](brokers/session.py), [`fyers.py`](brokers/fyers.py), [`zerodha.py`](brokers/zerodha.py), [`mock.py`](brokers/mock.py) |
-| **`macos-app/`** | React + Electron UI (Dark Bloomberg theme, Zustand, Vite) | [`src/App.tsx`](macos-app/src/App.tsx), [`src/store/`](macos-app/src/store/) |
+| **`agent/`** | Multi-agent reasoning, Smart Funnel (Stages 1-4), Bull/Bear debates | [`smart_funnel.py`](agent/smart_funnel.py), [`multi_agent.py`](agent/multi_agent.py), [`dag_orchestrator.py`](agent/dag_orchestrator.py), [`llm_policy.py`](agent/llm_policy.py) |
+| **`brokers/`** | Broker sessions, unified order routing & quote mapping | [`session.py`](brokers/session.py), [`fyers.py`](brokers/fyers.py), [`flattrade.py`](brokers/flattrade.py), [`mock.py`](brokers/mock.py) |
+| **`macos-app/`** | React 19 + Electron UI (Dark Bloomberg theme, Zustand, Vite) | [`App.jsx`](macos-app/src/renderer/src/App.jsx), [`store/`](macos-app/src/renderer/src/store/) |
 | **`app/`** | Terminal interactive REPL, CLI commands & launcher | [`main.py`](app/main.py), [`repl.py`](app/repl.py) |
 | **`config/`** | Constants, credentials, Windows UTF-8 console encoding | [`constants.py`](config/constants.py), [`credentials.py`](config/credentials.py), [`encoding.py`](config/encoding.py) |
 | **`scripts/`** | Greenfield bootstrap, service manager, health preflights, validators | [`dev.ps1`](scripts/dev.ps1), [`service.ps1`](scripts/service.ps1), [`preflight.py`](scripts/preflight.py), [`validate_all.py`](scripts/validate_all.py) |
@@ -116,9 +117,9 @@ Run verification prior to committing:
 
 > **CRITICAL RULE**: Never commit `.env` or credentials. All API keys and tokens are stored in the OS keychain via `config.credentials`.
 
-1. **Default to Paper Mode**: `TRADING_MODE=PAPER` is the safety baseline. Real live broker orders are impossible without explicit user confirmation AND `ALLOW_LIVE_TRADING=1` in the environment.
+1. **Default to Paper Mode**: `TRADING_MODE=PAPER` (`SIMULATE`) is the safety baseline. Real live broker orders require `TRADING_MODE=EXECUTE`, `ALLOW_LIVE_TRADING=1`, AND owner-controlled `LIVE_EXECUTION_QUALIFIED=1` passing `assert_live_execution_allowed()` + `validate_pretrade()`.
 2. **Fail-Closed Order Execution Pipeline** (`engine/order_lifecycle.py`):
-   - `execute_order_intent()` MUST execute: `assert_live_execution_allowed()` → pilot safety gate → `validate_pretrade()` → broker `place_order()`.
+   - `execute_order_intent()` MUST execute: `assert_live_execution_allowed()` → supported-order-shape guard → pilot safety gate → `validate_pretrade()` → atomic `PREVIEW -> preview_hash -> CONFIRMED -> SUBMITTING` → broker `place_order()`.
    - Any timeout, ambiguous response, or disconnect MUST fail closed with `status=UNKNOWN_FREEZE` and `broker_order_id=None`. Never fabricate mock live order IDs or emit `FILLED` on unverified states.
 3. **Truthful Mode Banner** (`GET /api/mode`):
    - Canonical modes: `OBSERVE -> DEMO`, `SIMULATE -> PAPER`, `EXECUTE -> LIVE`.

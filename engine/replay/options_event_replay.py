@@ -245,6 +245,7 @@ def build_option_chain_snapshots(chain_df: pd.DataFrame) -> list[dict[str, Any]]
                 "ts": int(ts_v),
                 "dt": dt_val,
                 "date": dt_val.strftime("%Y-%m-%d"),
+                "expiry_date": exp_str,
                 "is_0dte": bool(exp_str and exp_str == dt_val.strftime("%Y-%m-%d")),
                 "spot": spot,
                 "atm": atm_k,
@@ -297,25 +298,27 @@ def evaluate_option_chain_payoffs(
     )
 
     und_u = str(underlying or "NIFTY").upper().strip()
-    if lot_size is None:
-        from market.instruments import get_fno_lot_size
+    explicit_lot_size = int(lot_size) if lot_size is not None else None
+    default_lot_size = 65 if und_u == "NIFTY" else 30
+    lot_cache: dict[str, int] = {}
 
-        _replay_exp = None
-        if snapshots:
-            _first_snap = snapshots[0]
-            _replay_exp = (
-                _first_snap.get("expiry_date") or _first_snap.get("expiry")
-                if isinstance(_first_snap, dict)
-                else getattr(_first_snap, "expiry_date", None)
-                or getattr(_first_snap, "expiry", None)
-            )
-            if not _replay_exp and isinstance(_first_snap, dict):
-                _ts_val = _first_snap.get("timestamp")
-                if _ts_val is not None:
-                    _replay_exp = str(_ts_val)[:10]
-        lot_size = int(
-            get_fno_lot_size(und_u, expiry_date=_replay_exp) or (65 if und_u == "NIFTY" else 30)
+    def _lot_for_snapshot(snap: Any, td: str) -> int:
+        if explicit_lot_size is not None:
+            return explicit_lot_size
+        exp_raw = (
+            snap.get("expiry_date") or snap.get("expiry")
+            if isinstance(snap, dict)
+            else getattr(snap, "expiry_date", None) or getattr(snap, "expiry", None)
         )
+        exp_key = str(exp_raw or "").strip()[:10] or td
+        if exp_key not in lot_cache:
+            from market.instruments import get_fno_lot_size
+
+            lot_cache[exp_key] = int(
+                get_fno_lot_size(und_u, expiry_date=exp_key) or default_lot_size
+            )
+        return lot_cache[exp_key]
+
     exch = "BFO" if und_u in ("SENSEX", "BANKEX") else "NFO"
     wing_step = 500.0 if und_u in ("BANKNIFTY", "SENSEX", "BANKEX") else 200.0
 
@@ -335,16 +338,17 @@ def evaluate_option_chain_payoffs(
 
     snap_times = np.array([s["dt"].value for s in snapshots], dtype=np.int64)
 
-    def _charges(px: float, side: str, td: str) -> float:
+    def _charges(px: float, side: str, td: str, qty: int) -> float:
         return float(
             calculate_transaction_charges(
                 segment="OPTIONS",
                 side=side,
                 price=max(0.05, float(px)),
-                quantity=int(lot_size),
+                quantity=int(qty),
                 exchange=exch,
                 broker=broker,
                 broker_plan=broker_plan,
+                order_channel="API",
                 trade_date=td,
             ).total_charges
         )
@@ -389,6 +393,7 @@ def evaluate_option_chain_payoffs(
             continue
 
         td = s0["date"]
+        snap_lot = _lot_for_snapshot(s0, td)
         r_val: Optional[float] = None
         exit_idx = idx0 + len(fwd)
 
@@ -416,9 +421,9 @@ def evaluate_option_chain_payoffs(
                     exit_idx = idx0 + j
                     break
             if exit_p > 0:
-                cost = _charges(ask0, "BUY", td) + _charges(exit_p, "SELL", td)
-                net_inr = (exit_p - ask0) * lot_size - cost
-                r_val = net_inr / (risk * lot_size)
+                cost = _charges(ask0, "BUY", td, snap_lot) + _charges(exit_p, "SELL", td, snap_lot)
+                net_inr = (exit_p - ask0) * snap_lot - cost
+                r_val = net_inr / (risk * snap_lot)
 
         elif struct_u == "DEBIT_VERTICAL":
             raw_side = "ce" if bull else "pe"
@@ -434,7 +439,7 @@ def evaluate_option_chain_payoffs(
             risk_ds = max(debit0 * 0.50, 5.0)
             tp_ds = debit0 + min(wing_step - debit0, debit0) * 0.55
             sl_ds = debit0 - risk_ds
-            cost = _charges(ask_l0, "BUY", td) + _charges(bid_s0, "SELL", td)
+            cost = _charges(ask_l0, "BUY", td, snap_lot) + _charges(bid_s0, "SELL", td, snap_lot)
             last_l, last_s = ask_l0, bid_s0
             exit_val: Optional[float] = None
             for j, x in enumerate(fwd, start=1):
@@ -450,9 +455,9 @@ def evaluate_option_chain_payoffs(
                         break
             if exit_val is None:
                 exit_val = last_l - last_s
-            cost += _charges(last_l, "SELL", td) + _charges(last_s, "BUY", td)
-            net_inr = (exit_val - debit0) * lot_size - cost
-            r_val = net_inr / (risk_ds * lot_size)
+            cost += _charges(last_l, "SELL", td, snap_lot) + _charges(last_s, "BUY", td, snap_lot)
+            net_inr = (exit_val - debit0) * snap_lot - cost
+            r_val = net_inr / (risk_ds * snap_lot)
 
         elif struct_u == "CREDIT_VERTICAL":
             # Bull Put Credit Spread when bullish; Bear Call Credit Spread when bearish
@@ -462,12 +467,12 @@ def evaluate_option_chain_payoffs(
             k_short = _pick_delta_strike(s0_side, 0.22, s0["put_wall"] if bull else s0["call_wall"])
             k_wing = (k_short - wing_step) if bull else (k_short + wing_step)
             bid_sh0, _, _ = _chain_leg_quote(s0_side, k_short)
-            ask_wg0, _, _ = _chain_leg_quote(s0_side, k_wing)
+            _, ask_wg0, _ = _chain_leg_quote(s0_side, k_wing)
             credit0 = bid_sh0 - ask_wg0
             if bid_sh0 <= 4.0 or ask_wg0 <= 0.2 or credit0 <= 4.0:
                 continue
             risk_cs = max(credit0 * 1.4, wing_step * 0.12)
-            cost = _charges(bid_sh0, "SELL", td) + _charges(ask_wg0, "BUY", td)
+            cost = _charges(bid_sh0, "SELL", td, snap_lot) + _charges(ask_wg0, "BUY", td, snap_lot)
             last_sa, last_lb = bid_sh0, ask_wg0
             close_cost: Optional[float] = None
             for j, x in enumerate(fwd, start=1):
@@ -484,9 +489,9 @@ def evaluate_option_chain_payoffs(
                         break
             if close_cost is None:
                 close_cost = last_sa - last_lb
-            cost += _charges(last_sa, "BUY", td) + _charges(last_lb, "SELL", td)
-            net_inr = (credit0 - close_cost) * lot_size - cost
-            r_val = net_inr / (risk_cs * lot_size)
+            cost += _charges(last_sa, "BUY", td, snap_lot) + _charges(last_lb, "SELL", td, snap_lot)
+            net_inr = (credit0 - close_cost) * snap_lot - cost
+            r_val = net_inr / (risk_cs * snap_lot)
 
         elif struct_u == "IRON_CONDOR":
             s0_ce = s0.get("ce_map", s0["ce"])
@@ -497,15 +502,15 @@ def evaluate_option_chain_payoffs(
                 continue
             k_lc, k_lp = k_sc + wing_step, k_sp - wing_step
             sc_b, _, _ = _chain_leg_quote(s0_ce, k_sc)
-            lc_a, _, _ = _chain_leg_quote(s0_ce, k_lc)
+            _, lc_a, _ = _chain_leg_quote(s0_ce, k_lc)
             sp_b, _, _ = _chain_leg_quote(s0_pe, k_sp)
-            lp_a, _, _ = _chain_leg_quote(s0_pe, k_lp)
+            _, lp_a, _ = _chain_leg_quote(s0_pe, k_lp)
             ic_cr0 = (sc_b - lc_a) + (sp_b - lp_a)
             if min(sc_b, lc_a, sp_b, lp_a) <= 0.3 or ic_cr0 <= 6.0:
                 continue
             risk_ic = max(ic_cr0 * 1.4, wing_step * 0.16)
             cost = sum(
-                _charges(px, sd, td)
+                _charges(px, sd, td, snap_lot)
                 for px, sd in ((sc_b, "SELL"), (lc_a, "BUY"), (sp_b, "SELL"), (lp_a, "BUY"))
             )
             last_legs = (sc_b, lc_a, sp_b, lp_a)
@@ -528,7 +533,7 @@ def evaluate_option_chain_payoffs(
             if close_ic is None:
                 close_ic = (last_legs[0] - last_legs[1]) + (last_legs[2] - last_legs[3])
             cost += sum(
-                _charges(px, sd, td)
+                _charges(px, sd, td, snap_lot)
                 for px, sd in (
                     (last_legs[0], "BUY"),
                     (last_legs[1], "SELL"),
@@ -536,8 +541,8 @@ def evaluate_option_chain_payoffs(
                     (last_legs[3], "SELL"),
                 )
             )
-            net_inr = (ic_cr0 - close_ic) * lot_size - cost
-            r_val = net_inr / (risk_ic * lot_size)
+            net_inr = (ic_cr0 - close_ic) * snap_lot - cost
+            r_val = net_inr / (risk_ic * snap_lot)
 
         if r_val is not None and np.isfinite(r_val):
             last_exit_idx = exit_idx

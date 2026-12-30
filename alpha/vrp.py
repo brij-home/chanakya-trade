@@ -214,3 +214,34 @@ def evaluate_vrp_sleeve(
         edge_score=0.0,
         rationale=f"VRP inside neutral band ({vrp:+.2f} pts).",
     )
+
+
+def recommend_vrp_vehicle(
+    vrp_spread: Optional[float],
+    *,
+    is_monthly_only: bool = False,
+    credit_min_vrp: float = 0.50,
+    debit_max_vrp: float = -0.30,
+) -> dict[str, object]:
+    """Advisory vehicle routing tag from IV-RV spread (fail-closed on unavailable VRP)."""
+    if vrp_spread is None or not np.isfinite(float(vrp_spread)):
+        return {
+            "bias": "UNAVAILABLE",
+            "preferred_vehicle": "UNAVAILABLE",
+            "limit_only_required": bool(is_monthly_only),
+            "advisory_only": True,
+        }
+    v = float(vrp_spread)
+    if v >= float(credit_min_vrp):
+        bias, vehicle = "CREDIT_OR_FLY_FAVORED", "DEFINED_RISK_CREDIT_OR_FLY"
+    elif v <= float(debit_max_vrp):
+        bias, vehicle = "DEBIT_OR_CONVEX_FAVORED", "DEFINED_RISK_DEBIT_SPREAD"
+    else:
+        bias, vehicle = "NEUTRAL_BALANCED", "REGIME_DEPENDENT_SPREAD"
+    return {
+        "bias": bias,
+        "preferred_vehicle": vehicle,
+        "vrp_spread": round(v, 3),
+        "limit_only_required": bool(is_monthly_only),
+        "advisory_only": True,
+    }

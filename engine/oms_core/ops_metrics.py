@@ -240,7 +240,8 @@ def record_execution_tco(
     Persist deterministic Execution Implementation Shortfall (IS) and Total Cost of Ownership (TCO).
 
     Computes signed slippage relative to `arrival_price` plus full statutory fees and
-    brokerage via `engine.charges.calculate_charges` (defaulting to Fyers Prime ₹15).
+    brokerage via `engine.charges.calculate_transaction_charges`
+    (FYERS Prime ₹10 API eff. 2026-12-24 / ₹15 web or prior).
     """
     import math
 
@@ -267,8 +268,17 @@ def record_execution_tco(
         "FUT": "FUTURES",
     }.get(seg_raw, seg_raw)
 
+    from datetime import date as _date
+
     from config.constants import IST_ZONE
     from engine.charges import calculate_transaction_charges
+
+    eff_trade_date = datetime.now(IST_ZONE).date()
+    if recorded_at:
+        try:
+            eff_trade_date = _date.fromisoformat(str(recorded_at).strip()[:10])
+        except ValueError:
+            eff_trade_date = datetime.now(IST_ZONE).date()
 
     chg = calculate_transaction_charges(
         price=fil_px,
@@ -278,7 +288,7 @@ def record_execution_tco(
         exchange=exchange,
         broker=broker,
         broker_plan=broker_plan,
-        trade_date=datetime.now(IST_ZONE).date(),
+        trade_date=eff_trade_date,
     )
     brokerage_inr = float(chg.brokerage)
     total_charges_inr = float(chg.total_charges)
@@ -296,11 +306,39 @@ def record_execution_tco(
     total_tco_bps = round((total_tco_inr / max(0.01, notional)) * 10_000.0, 2)
 
     ol_facade()._init_orders_db()
-    tco_id = f"TCO-{uuid.uuid4().hex[:16].upper()}"
-    now_iso = recorded_at or datetime.now(timezone.utc).isoformat()
     mode_u = str(mode or "SHADOW").upper().strip() or "SHADOW"
     rm_u = str(routing_mode or "DIRECT_LIMIT").upper().strip()
-    sg_u = _infer_tco_sleeve_group(str(symbol), rm_u, sleeve_group)
+    sym_u = str(symbol).upper().strip()
+    exch_u = str(exchange or "NSE").upper().strip()
+    sg_u = _infer_tco_sleeve_group(sym_u, rm_u, sleeve_group)
+    if mode_u == "REPLAY":
+        # Offline replay scripts are idempotent: prevent duplicate TCO rows on re-runs.
+        with ol_facade()._get_orders_db() as conn:
+            conn.row_factory = sqlite3.Row
+            existing = conn.execute(
+                """
+                SELECT * FROM execution_tco_logs
+                WHERE order_id = ? AND UPPER(symbol) = ? AND UPPER(side) = ?
+                  AND UPPER(COALESCE(mode, 'SHADOW')) = 'REPLAY'
+                LIMIT 1
+                """,
+                (str(order_id), sym_u, side_u),
+            ).fetchone()
+            if existing is not None:
+                d_ex = dict(existing)
+                d_ex.setdefault(
+                    "total_charges_inr",
+                    round(
+                        float(d_ex.get("brokerage_inr") or 0.0)
+                        + float(d_ex.get("statutory_charges_inr") or 0.0),
+                        2,
+                    ),
+                )
+                d_ex["deduplicated"] = True
+                return d_ex
+
+    tco_id = f"TCO-{uuid.uuid4().hex[:16].upper()}"
+    now_iso = recorded_at or datetime.now(timezone.utc).isoformat()
     with ol_facade()._get_orders_db() as conn:
         conn.execute(
             """
@@ -315,8 +353,8 @@ def record_execution_tco(
                 tco_id,
                 str(order_id),
                 str(account_id or ""),
-                str(symbol).upper().strip(),
-                str(exchange or "NSE").upper().strip(),
+                sym_u,
+                exch_u,
                 seg_norm,
                 side_u,
                 qty,

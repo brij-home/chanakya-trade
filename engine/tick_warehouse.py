@@ -291,7 +291,8 @@ class TickWarehouse:
     ) -> None:
         """Write a table durably: temp file -> fsync -> atomic rename."""
         target.parent.mkdir(parents=True, exist_ok=True)
-        temp = target.with_name(f"{target.name}.{os.getpid()}.{time.time_ns()}.tmp")
+        # Compact unique temp suffix avoids tripping Windows MAX_PATH (260) on nested partitions.
+        temp = target.with_name(f".{os.getpid()}.{time.time_ns() & 0xFFFFFFFF:x}.tmp")
         try:
             with open(temp, "wb") as fh:
                 pq.write_table(table, fh, compression=compression)
@@ -657,7 +658,7 @@ class TickWarehouse:
         merged_gen, _ = self._latest_merged(parts_dir)
         return len(self._visible_parts(parts_dir, merged_gen))
 
-    def compact_all_symbols(self, date_str: Optional[str] = None) -> int:
+    def compact_all_symbols(self, date_str: Optional[str] = None, *, oc_min_parts: int = 2) -> int:
         """Compacts every symbol and option chain partition with pending segments.
 
         Called by the periodic maintenance scheduler so segment counts stay
@@ -676,18 +677,22 @@ class TickWarehouse:
                     if vis_cnt < 2 and not (merged_path is not None and vis_cnt >= 1):
                         continue
                     total += self._compact_symbol(symbol_dir.name, d_str, lock_timeout_s=0.5)
-            total += self._compact_option_chains_unlocked(date_str=d_str, min_parts=2)
+            total += self._compact_option_chains_unlocked(date_str=d_str, min_parts=oc_min_parts)
             return total
 
     def compact_all_partitions(self, rollup_closed: bool = False) -> int:
         """Compact pending segments across every non-expired date partition on disk."""
         total = 0
+        today_str = self._get_current_date_partition()
         stats = self.get_storage_stats()
         partitions = stats.get("date_partitions") or []
         for part_name in sorted(partitions):
             d_part = str(part_name).replace("date=", "").strip()
             if d_part:
-                total += self.compact_all_symbols(date_str=d_part)
+                # Strictly closed past dates compact single-part option_chains into ZSTD merged files
+                # so cleanup_sidecar_bloat() can reap compact.lock sidecars and zero part- files remain.
+                oc_min = 1 if (len(d_part) == 8 and d_part.isdigit() and d_part < today_str) else 2
+                total += self.compact_all_symbols(date_str=d_part, oc_min_parts=oc_min)
         if not partitions:
             total += self.compact_all_symbols()
         self.cleanup_sidecar_bloat()
@@ -857,7 +862,7 @@ class TickWarehouse:
                                     f"[engine.tick_warehouse] Temp reap skipped for {tmp_f.name}: {exc_tmp}"
                                 )
 
-                        # 2. Prune bloated .manifest.json when none of its absorbed parts exist on disk
+                        # 2. Prune bloated .manifest.json (and retry unlinking absorbed parts on closed dates)
                         existing_parts = {p.name for p in sub_dir.glob("part-*.parquet")}
                         for mf in sub_dir.glob("merged-*.manifest.json"):
                             try:
@@ -865,6 +870,25 @@ class TickWarehouse:
                                 absorbed_list = (
                                     raw.get("absorbed") if isinstance(raw, dict) else None
                                 )
+                                merged_parquet = mf.with_name(
+                                    mf.name.replace(".manifest.json", ".parquet")
+                                )
+                                if (
+                                    is_closed_session
+                                    and isinstance(absorbed_list, list)
+                                    and merged_parquet.exists()
+                                    and self._read_parquet_with_retry(merged_parquet) is not None
+                                ):
+                                    for abs_name in absorbed_list:
+                                        ap = sub_dir / str(abs_name)
+                                        if ap.exists() and ap.name.startswith("part-"):
+                                            try:
+                                                ap.unlink(missing_ok=True)
+                                                existing_parts.discard(ap.name)
+                                            except OSError as exc_ap:
+                                                logger.debug(
+                                                    f"[engine.tick_warehouse] Deferred absorbed part unlink {ap.name}: {exc_ap}"
+                                                )
                                 still_present = (
                                     [str(x) for x in absorbed_list if str(x) in existing_parts]
                                     if isinstance(absorbed_list, list)

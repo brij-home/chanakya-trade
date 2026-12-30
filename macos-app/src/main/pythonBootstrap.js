@@ -56,6 +56,7 @@ function tryPythonCandidate(candidate) {
       encoding: 'utf8',
       timeout: 5000,
       env: { ...process.env, PATH: `/opt/homebrew/bin:/usr/local/bin:/usr/bin:${process.env.PATH}` },
+      windowsHide: true,
     }).trim()
     const version = parsePythonVersion(output)
     if (!version) return null
@@ -81,7 +82,7 @@ export function checkVenv() {
   if (!existsSync(VENV_PYTHON)) return false
   // Verify the Python binary actually works (symlinks might be broken)
   try {
-    execFileSync(VENV_PYTHON, ['--version'], { encoding: 'utf8', timeout: 5000 })
+    execFileSync(VENV_PYTHON, ['--version'], { encoding: 'utf8', timeout: 5000, windowsHide: true })
     return true
   } catch {
     return false
@@ -109,6 +110,7 @@ function runProcess(cmd, args, opts = {}) {
   return new Promise((resolve, reject) => {
     const proc = spawn(cmd, args, {
       env: { ...process.env, PATH: `/opt/homebrew/bin:/usr/local/bin:/usr/bin:${process.env.PATH}` },
+      windowsHide: true,
       ...opts,
     })
     let stdout = ''

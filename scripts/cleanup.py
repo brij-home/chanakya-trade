@@ -89,7 +89,11 @@ def cleanup_orphaned_processes() -> int:
                 ),
             ]
             try:
-                out = subprocess.check_output(cmd, text=True)
+                out = subprocess.check_output(
+                    cmd,
+                    text=True,
+                    creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)),
+                )
                 pids = [int(line.strip()) for line in out.splitlines() if line.strip().isdigit()]
                 killed_count = len(pids)
             except Exception as e_suppressed:
@@ -136,7 +140,11 @@ def release_port(port: int = 8765) -> bool:
             ),
         ]
         try:
-            out = subprocess.check_output(cmd, text=True)
+            out = subprocess.check_output(
+                cmd,
+                text=True,
+                creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)),
+            )
             if out.strip():
                 released = True
         except Exception as e_suppressed:

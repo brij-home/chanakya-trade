@@ -514,7 +514,7 @@ def build_evidence_packet(
             res_ep = get_episodic_memory_store().query_analogous_episodes(
                 clean_sym,
                 direction_hint,
-                vix_regime=vix_reg if vix_reg != "UNAVAILABLE" else "NORMAL_IV",
+                vix_regime=vix_reg,
             )
             if res_ep.sample_size > 0:
                 ep_n = res_ep.sample_size

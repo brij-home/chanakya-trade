@@ -331,7 +331,10 @@ def get_active_index_options_grid(
         now = now.replace(tzinfo=IST)
     _idx_pol = get_discovery_policy()
     if _idx_pol.index_gg4_desk:
-        roots = INDEX_GG4_DESK_ROOTS
+        if os.environ.get("INDEX_OPTION_STREAM_EXTENDED", "").strip() == "1":
+            roots = tuple(dict.fromkeys(INDEX_GG4_DESK_ROOTS + ("FINNIFTY", "MIDCPNIFTY")))
+        else:
+            roots = INDEX_GG4_DESK_ROOTS
     elif _idx_pol.index_screener_desk:
         roots = INDEX_SCREENER_DESK_ROOTS
     else:
@@ -346,6 +349,44 @@ def get_active_index_options_grid(
             )
         )
     return list(dict.fromkeys(grid))
+
+
+def get_active_index_futures_grid(ref_time: Optional[datetime] = None) -> list[str]:
+    """Return master-listed front-month Index Futures strictly within active discovery scope."""
+    from config.constants import INDEX_GG4_DESK_ROOTS, INDEX_SCREENER_DESK_ROOTS, IST
+    from config.discovery_policy import get_discovery_policy
+    from config.market_universes import FNO_INDEX_SYMBOLS
+    from market.contract_selection import get_listed_contracts
+
+    policy = get_discovery_policy()
+    if not policy.allows("FNO_INDEX"):
+        return []
+    now = ref_time or datetime.now(IST)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=IST)
+    if policy.index_gg4_desk:
+        roots = (
+            tuple(dict.fromkeys(INDEX_GG4_DESK_ROOTS + ("FINNIFTY", "MIDCPNIFTY")))
+            if os.environ.get("INDEX_OPTION_STREAM_EXTENDED", "").strip() == "1"
+            else INDEX_GG4_DESK_ROOTS
+        )
+    elif policy.index_screener_desk:
+        roots = INDEX_SCREENER_DESK_ROOTS
+    else:
+        roots = tuple(sorted(FNO_INDEX_SYMBOLS))
+
+    out: list[str] = []
+    for root in roots:
+        try:
+            contracts = get_listed_contracts(root, as_of=now)
+            futs = [c for c in contracts if c.option_type == "FUT"]
+            if futs and is_valid_ws_symbol(futs[0].symbol) and futs[0].symbol not in out:
+                out.append(futs[0].symbol)
+        except Exception as exc_if:
+            logger.debug(
+                f"[WsSubManager] Index future master resolution skipped for {root}: {exc_if}"
+            )
+    return out
 
 
 def get_active_stock_futures_grid(
@@ -676,8 +717,9 @@ class WsSubscriptionManager:
             plan = str((get_fyers_rate_gate().get_diagnostics() or {}).get("plan") or plan).upper()
         except Exception as exc_rg:
             logger.debug("[WsSubManager] RateGate plan check skipped: %s", exc_rg)
-        idx_strikes_side = 8 if (plan == "PRIME" and self._max_subscriptions >= 3000) else 5
-        stock_strikes_side = 3 if (plan == "PRIME" and self._max_subscriptions >= 3000) else 2
+        is_prime_wide = plan == "PRIME" and self._max_subscriptions >= 3000
+        idx_strikes_side = 12 if is_prime_wide else 5
+        stock_strikes_side = 3 if is_prime_wide else 2
         policy = get_discovery_policy()
         options_grid = get_active_index_options_grid(num_strikes_per_side=idx_strikes_side)
         stock_options_grid = (
@@ -685,13 +727,17 @@ class WsSubscriptionManager:
             if policy.allows("FNO_STOCK")
             else []
         )
-        futures_grid: list[str] = []
-        if plan == "PRIME" and self._max_subscriptions >= 3000 and not policy.index_gg4_desk:
-            futures_grid = get_active_stock_futures_grid()
-            existing_slots = len(self._core_symbols | set(options_grid) | set(stock_options_grid))
+        index_futures_grid = get_active_index_futures_grid() if is_prime_wide else []
+        futures_grid: list[str] = list(index_futures_grid)
+        if is_prime_wide and not policy.index_gg4_desk:
+            stk_futs = get_active_stock_futures_grid()
+            existing_slots = len(
+                self._core_symbols | set(options_grid) | set(stock_options_grid) | set(futures_grid)
+            )
             safe_budget = max(0, int(self._max_subscriptions * 0.85) - existing_slots)
-            if len(futures_grid) > safe_budget:
-                futures_grid = futures_grid[:safe_budget]
+            if len(stk_futs) > safe_budget:
+                stk_futs = stk_futs[:safe_budget]
+            futures_grid.extend(s for s in stk_futs if s not in futures_grid)
         commodity_grid = get_active_commodity_grid() if policy.allows("COMMODITY") else []
         to_add = [
             s
@@ -1307,6 +1353,9 @@ class WsSubscriptionManager:
         by_purpose: dict[str, int] = {}
         for tag in purposes_copy.values():
             by_purpose[tag] = by_purpose.get(tag, 0) + 1
+        unknown_legacy_symbols = sorted(
+            s for s, tag in purposes_copy.items() if tag == "UNKNOWN_LEGACY"
+        )
 
         return {
             "max_capacity": max_subs,
@@ -1318,6 +1367,7 @@ class WsSubscriptionManager:
             "anchored_spots": anchored,
             "discovery_profile": profile,
             "by_purpose": by_purpose,
+            "unknown_legacy_symbols": unknown_legacy_symbols,
             "retained_out_of_scope_symbols": retained_out_of_scope,
         }
 

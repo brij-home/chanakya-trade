@@ -139,6 +139,16 @@ def evaluate_live_graduation_scorecard(
             "db_file": db_file.name,
             "hanging_inflight_orders": hang,
         }
+        try:
+            from config.paths import app_data_path as _adp
+
+            if db_file.name != "oms.db" and _adp("oms.db").exists():
+                oms_details["split_brain_warning"] = (
+                    "Consolidated oms.db exists in DATA_ROOT while CHANAKYA_USE_CONSOLIDATED_DBS!=1; "
+                    "reading legacy orders.db may hide real reconciliation/TCO counts."
+                )
+        except Exception as _exc_sb:
+            logger.debug("[graduation_gate] Split-brain check skipped: %s", _exc_sb)
         if not oms_ok:
             blockers.append(f"OMS not clean: schema_v={ver}, hanging_inflight={hang}")
     except Exception as exc:
@@ -498,6 +508,62 @@ def evaluate_live_graduation_scorecard(
             required_for_futures=True,
             summary="Zero active RED queue-age saturation alerts",
             details=obs_details,
+        )
+    )
+
+    # 7. Option-Chain Replay Archive Depth (informational honesty check; non-blocking until populated)
+    oc_target_days = 60
+    oc_ok = False
+    oc_details: dict[str, Any] = {"status": "UNAVAILABLE", "target_days": oc_target_days}
+    try:
+        from pathlib import Path as _Path
+
+        tw_dir = _Path(__file__).resolve().parent.parent / "data" / "warehouse"
+        if not tw_dir.exists():
+            oc_details = {
+                "status": "EMPTY",
+                "archived_days": 0,
+                "target_days": oc_target_days,
+                "latest_date": None,
+                "reason": "data/warehouse directory missing",
+            }
+        else:
+            oc_dates: list[str] = []
+            latest_syms = 0
+            for d_dir in sorted(tw_dir.glob("date=*")):
+                d_str = d_dir.name.replace("date=", "").strip()
+                oc_dir = d_dir / "option_chains"
+                if len(d_str) == 8 and d_str.isdigit() and oc_dir.exists():
+                    sym_dirs = [
+                        p for p in oc_dir.iterdir() if p.is_dir() and any(p.glob("*.parquet"))
+                    ]
+                    if sym_dirs:
+                        oc_dates.append(f"{d_str[:4]}-{d_str[4:6]}-{d_str[6:8]}")
+                        latest_syms = len(sym_dirs)
+            n_days = len(oc_dates)
+            oc_ok = n_days >= oc_target_days
+            oc_details = {
+                "status": "SUFFICIENT" if oc_ok else ("ACCUMULATING" if n_days > 0 else "EMPTY"),
+                "archived_days": n_days,
+                "target_days": oc_target_days,
+                "latest_date": oc_dates[-1] if oc_dates else None,
+                "latest_symbols_archived": latest_syms,
+                "note": (
+                    "Historical bid/ask option-chain depth required before claiming "
+                    "constant-tenor IV rank or executable options replay edge."
+                ),
+            }
+    except Exception as exc:
+        oc_details = {"status": "ERROR", "target_days": oc_target_days, "error": str(exc)}
+
+    checks.append(
+        GraduationCheckItem(
+            check_id="option_chain_archive_depth",
+            passed=oc_ok,
+            required_for_live_options=False,
+            required_for_futures=False,
+            summary=f"Archived live option-chain replay depth ({oc_details.get('archived_days', 0)}/{oc_target_days} days; advisory)",
+            details=oc_details,
         )
     )
 

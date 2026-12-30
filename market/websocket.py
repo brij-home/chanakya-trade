@@ -734,6 +734,8 @@ class WebSocketManager:
             with self._lock:
                 callbacks = list(self._callbacks)
 
+            from market.session_guards import should_persist_tick as _should_persist_tick
+
             for tick in ticks_to_process:
                 if mm is not None:
                     try:
@@ -741,7 +743,7 @@ class WebSocketManager:
                     except Exception as e_mm:
                         logger.debug(f"[WebSocket] MarketMatrix ingestion error: {e_mm}")
 
-                if tw is not None:
+                if tw is not None and _should_persist_tick(tick.symbol):
                     try:
                         ts_val = getattr(tick, "timestamp", 0.0) or 0.0
                         ts_ms = int(ts_val * 1000) if ts_val > 0 else None

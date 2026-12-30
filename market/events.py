@@ -410,6 +410,29 @@ def get_earnings_calendar(
 
 RBI_RSS = "https://rbi.org.in/scripts/RSSFeedMonetary.aspx"
 
+# Verified official RBI MPC meeting schedule (primary source: rbi.org.in FY 2026-27 calendar).
+RBI_OFFICIAL_MPC_SCHEDULE: tuple[tuple[str, str], ...] = (
+    ("2027-02-05", "RBI MPC Bi-Monthly Policy Resolution (Meeting: Feb 3-5, 2027; FY26-27 #6)"),
+)
+
+
+def _official_upcoming_rbi_events(today_iso: Optional[str] = None) -> list[RBIEvent]:
+    """Return verified upcoming RBI MPC resolution dates not yet elapsed."""
+    ref_iso = today_iso or datetime.now(IST).date().isoformat()
+    out: list[RBIEvent] = []
+    for d_iso, label in RBI_OFFICIAL_MPC_SCHEDULE:
+        if d_iso >= ref_iso:
+            out.append(
+                RBIEvent(
+                    date=d_iso,
+                    event=label,
+                    published_at="2026-12-29T00:00:00+00:00",
+                    first_seen_at="2026-12-29T00:00:00+00:00",
+                    source_entity="RBI_OFFICIAL_SCHEDULE",
+                )
+            )
+    return out
+
 
 def _parse_rss_pub_date(raw_pub: str) -> tuple[str, Optional[str]]:
     """Parse RSS RFC-822 or ISO published timestamp into (YYYY-MM-DD, ISO-8601 UTC)."""
@@ -441,17 +464,28 @@ def _parse_rss_pub_date(raw_pub: str) -> tuple[str, Optional[str]]:
 def get_rbi_calendar() -> list[RBIEvent]:
     """
     RBI Monetary Policy Committee upcoming dates.
-    Fetches from RBI RSS feed. Returns empty list if unavailable.
+    Merges live RBI RSS entries with verified official RBI FY 2026-27 MPC dates so
+    event_risk_shield stays accurate even when RSS is empty or unreachable.
     """
+    official = _official_upcoming_rbi_events()
     if not _FEEDPARSER_AVAILABLE:
-        return []
+        return official
     persist_ok = _events_persist_enabled()
+
+    def _merge_with_official(rss_events: list[RBIEvent]) -> list[RBIEvent]:
+        seen_dates = {e.date for e in rss_events if e.date}
+        merged = list(rss_events)
+        for ev in official:
+            if ev.date not in seen_dates:
+                merged.append(ev)
+        merged.sort(key=lambda e: e.date or "9999-99-99")
+        return merged
 
     def _fetch_rbi() -> list[RBIEvent]:
         if persist_ok:
             disk_items = _read_disk_event_cache("rbi", max_age_sec=3600.0)
             if disk_items is not None:
-                return [RBIEvent(**row) for row in disk_items]
+                return _merge_with_official([RBIEvent(**row) for row in disk_items])
         try:
             feed = feedparser.parse(RBI_RSS)
             events = []
@@ -475,21 +509,21 @@ def get_rbi_calendar() -> list[RBIEvent]:
             if events:
                 if persist_ok:
                     _write_disk_event_cache("rbi", events)
-                return events
+                return _merge_with_official(events)
         except Exception as e_suppressed:
             logger.debug(f"[market.events] Non-fatal exception suppressed: {e_suppressed}")
-            raise RuntimeError(f"RBI feed unavailable: {e_suppressed}") from e_suppressed
-        return []
+            return official
+        return official
 
     if persist_ok:
         try:
             return _EVENTS_CACHE.get_or_fetch_sync("rbi", _fetch_rbi)
         except Exception:
-            return []
+            return official
     try:
         return _fetch_rbi()
     except Exception:
-        return []
+        return official
 
 
 # ── Corporate Actions ─────────────────────────────────────────
