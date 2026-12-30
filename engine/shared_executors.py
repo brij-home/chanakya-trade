@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, Callable, Optional
 
@@ -21,7 +23,23 @@ _SCAN_EXECUTOR: Optional[ThreadPoolExecutor] = None
 _AI_EXECUTOR: Optional[ThreadPoolExecutor] = None
 _AI_PENDING_LOCK = threading.Lock()
 _AI_PENDING_COUNT = 0
+_AI_PENDING_ENQUEUED: deque[float] = deque()
 _AI_MAX_PENDING_DEFAULT = 16
+
+
+def _emit_ai_queue_sample(depth: int, cap: int, oldest_age_ms: float) -> None:
+    try:
+        from engine.observability import get_registry
+
+        get_registry().record_queue_sample(
+            "ai_executor",
+            depth=depth,
+            oldest_age_ms=oldest_age_ms,
+            capacity=cap,
+            warn_age_ms=10000.0,
+        )
+    except Exception as exc_obs:
+        logger.debug("[SharedExecutors] Queue telemetry emit skipped: %s", exc_obs)
 
 
 def _is_alive(pool: Optional[ThreadPoolExecutor]) -> bool:
@@ -79,29 +97,49 @@ def submit_ai_bounded(
     """Submit an async AI task with a hard pending queue cap (returns None when saturated)."""
     global _AI_PENDING_COUNT
     cap = max(1, int(max_pending))
+    enq_ts = time.monotonic()
     with _AI_PENDING_LOCK:
         if _AI_PENDING_COUNT >= cap:
+            oldest_age_ms = (
+                (enq_ts - _AI_PENDING_ENQUEUED[0]) * 1000.0 if _AI_PENDING_ENQUEUED else 0.0
+            )
+            cur_depth = _AI_PENDING_COUNT
             logger.debug(
                 "[SharedExecutors] AI pending queue saturated (%d/%d); skipping task",
                 _AI_PENDING_COUNT,
                 cap,
             )
+            _emit_ai_queue_sample(cur_depth, cap, oldest_age_ms)
             return None
         _AI_PENDING_COUNT += 1
+        _AI_PENDING_ENQUEUED.append(enq_ts)
+        cur_depth = _AI_PENDING_COUNT
+        oldest_age_ms = (enq_ts - _AI_PENDING_ENQUEUED[0]) * 1000.0
+    _emit_ai_queue_sample(cur_depth, cap, oldest_age_ms)
 
     def _run() -> Any:
         global _AI_PENDING_COUNT
         try:
             return fn(*args, **kwargs)
         finally:
+            now_done = time.monotonic()
             with _AI_PENDING_LOCK:
                 _AI_PENDING_COUNT = max(0, _AI_PENDING_COUNT - 1)
+                if _AI_PENDING_ENQUEUED:
+                    _AI_PENDING_ENQUEUED.popleft()
+                rem_depth = _AI_PENDING_COUNT
+                rem_age_ms = (
+                    (now_done - _AI_PENDING_ENQUEUED[0]) * 1000.0 if _AI_PENDING_ENQUEUED else 0.0
+                )
+            _emit_ai_queue_sample(rem_depth, cap, rem_age_ms)
 
     try:
         return get_ai_executor().submit(_run)
     except RuntimeError:
         with _AI_PENDING_LOCK:
             _AI_PENDING_COUNT = max(0, _AI_PENDING_COUNT - 1)
+            if _AI_PENDING_ENQUEUED:
+                _AI_PENDING_ENQUEUED.pop()
         return None
 
 
@@ -130,3 +168,4 @@ def reset_all() -> None:
     shutdown_shared_executors(wait=False)
     with _AI_PENDING_LOCK:
         _AI_PENDING_COUNT = 0
+        _AI_PENDING_ENQUEUED.clear()

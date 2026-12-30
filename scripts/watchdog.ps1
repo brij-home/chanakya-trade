@@ -47,13 +47,15 @@ function Test-TcpPortFast([string]$TargetHost, [int]$Port, [int]$TimeoutMs = 100
     }
 }
 
-# Only enforce auto-restart Mon-Fri 09:10-15:50 IST unless -ForceCheck supplied
+# Enforce API liveness Mon-Fri 06:25-15:50 IST (covers 06:35 token refresh, 08:00 LODR poll, 08:45 warmup)
+# and enforce compute_telemetry freshness strictly during active market hours 09:10-15:50 IST.
 $now = Get-Date
 $hhmm = $now.Hour * 100 + $now.Minute
 $isWeekday = ($now.DayOfWeek -ne [System.DayOfWeek]::Saturday) -and ($now.DayOfWeek -ne [System.DayOfWeek]::Sunday)
-if (-not $ForceCheck -and (-not $isWeekday -or $hhmm -lt 910 -or $hhmm -gt 1550)) {
+if (-not $ForceCheck -and (-not $isWeekday -or $hhmm -lt 625 -or $hhmm -gt 1550)) {
     exit 0
 }
+$checkTelemetry = $ForceCheck -or ($hhmm -ge 910 -and $hhmm -le 1550)
 
 $needRestart = $false
 $reasons = @()
@@ -65,16 +67,18 @@ if (-not $apiUp) {
     $reasons += "backend_8765_down"
 }
 
-# 2. Check compute_telemetry.json freshness
-if (Test-Path $TelemetryFile) {
-    $ageSec = ((Get-Date) - (Get-Item $TelemetryFile).LastWriteTime).TotalSeconds
-    if ($ageSec -gt $MaxTelemetryStaleSec) {
+# 2. Check compute_telemetry.json freshness (active market hours only to avoid pre-open thrash)
+if ($checkTelemetry) {
+    if (Test-Path $TelemetryFile) {
+        $ageSec = ((Get-Date) - (Get-Item $TelemetryFile).LastWriteTime).TotalSeconds
+        if ($ageSec -gt $MaxTelemetryStaleSec) {
+            $needRestart = $true
+            $reasons += "compute_telemetry_stale_$([int]$ageSec)s"
+        }
+    } else {
         $needRestart = $true
-        $reasons += "compute_telemetry_stale_$([int]$ageSec)s"
+        $reasons += "compute_telemetry_missing"
     }
-} else {
-    $needRestart = $true
-    $reasons += "compute_telemetry_missing"
 }
 
 if (-not $needRestart) {

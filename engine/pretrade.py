@@ -724,41 +724,101 @@ def _gate_price_band(
     order_type: str,
     band_pct: float = NSE_DEFAULT_PRICE_BAND_PCT,
     require_prev_close: bool = False,
+    *,
+    symbol: str = "",
+    segment: str = "",
+    ref_dt: Optional[datetime] = None,
+    skip_session_check: bool = False,
+    cas_reference_price: Optional[float] = None,
 ) -> GateResult:
-    """Gate 5: Verify price is within circuit filter band."""
+    """Gate 5: Verify price is within circuit filter band (incl. ±3% post-15:30 CAS stock futures)."""
     if order_type == "MARKET" or price is None:
         return GateResult(
             gate="price_band",
             passed=True,
             reason="Market order or missing price — band check skipped",
         )
-    if prev_close is None or prev_close <= 0:
-        if require_prev_close:
+
+    effective_band_pct = float(band_pct)
+    ref_anchor = (
+        float(cas_reference_price)
+        if cas_reference_price is not None and cas_reference_price > 0
+        else prev_close
+    )
+    band_rule = "STANDARD_CIRCUIT_BAND"
+    cas_fut_3pct = False
+    try:
+        from datetime import date as dt_date
+
+        from config.constants import IST_ZONE
+        from engine.smart_order_router import is_stock_future_symbol
+        from market.rule_schedule import is_cas_full_window
+
+        eff_ref = (
+            ref_dt
+            if ref_dt is not None
+            else (None if skip_session_check else datetime.now(IST_ZONE))
+        )
+        if eff_ref is not None:
+            if eff_ref.tzinfo is None:
+                eff_ref = eff_ref.replace(tzinfo=IST_ZONE)
+            else:
+                eff_ref = eff_ref.astimezone(IST_ZONE)
+            if (
+                eff_ref.date() >= dt_date(2026, 12, 7)
+                and is_cas_full_window(eff_ref)
+                and is_stock_future_symbol(symbol, segment)
+            ):
+                effective_band_pct = min(effective_band_pct, 3.0)
+                band_rule = "DEC7_CAS_POST_1530_FUTURES_3PCT_BAND"
+                cas_fut_3pct = True
+    except Exception as exc:
+        logger.debug("[PreTrade] CAS futures 3%% band check fallback: %s", exc)
+
+    if ref_anchor is None or ref_anchor <= 0:
+        if require_prev_close or cas_fut_3pct:
             return GateResult(
                 gate="price_band",
                 passed=False,
-                reason="Missing prev_close — price band validation cannot be completed",
-                details={"price": price},
+                reason=(
+                    "Missing reference/prev_close — post-15:30 CAS ±3% stock futures band cannot be verified"
+                    if cas_fut_3pct
+                    else "Missing prev_close — price band validation cannot be completed"
+                ),
+                details={"price": price, "rule": band_rule},
             )
         return GateResult(
             gate="price_band",
             passed=True,
             reason="Market order or missing prev_close — band check skipped",
         )
-    lower = prev_close * (1 - band_pct / 100)
-    upper = prev_close * (1 + band_pct / 100)
+    lower = ref_anchor * (1 - effective_band_pct / 100)
+    upper = ref_anchor * (1 + effective_band_pct / 100)
     if lower <= price <= upper:
         return GateResult(
             gate="price_band",
             passed=True,
-            details={"lower": round(lower, 2), "upper": round(upper, 2)},
+            details={
+                "lower": round(lower, 2),
+                "upper": round(upper, 2),
+                "band_pct": effective_band_pct,
+                "rule": band_rule,
+            },
         )
     return GateResult(
         gate="price_band",
         passed=False,
-        reason=f"Price ₹{price} outside ±{band_pct}% circuit band "
-        f"[₹{lower:.2f}–₹{upper:.2f}] from prev close ₹{prev_close}",
-        details={"lower": round(lower, 2), "upper": round(upper, 2), "band_pct": band_pct},
+        reason=(
+            f"Price ₹{price} outside ±{effective_band_pct}% "
+            f"{'CAS post-15:30 stock futures ' if cas_fut_3pct else 'circuit '}band "
+            f"[₹{lower:.2f}–₹{upper:.2f}] from reference ₹{ref_anchor}"
+        ),
+        details={
+            "lower": round(lower, 2),
+            "upper": round(upper, 2),
+            "band_pct": effective_band_pct,
+            "rule": band_rule,
+        },
     )
 
 
@@ -1669,6 +1729,7 @@ def validate_pretrade(
     disclosed_qty: int = 0,
     routing_mode: Optional[str] = None,
     enforce_stage1_lot_cap: bool = False,
+    cas_reference_price: Optional[float] = None,
 ) -> PreTradeValidationResult:
     """
     Run all pre-trade validation gates and return a structured result.
@@ -1895,9 +1956,18 @@ def validate_pretrade(
     if tick_gate.blocked:
         blocking.append(tick_gate.reason or "Tick size violation")
 
-    # Gate 5: Price band
+    # Gate 5: Price band (enforces ±3% stock futures band during Dec 7+ post-15:30 CAS window)
     band_gate = _gate_price_band(
-        price, prev_close, order_type, price_band_pct, require_prev_close=require_context
+        price,
+        prev_close,
+        order_type,
+        price_band_pct,
+        require_prev_close=require_context,
+        symbol=symbol,
+        segment=segment,
+        ref_dt=ref_dt,
+        skip_session_check=skip_session_check,
+        cas_reference_price=cas_reference_price,
     )
     gate_results["price_band"] = band_gate
     if band_gate.blocked:

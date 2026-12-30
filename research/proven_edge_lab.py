@@ -106,6 +106,7 @@ def run_vol_targeted_tsmom(
     slip_bps_side: float = 4.0,
     max_leverage: float = 1.5,
     holdout_frac: float = 0.30,
+    apply_pit_mask: bool = False,
 ) -> dict[str, Any]:
     """Evaluate strictly causal Volatility-Targeted TSMOM across daily F&O universe."""
     if not daily_bars:
@@ -137,6 +138,14 @@ def run_vol_targeted_tsmom(
                 cur = tgt
             pos[i] = cur
         pos_s = pd.Series(pos, index=df.index)
+        if apply_pit_mask and sym not in ("NIFTY 50", "NIFTY BANK", "NIFTY", "BANKNIFTY", "SENSEX"):
+            from market.pit_universe import is_fno_eligible_as_of
+
+            pit_ok = np.array(
+                [1.0 if is_fno_eligible_as_of(sym, ts.date())[0] else 0.0 for ts in df.index],
+                dtype=float,
+            )
+            pos_s = pos_s * pit_ok
         turn = pos_s.diff().abs().fillna(0.0)
         turnover_list.append(float(turn.mean() * 252.0))
         cost_ret = turn * (cost_bps_one_way / 10_000.0)
@@ -391,8 +400,20 @@ def main() -> int:
         "HINDUNILVR",
     ]
     daily = _load_daily_series_from_eod_db(universe, min_bars=300)
-    tsmom_63 = run_vol_targeted_tsmom(daily, lookback_days=63)
-    tsmom_126 = run_vol_targeted_tsmom(daily, lookback_days=126)
+    stock_universe = [s for s in universe if s not in ("NIFTY 50", "NIFTY BANK")]
+    all_dates = [df.index.min().date() for df in daily.values() if len(df) > 0]
+    end_dates = [df.index.max().date() for df in daily.values() if len(df) > 0]
+    pit_audit: dict[str, Any] = {"status": "NO_DATA"}
+    if all_dates and end_dates:
+        from market.pit_universe import audit_backtest_universe_biases
+
+        pit_audit = audit_backtest_universe_biases(
+            stock_universe,
+            start_date=min(all_dates),
+            end_date=max(end_dates),
+        )
+    tsmom_63 = run_vol_targeted_tsmom(daily, lookback_days=63, apply_pit_mask=True)
+    tsmom_126 = run_vol_targeted_tsmom(daily, lookback_days=126, apply_pit_mask=True)
 
     bars_5m = _load_5m_index_bars_from_lake()
     orb_naive = run_orb_inplay_ablation(bars_5m, inplay_only=False)
@@ -401,6 +422,7 @@ def main() -> int:
     out = {
         "evaluated_at": pd.Timestamp.now(tz=IST).isoformat(),
         "daily_symbols_loaded": len(daily),
+        "pit_universe_audit": pit_audit,
         "tsmom_63d": tsmom_63,
         "tsmom_126d": tsmom_126,
         "orb_naive": orb_naive,

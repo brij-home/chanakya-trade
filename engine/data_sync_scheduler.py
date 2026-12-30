@@ -56,6 +56,8 @@ class DataSyncScheduler:
         self._last_events_sync_date: Optional[str] = None
         self._last_tick_compact_date: Optional[str] = None
         self._last_weekly_hygiene_week: Optional[str] = None
+        self._last_lodr_rss_slot: Optional[str] = None
+        self._last_monthly_audit_month: Optional[str] = None
         self._is_syncing = False
 
     def _hydrate_persisted_latches(self) -> None:
@@ -73,11 +75,16 @@ class DataSyncScheduler:
                 ("sync_daily_fno_ban", "_last_fno_ban_sync_date"),
                 ("sync_daily_participant_oi", "_last_participant_oi_sync_date"),
                 ("sync_daily_udiff_bhavcopy", "_last_udiff_sync_date"),
+                ("sync_monthly_edge_audit", "_last_monthly_audit_month"),
             )
             with self._lock:
                 for job_key, attr_name in mapping:
-                    if not getattr(self, attr_name, None) and persisted.get(job_key):
-                        setattr(self, attr_name, persisted[job_key])
+                    val = persisted.get(job_key)
+                    if not getattr(self, attr_name, None) and val:
+                        if attr_name == "_last_monthly_audit_month":
+                            setattr(self, attr_name, str(val)[:7])
+                        else:
+                            setattr(self, attr_name, val)
         except Exception as exc:
             logger.debug("[DataSync] Persisted latch hydration note: %s", exc)
 
@@ -124,6 +131,8 @@ class DataSyncScheduler:
                 "last_matrix_warmup_date": self._last_matrix_warmup_date,
                 "last_events_sync_date": self._last_events_sync_date,
                 "last_tick_compact_date": self._last_tick_compact_date,
+                "last_lodr_rss_slot": self._last_lodr_rss_slot,
+                "last_monthly_audit_month": self._last_monthly_audit_month,
             }
 
     # ── 0a. Morning Broker Daily Token & TOTP Refresh ───────────────
@@ -403,6 +412,15 @@ class DataSyncScheduler:
                     reconcile_res = reconcile_eod_with_udiff_cm(trade_dates=reconcile_dates)
                 except Exception as exc_rec:
                     logger.debug("[DataSync] UDiFF->EOD reconciliation note: %s", exc_rec)
+                try:
+                    from market.pit_universe import build_pit_membership_from_udiff_fo
+
+                    pit_res = build_pit_membership_from_udiff_fo(persist=True)
+                    logger.debug(
+                        "[DataSync] PIT F&O membership refreshed: %s", pit_res.get("status")
+                    )
+                except Exception as exc_pit:
+                    logger.debug("[DataSync] PIT F&O membership refresh note: %s", exc_pit)
             total_rows = sum(int(getattr(v, "rows_written", 0) or 0) for v in (res or {}).values())
             self._record_run(
                 "sync_daily_udiff_bhavcopy",
@@ -852,6 +870,13 @@ class DataSyncScheduler:
             t_res["foundation_issue_counts"] = fi.get("issue_counts")
         except Exception as exc_fi:
             errors.append(f"foundation_integrity:{exc_fi}")
+        try:
+            from engine.truth_cadence_jobs import run_weekly_truth_digest
+
+            wd = run_weekly_truth_digest(now_dt=now_ist, dispatch_telegram=True)
+            t_res["weekly_truth_digest_status"] = wd.get("status")
+        except Exception as exc_wd:
+            errors.append(f"weekly_truth_digest:{exc_wd}")
 
         status = "SUCCESS" if not errors else "PARTIAL"
         with self._lock:
@@ -868,6 +893,37 @@ class DataSyncScheduler:
         t_res["status"] = status
         t_res["errors"] = errors
         return t_res
+
+    def sync_monthly_edge_audit(self, *, force: bool = False) -> Dict[str, Any]:
+        """Monthly (EOM) local-only PIT membership rebuild + causal edge benchmark audit."""
+        now_ist = datetime.now(IST)
+        today_str = now_ist.strftime("%Y-%m-%d")
+        month_key = now_ist.strftime("%Y-%m")
+        with self._lock:
+            if not force and self._last_monthly_audit_month == month_key:
+                return {"status": "SKIPPED", "reason": "already_ran_this_month", "month": month_key}
+        try:
+            from engine.truth_cadence_jobs import run_monthly_edge_audit
+
+            res = run_monthly_edge_audit(now_dt=now_ist)
+            with self._lock:
+                self._last_monthly_audit_month = month_key
+            self._record_run(
+                "sync_monthly_edge_audit",
+                today_str,
+                "SUCCESS",
+                rows_ok=int((res.get("pit_membership_rebuild") or {}).get("symbols_count") or 0),
+            )
+            return res
+        except Exception as exc:
+            logger.warning(f"[DataSync] Monthly edge audit failed: {exc}")
+            self._record_run(
+                "sync_monthly_edge_audit",
+                today_str,
+                "ERROR",
+                error_summary=str(exc)[:180],
+            )
+            return {"status": "ERROR", "month": month_key, "error": str(exc)[:180]}
 
     def run_full_system_resync(self, universe: str = "NIFTY500") -> Dict[str, Any]:
         """
@@ -916,6 +972,28 @@ class DataSyncScheduler:
 
     async def _check_cadence(self) -> None:
         """Evaluate cadence triggers based on current time and session state."""
+        import time as _time
+
+        _cad_t0 = _time.monotonic()
+        try:
+            await self._check_cadence_inner()
+        finally:
+            try:
+                from engine.observability import get_registry
+
+                _elapsed_ms = (_time.monotonic() - _cad_t0) * 1000.0
+                get_registry().record_queue_sample(
+                    "data_sync_scheduler",
+                    depth=0,
+                    oldest_age_ms=_elapsed_ms,
+                    capacity=1,
+                    warn_age_ms=120_000.0,
+                )
+            except Exception as exc_obs:
+                logger.debug("[DataSync] Queue telemetry emit skipped: %s", exc_obs)
+
+    async def _check_cadence_inner(self) -> None:
+        """Inner cadence evaluation wrapped with real RED queue-age timing."""
         now_ist = datetime.now(IST)
         today_str = now_ist.strftime("%Y-%m-%d")
 
@@ -1002,9 +1080,57 @@ class DataSyncScheduler:
                 except Exception as exc_oc:
                     logger.debug(f"[DataSync] Option-chain archive sweep skipped: {exc_oc}")
 
+            # Event-driven 60s expiry-day distortion monitor (zero REST / WS-only, 14:55-15:30 IST)
+            try:
+                from engine.expiry_distortion_shield import (
+                    is_high_res_expiry_monitor_window,
+                    poll_active_expiry_distortion_monitor,
+                )
+
+                _exp_active, _exp_idxs = is_high_res_expiry_monitor_window(now_ist)
+                if _exp_active:
+                    res_ed = await asyncio.to_thread(
+                        poll_active_expiry_distortion_monitor, as_of_dt=now_ist
+                    )
+                    for _idx, _asmt in ((res_ed or {}).get("assessments") or {}).items():
+                        if _asmt.get("risk_level") in ("ELEVATED_WATCH", "DISTORTION_VETO"):
+                            logger.warning(
+                                "[DataSync] ExpiryDistortion %s=%s (%s)",
+                                _idx,
+                                _asmt.get("risk_level"),
+                                ",".join(_asmt.get("signals_triggered") or []),
+                            )
+            except Exception as exc_ed:
+                logger.debug(f"[DataSync] Expiry distortion monitor skipped: {exc_ed}")
+
+        # Check 0.5: EOH Hourly Cached LODR Corporate-Announcement Poll (08:00-20:59 IST weekdays)
+        _lodr_slot = f"{today_str}:{now_ist.hour:02d}"
+        if (
+            now_ist.weekday() < 5
+            and 8 <= now_ist.hour <= 20
+            and self._last_lodr_rss_slot != _lodr_slot
+        ):
+            try:
+                from engine.governance_rss_poller import poll_lodr_governance_announcements
+
+                res_lodr = await asyncio.to_thread(
+                    poll_lodr_governance_announcements, now_dt=now_ist
+                )
+                if isinstance(res_lodr, dict) and res_lodr.get("status") in ("SUCCESS", "BACKOFF"):
+                    with self._lock:
+                        self._last_lodr_rss_slot = _lodr_slot
+            except Exception as exc_lodr:
+                logger.debug(f"[DataSync] LODR governance RSS poll skipped: {exc_lodr}")
+
         # Check 1: Post-Market EOD sync (runs post-16:00 IST until done — survives post-19:00 restarts)
         self._hydrate_persisted_latches()
         if now_ist.weekday() < 5 and now_ist.hour >= 16:
+            try:
+                from engine.truth_cadence_jobs import reconcile_dropin_contract_notes
+
+                await asyncio.to_thread(reconcile_dropin_contract_notes)
+            except Exception as exc_cn:
+                logger.debug(f"[DataSync] Contract-note inbox sweep skipped: {exc_cn}")
             if self._last_eod_sync_date != today_str:
                 await asyncio.to_thread(self.sync_daily_eod)
 
@@ -1096,10 +1222,38 @@ class DataSyncScheduler:
             if self._last_master_sync_date != today_str:
                 await asyncio.to_thread(self.sync_weekly_symbol_master)
 
+        # Check 4: EOM Monthly Edge Audit (1st weekend or days 1-3 post-19:00 IST; local-only, durable latch)
+        _month_key = now_ist.strftime("%Y-%m")
+        _in_monthly_win = (now_ist.day <= 7 and now_ist.weekday() >= 5) or (
+            now_ist.day <= 3 and now_ist.hour >= 19
+        )
+        if _in_monthly_win and self._last_monthly_audit_month != _month_key:
+            await asyncio.to_thread(self.sync_monthly_edge_audit)
+
+    @staticmethod
+    def _next_poll_interval_sec(now_dt: Optional[datetime] = None) -> float:
+        """SSOT cadence interval: 60s in pre-open or expiry 14:55-15:30 IST, else 900s."""
+        now_loop = now_dt or datetime.now(IST)
+        if now_loop.weekday() >= 5:
+            return 900.0
+        in_preopen = (now_loop.hour == 8 and now_loop.minute >= 30) or (
+            now_loop.hour == 9 and now_loop.minute <= 5
+        )
+        if in_preopen:
+            return 60.0
+        try:
+            from engine.expiry_distortion_shield import is_high_res_expiry_monitor_window
+
+            if is_high_res_expiry_monitor_window(now_loop)[0]:
+                return 60.0
+        except Exception as exc_exp:
+            logger.debug(f"[DataSync] Expiry monitor window check fallback: {exc_exp}")
+        return 900.0
+
     async def _scheduler_loop(self) -> None:
         """
-        Continuous background event loop running cadence checks every 15 minutes,
-        with an immediate settling check on startup (2.0s delay).
+        Continuous background event loop running cadence checks every 15 minutes
+        (60s in pre-open / expiry VWAP monitor windows), with 12s boot stagger.
         """
         try:
             # Stagger initial boot cadence check (12s) so live streams and auto-alert warmup settle first
@@ -1113,12 +1267,7 @@ class DataSyncScheduler:
 
         while self._running:
             try:
-                now_loop = datetime.now(IST)
-                in_preopen_window = now_loop.weekday() < 5 and (
-                    (now_loop.hour == 8 and now_loop.minute >= 30)
-                    or (now_loop.hour == 9 and now_loop.minute <= 5)
-                )
-                await asyncio.sleep(60 if in_preopen_window else 900)
+                await asyncio.sleep(self._next_poll_interval_sec())
                 await self._check_cadence()
             except asyncio.CancelledError:
                 break
@@ -1135,12 +1284,7 @@ class DataSyncScheduler:
                 asyncio.run(self._check_cadence())
             except Exception as e:
                 logger.error(f"[DataSync] Error in thread scheduler loop: {e}", exc_info=True)
-            now_loop = datetime.now(IST)
-            in_preopen_window = now_loop.weekday() < 5 and (
-                (now_loop.hour == 8 and now_loop.minute >= 30)
-                or (now_loop.hour == 9 and now_loop.minute <= 5)
-            )
-            if self._stop_event.wait(timeout=60.0 if in_preopen_window else 900.0):
+            if self._stop_event.wait(timeout=self._next_poll_interval_sec()):
                 break
 
     def start(self) -> None:

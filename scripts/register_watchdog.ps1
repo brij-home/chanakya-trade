@@ -1,14 +1,17 @@
 # Register or unregister the ChanakyaTradeWatchdog Windows Scheduled Task
 # cleanly with ZERO console window flash (GUI-subsystem pythonw.exe + run_hidden.py)
-# and scoped strictly to NSE/BSE weekday market hours (Mon-Fri 09:10-15:55 IST).
+# and scoped strictly to NSE/BSE weekday pre-market + session hours (Mon-Fri 06:25-15:55 IST).
 #
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File scripts\register_watchdog.ps1
+#   powershell -ExecutionPolicy Bypass -File scripts\register_watchdog.ps1 -WakeToRun
 #   powershell -ExecutionPolicy Bypass -File scripts\register_watchdog.ps1 -Unregister
 
 [CmdletBinding()]
 param(
     [string]$TaskName = "ChanakyaTradeWatchdog",
+    [string]$StartTime = "06:25",
+    [switch]$WakeToRun,
     [switch]$Unregister
 )
 
@@ -52,11 +55,17 @@ if (-not (Test-Path $WatchdogPs1)) {
 $TaskArgs = "`"$RunHiddenPy`" --log `"$WatchLog`" --timeout 240 --cwd `"$RepoRoot`" -- `"$PowerShellExe`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$WatchdogPs1`""
 $Action = New-ScheduledTaskAction -Execute $PythonW -Argument $TaskArgs -WorkingDirectory $RepoRoot
 
-# Mon-Fri 09:10 IST, repeating every 5 minutes for 6h45m (covers 09:10-15:55 IST).
+# Mon-Fri StartTime (default 06:25 IST) through 15:55 IST, repeating every 5 minutes.
 # PS 5.1 New-ScheduledTaskTrigger -Weekly does not expose -RepetitionInterval, so copy
 # the Repetition pattern from a temporary -Once trigger.
-$WeeklyTrigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday,Tuesday,Wednesday,Thursday,Friday -At "09:10"
-$RepTemplate = New-ScheduledTaskTrigger -Once -At "09:10" -RepetitionInterval (New-TimeSpan -Minutes 5) -RepetitionDuration (New-TimeSpan -Hours 6 -Minutes 45)
+$startDt = [datetime]::ParseExact($StartTime, "HH:mm", $null)
+$endDt = [datetime]::ParseExact("15:55", "HH:mm", $null)
+$duration = $endDt - $startDt
+if ($duration.TotalMinutes -lt 5) {
+    throw "StartTime '$StartTime' must be at least 5 minutes before 15:55."
+}
+$WeeklyTrigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday,Tuesday,Wednesday,Thursday,Friday -At $StartTime
+$RepTemplate = New-ScheduledTaskTrigger -Once -At $StartTime -RepetitionInterval (New-TimeSpan -Minutes 5) -RepetitionDuration $duration
 $WeeklyTrigger.Repetition = $RepTemplate.Repetition
 
 $Settings = New-ScheduledTaskSettingsSet `
@@ -65,7 +74,8 @@ $Settings = New-ScheduledTaskSettingsSet `
     -ExecutionTimeLimit (New-TimeSpan -Minutes 5) `
     -AllowStartIfOnBatteries:$false `
     -DontStopIfGoingOnBatteries:$false `
-    -StartWhenAvailable:$false
+    -StartWhenAvailable:$WakeToRun.IsPresent `
+    -WakeToRun:$WakeToRun.IsPresent
 
 $UserIdentity = if ($env:USERDOMAIN) { "$($env:USERDOMAIN)\$($env:USERNAME)" } else { $env:USERNAME }
 $Principal = New-ScheduledTaskPrincipal -UserId $UserIdentity -LogonType Interactive -RunLevel Limited
@@ -76,9 +86,9 @@ Register-ScheduledTask `
     -Trigger $WeeklyTrigger `
     -Settings $Settings `
     -Principal $Principal `
-    -Description "ChanakyaTrade market-hours process watchdog (hidden via pythonw.exe; Mon-Fri 09:10-15:55 IST every 5 min)." `
+    -Description "ChanakyaTrade pre-market & market-hours watchdog (hidden pythonw.exe; Mon-Fri $StartTime-15:55 IST every 5 min)." `
     -Force | Out-Null
 
 Write-Host "[+] Registered '$TaskName' cleanly:" -ForegroundColor Green
 Write-Host "    Execute:  $PythonW" -ForegroundColor DarkGray
-Write-Host "    Schedule: Mon-Fri 09:10-15:55 IST, every 5 min (Hidden, zero console popup)" -ForegroundColor DarkGray
+Write-Host "    Schedule: Mon-Fri $StartTime-15:55 IST, every 5 min (Hidden, WakeToRun=$($WakeToRun.IsPresent))" -ForegroundColor DarkGray
