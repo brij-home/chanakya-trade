@@ -40,11 +40,13 @@ async function startSidecar(venvBin, sourceRoot) {
     uvicornProcess = spawn(py, ['-m', 'uvicorn', 'web.api:app', '--host', '127.0.0.1', '--port', String(PORT), '--log-level', 'warning', ...reloadArgs], {
       cwd: sourceRoot,
       env: { ...process.env, PYTHONPATH: sourceRoot, PATH: `${venvBin}${isWin ? ';' : ':'}${process.env.PATH}` },
+      windowsHide: true,
     })
   } else {
     uvicornProcess = spawn(uvicorn, ['web.api:app', '--host', '127.0.0.1', '--port', String(PORT), '--log-level', 'warning', ...reloadArgs], {
       cwd: sourceRoot,
       env: { ...process.env, PYTHONPATH: sourceRoot, PATH: `${venvBin}${isWin ? ';' : ':'}${process.env.PATH}` },
+      windowsHide: true,
     })
   }
 

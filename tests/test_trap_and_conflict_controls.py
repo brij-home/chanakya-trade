@@ -343,7 +343,7 @@ def test_in_flight_directional_lockout_blocks_opposing_alert(monkeypatch):
         target_level=140.0,
         is_live=True,
         environment="LIVE",
-        confidence=85,
+        confidence=90,
         metrics={"nifty_change_pct": 0.0, "volume": 5000, "oi": 25000},
     )
     res_ce = engine.record_alert(active_ce)
@@ -370,7 +370,7 @@ def test_in_flight_directional_lockout_blocks_opposing_alert(monkeypatch):
         target_level=120.0,
         is_live=True,
         environment="LIVE",
-        confidence=85,
+        confidence=90,
         metrics={"nifty_change_pct": 0.0, "volume": 5000, "oi": 25000},
     )
     res_pe = engine.record_alert(incoming_pe)
@@ -418,7 +418,7 @@ def test_directional_quarantine_blocks_rapid_flip_flop(monkeypatch):
         target_level=220.0,
         is_live=True,
         environment="LIVE",
-        confidence=85,
+        confidence=90,
         metrics={"nifty_change_pct": 0.0, "volume": 5000, "oi": 25000},
     )
     res = engine.record_alert(bull_alert)
@@ -450,7 +450,7 @@ def test_directional_quarantine_blocks_rapid_flip_flop(monkeypatch):
         target_level=210.0,
         is_live=True,
         environment="LIVE",
-        confidence=85,
+        confidence=90,
         metrics={"nifty_change_pct": 0.0, "volume": 5000, "oi": 25000},
     )
     # Monkeypatch time to simulate 5 minutes later
@@ -499,7 +499,7 @@ def test_tier1_sanity_at_step_00e_protects_existing_trades():
         target_level=110.0,
         is_live=True,
         environment="LIVE",
-        confidence=85,
+        confidence=90,
         metrics={"nifty_change_pct": 0.0, "volume": 5000, "oi": 25000},
     )
     res = engine.record_alert(radar_ce)
@@ -526,7 +526,7 @@ def test_tier1_sanity_at_step_00e_protects_existing_trades():
         target_level=130.0,
         is_live=True,
         environment="LIVE",
-        confidence=85,
+        confidence=90,
         metrics={
             "nifty_change_pct": 0.10,
             "vwap": 23900.0,
@@ -621,7 +621,7 @@ def test_active_opposing_direction_conflict_gate_blocks_simultaneous_opposite_al
         target_level=183.0,
         is_live=True,
         environment="LIVE",
-        confidence=85,
+        confidence=90,
         metrics={
             "hbcm": {
                 "confluence_pass": True,
@@ -654,7 +654,7 @@ def test_active_opposing_direction_conflict_gate_blocks_simultaneous_opposite_al
         target_level=200.0,
         is_live=True,
         environment="LIVE",
-        confidence=85,
+        confidence=90,
         metrics={
             "hbcm": {
                 "confluence_pass": True,

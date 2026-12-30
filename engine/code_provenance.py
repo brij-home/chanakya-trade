@@ -168,6 +168,11 @@ class CodeProvenanceSentinel:
         commit = "UNKNOWN"
         branch = "UNKNOWN"
         dirty = False
+        creationflags = (
+            int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+            if sys.platform == "win32"
+            else 0
+        )
         try:
             res_commit = subprocess.run(
                 ["git", "rev-parse", "--short", "HEAD"],
@@ -175,6 +180,7 @@ class CodeProvenanceSentinel:
                 capture_output=True,
                 text=True,
                 timeout=1.0,
+                creationflags=creationflags,
             )
             if res_commit.returncode == 0:
                 commit = res_commit.stdout.strip()
@@ -185,6 +191,7 @@ class CodeProvenanceSentinel:
                 capture_output=True,
                 text=True,
                 timeout=1.0,
+                creationflags=creationflags,
             )
             if res_branch.returncode == 0:
                 branch = res_branch.stdout.strip()
@@ -195,6 +202,7 @@ class CodeProvenanceSentinel:
                 capture_output=True,
                 text=True,
                 timeout=1.5,
+                creationflags=creationflags,
             )
             if res_status.returncode == 0:
                 dirty = bool(res_status.stdout.strip())
