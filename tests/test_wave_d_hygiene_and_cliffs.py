@@ -5,11 +5,13 @@ from __future__ import annotations
 import os
 import sqlite3
 import time
+from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
 import pytest
 
+from config.constants import IST
 from engine.data_sync_scheduler import DataSyncScheduler
 from engine.episodic_memory import EpisodicTradeMemoryStore, TradeEpisode
 from engine.foundation_integrity import run_foundation_integrity_audit
@@ -66,7 +68,7 @@ def test_episodic_memory_captures_fresh_live_vix_regime(
     store = EpisodicTradeMemoryStore(db_path=tmp_path / "ep_vix.db")
     ep = TradeEpisode(
         episode_id="ep-vix-1",
-        session_date="2026-12-29",
+        session_date=datetime.now(IST).strftime("%Y-%m-%d"),
         symbol="NIFTY",
         direction="LONG",
         entry_price=26000.0,

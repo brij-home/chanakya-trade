@@ -262,7 +262,8 @@ def test_llm_deadline_warnings_and_data_health_diagnostics(tmp_path, monkeypatch
     pd.DataFrame({"ts": [pd.Timestamp("2026-12-29")]}).to_parquet(fo_bfo / "part-1.parquet")
 
     monkeypatch.setenv("TRADING_PLATFORM_DATA", str(data_root))
-    res = evaluate_data_health_contract(now_dt=datetime(2026, 12, 29, 17, 30, tzinfo=IST))
+    # Check post-21:00 IST when exchange UDiFF F&O Bhavcopies (incl. expiry drops) are due.
+    res = evaluate_data_health_contract(now_dt=datetime(2026, 12, 29, 21, 30, tzinfo=IST))
     assert res["checks_total"] == 9
     assert res["checks"]["udiff_lake"]["latest"]["udiff_fo"] == "2026-12-28"
     assert res["checks"]["udiff_lake"]["by_exchange"]["udiff_fo:NFO"] == "2026-12-28"

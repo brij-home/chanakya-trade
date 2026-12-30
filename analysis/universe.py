@@ -1484,7 +1484,6 @@ THEMATIC_PRESETS: dict[str, dict[str, Any]] = {
             "INDUSINDBK",
             "INDUSTOWER",
             "INFY",
-            "INOXWIND",
             "IOC",
             "IRFC",
             "ITC",

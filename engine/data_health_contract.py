@@ -615,17 +615,24 @@ def maybe_dispatch_weekly_cliff_digest(
 
 def evaluate_data_health_contract(*, now_dt: datetime | None = None) -> dict[str, Any]:
     """Run all 9 read-only data & operational integrity checks and return one manifest."""
-    from market.calendar import get_latest_trading_day
+    from datetime import time as _dtime
+    from market.calendar import get_latest_completed_trading_day
 
     now_ist = now_dt or datetime.now(IST)
     now_ist = now_ist.replace(tzinfo=IST) if now_ist.tzinfo is None else now_ist.astimezone(IST)
-    expected_eod = get_latest_trading_day(exchange="NSE").isoformat()
+    # EOD bars publish post-16:00 IST; exchange UDiFF F&O archives can drop up to ~20:45 IST on expiry days.
+    expected_eod = get_latest_completed_trading_day(
+        now_ist, exchange="NSE", publish_after=_dtime(16, 0)
+    ).isoformat()
+    expected_udiff = get_latest_completed_trading_day(
+        now_ist, exchange="NSE", publish_after=_dtime(21, 0)
+    ).isoformat()
     today_yyyymmdd = now_ist.strftime("%Y%m%d")
     cons_active, cons_source = _resolve_consolidated_mode_readonly()
 
     checks = {
         "eod_bars": _check_eod_freshness(expected_eod),
-        "udiff_lake": _check_udiff_lake(expected_eod),
+        "udiff_lake": _check_udiff_lake(expected_udiff),
         "tick_warehouse": _check_tick_warehouse(today_yyyymmdd),
         "historical_warehouse_dirs": _check_historical_warehouse_dirs(),
         "fyers_auth_post_0630": _check_fyers_token_post_0630(now_ist),

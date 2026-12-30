@@ -588,12 +588,12 @@ def audit_eod_quality(
     db_path: Path | None = None,
 ) -> dict[str, Any]:
     """Read-only EOD quality scorecard (staleness, provenance, jumps, weekends, quarantine)."""
-    from market.calendar import get_latest_trading_day
+    from market.calendar import get_latest_completed_trading_day
 
     target_db = db_path or _eod_db_path()
     if not target_db.exists():
         return {"status": "UNAVAILABLE", "reason": "eod_bars.db missing"}
-    exp_d = expected_date or get_latest_trading_day(exchange="NSE").isoformat()
+    exp_d = expected_date or get_latest_completed_trading_day(exchange="NSE").isoformat()
     conn = open_sqlite_connection(target_db, timeout_sec=15.0, read_only=True, row_factory=None)
     try:
         cols = _table_columns(conn, "ohlcv_daily")

@@ -714,6 +714,29 @@ def get_latest_trading_day(
     return target_date
 
 
+def get_latest_completed_trading_day(
+    ref_dt: Optional[datetime] = None,
+    exchange: str = "NSE",
+    *,
+    publish_after: dtime = dtime(16, 0),
+) -> date:
+    """Return the latest *completed & published* trading day as of ``ref_dt``.
+
+    Unlike ``get_latest_trading_day()`` (which rolls over at 09:15 IST for active-session
+    routing), EOD bar stores and exchange Bhavcopies for today are not published until
+    after ``publish_after`` IST (default ``16:00`` for EOD bars; pass ``21:00`` for UDiFF).
+    """
+    now_ist = ref_dt or datetime.now(IST)
+    if now_ist.tzinfo is None:
+        now_ist = now_ist.replace(tzinfo=IST)
+    else:
+        now_ist = now_ist.astimezone(IST)
+    cur_d = now_ist.date()
+    if is_trading_day(cur_d, exchange=exchange) and now_ist.time() < publish_after:
+        return get_latest_trading_day(cur_d - timedelta(days=1), exchange=exchange)
+    return get_latest_trading_day(cur_d, exchange=exchange)
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # 6. Canonical F&O Expiry Resolvers (SEBI Single Weekly Contract Mandate)
 # ─────────────────────────────────────────────────────────────────────────────

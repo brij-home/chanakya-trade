@@ -1258,12 +1258,26 @@ def get_ohlcv(
         "delta_sync": delta_merged,
     }
 
-    # Save into Local SQLite EOD Store for universe-wide reuse (skip truncated PARTIAL_DATA series)
+    # Save into Local SQLite EOD Store for universe-wide reuse (skip truncated PARTIAL_DATA
+    # and unclosed intraday daily bars while the exchange session is still active).
     if kite_interval == "day" and not df.empty and not as_of and not is_partial_provider_data:
         try:
             from engine.eod_store import save_ohlcv_batch
+            from market.calendar import is_market_open as _is_mkt_open_eod
 
-            save_ohlcv_batch({clean_sym: df.copy()})
+            df_eod = df.copy()
+            if include_live_candle and _is_mkt_open_eod(exchange):
+                _today_iso = datetime.now(IST).strftime("%Y-%m-%d")
+                _idx_d = pd.to_datetime(df_eod.index).strftime("%Y-%m-%d")
+                df_eod = df_eod.loc[_idx_d < _today_iso]
+            if not df_eod.empty:
+                _prov_tag = str(provider_name or "BROKER_REST").upper().strip()
+                save_ohlcv_batch(
+                    {clean_sym: df_eod},
+                    source=_prov_tag,
+                    is_adjusted=1 if "YFINANCE" in _prov_tag else 0,
+                    exchange=exchange,
+                )
         except Exception as e_store_save:
             from engine.telemetry import record_throttled_incident
 
