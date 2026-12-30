@@ -431,3 +431,62 @@ def test_causal_ablation_detects_good_vs_bad_filters_and_insufficient_evidence()
         events[:4], stage_order=("BASELINE", "PARTICIPATION"), min_obs=20
     )
     assert small_rep["stages"][1]["recommendation"] == "INSUFFICIENT_EVIDENCE"
+
+
+def test_load_observed_trade_episodes_filters_corrupted_provenance(tmp_path):
+    import sqlite3
+
+    from research.ablation_harness import load_observed_trade_episodes
+
+    db_file = tmp_path / "alerts.db"
+    con = sqlite3.connect(db_file)
+    con.execute(
+        "CREATE TABLE trade_episodes (episode_id TEXT, symbol TEXT, direction TEXT, "
+        "r_multiple REAL, vix_regime TEXT, vpin_regime TEXT, day_archetype TEXT, provenance TEXT)"
+    )
+    con.executemany(
+        "INSERT INTO trade_episodes VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (
+                "e1",
+                "NIFTY",
+                "LONG",
+                2.0,
+                "NORMAL_IV",
+                "LOW_TOXICITY",
+                "NORMAL_DAY",
+                "ALERT_FORWARD_PATH",
+            ),
+            (
+                "e2",
+                "RELIANCE",
+                "BEARISH",
+                -1.0,
+                "UNAVAILABLE",
+                "HIGH_TOXICITY",
+                "NORMAL_DAY",
+                "ALERT_FORWARD_PATH",
+            ),
+            (
+                "e3",
+                "RVNL",
+                "BULLISH",
+                31.7,
+                "NORMAL_IV",
+                "LOW_TOXICITY",
+                "NORMAL_DAY",
+                "CORRUPTED_TRAILED_SL",
+            ),
+        ],
+    )
+    con.commit()
+    con.close()
+
+    eps = load_observed_trade_episodes(db_path=db_file)
+    assert len(eps) == 2
+    by_id = {e.event_id: e for e in eps}
+    assert by_id["e1"].direction == "BULLISH"
+    assert by_id["e1"].is_index is True
+    assert by_id["e2"].stage_passes["VPIN_NON_TOXIC"] is False
+    assert by_id["e2"].stage_passes["VIX_VERIFIED"] is False
+    assert "e3" not in by_id

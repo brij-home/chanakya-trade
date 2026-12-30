@@ -817,11 +817,16 @@ def test_modify_order_intent_paper_flow():
         )
         conn.commit()
 
+    from datetime import datetime
+    from config.constants import IST
+
+    midday = datetime(2026, 12, 30, 12, 0, 0, tzinfo=IST)
     modified = modify_order_intent(
         order_id=intent.order_id,
         new_price=1510.0,
         new_trigger_price=1510.0,
         new_quantity=15,
+        ref_dt=midday,
     )
 
     assert modified.price == 1510.0
@@ -837,7 +842,7 @@ def test_modify_order_intent_paper_flow():
         conn.commit()
 
     with pytest.raises(ValueError, match="non-modifiable status"):
-        modify_order_intent(intent.order_id, new_price=1520.0)
+        modify_order_intent(intent.order_id, new_price=1520.0, ref_dt=midday)
 
 
 def test_ratchet_stop_loss_on_milestone():
@@ -861,12 +866,15 @@ def test_ratchet_stop_loss_on_milestone():
         )
         conn.commit()
 
-    # Ratchet to breakeven at 2500.0
-    modified_orders = ratchet_stop_loss_on_milestone(
-        symbol="NSE:RELIANCE",
-        new_stop_loss=2500.0,
-        milestone="T1_ACHIEVED",
-    )
+    # Ratchet to breakeven at 2500.0 (outside CAS window)
+    from unittest.mock import patch
+
+    with patch("market.rule_schedule.is_cas_window", return_value=False):
+        modified_orders = ratchet_stop_loss_on_milestone(
+            symbol="NSE:RELIANCE",
+            new_stop_loss=2500.0,
+            milestone="T1_ACHIEVED",
+        )
 
     assert len(modified_orders) == 1
     assert modified_orders[0].order_id == intent.order_id

@@ -1015,7 +1015,14 @@ def test_hbcm_and_feature_bus_cover_midcpnifty():
     assert res_bull.total_heavyweights == 10
     assert res_bull.confluence_pass is False
 
-    lead = compute_constituent_lead_lag("MIDCPNIFTY", quotes_map=mock_quotes)
+    from datetime import datetime
+    from config.constants import IST
+
+    lead = compute_constituent_lead_lag(
+        "MIDCPNIFTY",
+        quotes_map=mock_quotes,
+        as_of_dt=datetime(2026, 12, 30, 12, 0, 0, tzinfo=IST),
+    )
     assert lead["status"] == "AVAILABLE"
     assert lead["lead_bias"] == "BEARISH_LEAD"
 

@@ -103,6 +103,33 @@ def run_weekly_truth_digest(
     except Exception as exc:
         report["reconciled_execution_truth"] = {"status": "UNAVAILABLE", "error": str(exc)[:120]}
 
+    # 6. Forward-Path Episode Ablation Summary (strictly ALERT_FORWARD_PATH, zero broker-fill claims)
+    try:
+        from research.ablation_harness import load_observed_trade_episodes, run_causal_ablation
+
+        eps = load_observed_trade_episodes()
+        ab_rep = run_causal_ablation(
+            eps,
+            stage_order=("BASELINE", "VIX_VERIFIED", "VPIN_NON_TOXIC", "INDEX_ONLY"),
+            min_obs=20,
+        )
+        report["forward_path_ablation"] = {
+            "status": ab_rep.get("status"),
+            "total_events": ab_rep.get("total_events", 0),
+            "stages": [
+                {
+                    "stage": s.get("stage"),
+                    "admitted_count": s.get("admitted_count"),
+                    "avg_net_r": s.get("avg_net_r"),
+                    "recommendation": s.get("recommendation"),
+                }
+                for s in (ab_rep.get("stages") or [])
+            ],
+            "provenance": "ALERT_FORWARD_PATH_ONLY",
+        }
+    except Exception as exc:
+        report["forward_path_ablation"] = {"status": "UNAVAILABLE", "error": str(exc)[:120]}
+
     out_path = _reports_dir() / f"weekly_truth_digest_{week_key}.json"
     atomic_write_json(out_path, report, indent=2, fsync=False)
 

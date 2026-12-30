@@ -136,11 +136,18 @@ def test_returns_70_for_non_breakout_type():
 
 
 def test_returns_70_normal_vix():
+    from datetime import datetime
+
+    from config.constants import IST
     from engine.alert_scrutiny import AlertScrutinyAuditor
 
     auditor = AlertScrutinyAuditor()
     alert = _make_alert("NIFTY", "SQUEEZE_BREAKOUT")
-    with patch("market.indices.get_vix", return_value=15.0):
+    midday = datetime(2026, 12, 30, 12, 0, 0, tzinfo=IST)
+    with (
+        patch("market.indices.get_vix", return_value=15.0),
+        patch("config.constants.now_ist", return_value=midday),
+    ):
         threshold = auditor._compute_regime_scrutiny_threshold(alert)
     assert threshold == 70
 
@@ -166,11 +173,18 @@ def test_returns_75_at_vix_12_4():
 
 
 def test_returns_70_at_vix_12_5_boundary():
+    from datetime import datetime
+
+    from config.constants import IST
     from engine.alert_scrutiny import AlertScrutinyAuditor
 
     auditor = AlertScrutinyAuditor()
     alert = _make_alert("NIFTY", "GAMMA_BLAST")
-    with patch("market.indices.get_vix", return_value=12.5):
+    midday = datetime(2026, 12, 30, 12, 0, 0, tzinfo=IST)
+    with (
+        patch("market.indices.get_vix", return_value=12.5),
+        patch("config.constants.now_ist", return_value=midday),
+    ):
         threshold = auditor._compute_regime_scrutiny_threshold(alert)
     assert threshold == 70
 

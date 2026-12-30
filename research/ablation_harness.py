@@ -294,3 +294,118 @@ def run_causal_ablation(
         },
         "provenance": "OBSERVED_EVENT_ABLATION",
     }
+
+
+_INDEX_ROOTS: frozenset[str] = frozenset(
+    {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "SENSEX", "BANKEX"}
+)
+
+
+def load_observed_trade_episodes(
+    *,
+    db_path: Optional[Any] = None,
+    allowed_provenance: Sequence[str] = ("ALERT_FORWARD_PATH",),
+) -> list[CandidateEventRecord]:
+    """Read-only loader mapping ``alerts.db:trade_episodes`` to ``CandidateEventRecord``.
+
+    Strictly excludes unverified/corrupted provenance rows and tags forward-path
+    alert outcomes transparently (never claims reconciled broker fills).
+    """
+    import sqlite3
+    from pathlib import Path
+
+    from config.paths import app_data_path
+    from storage.consolidated_topology import resolve_store_path
+
+    if db_path is not None:
+        target = Path(db_path)
+    else:
+        target = resolve_store_path("alerts", "chanakya_ledger.db")
+        if not target.exists():
+            target = app_data_path("alerts.db")
+    if not target.exists():
+        return []
+
+    prov_allow = tuple(str(p).upper().strip() for p in allowed_provenance if p)
+    placeholders = ",".join("?" for _ in prov_allow)
+    con = sqlite3.connect(f"file:{target}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    try:
+        has_tbl = con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='trade_episodes'"
+        ).fetchone()
+        if not has_tbl:
+            return []
+        rows = con.execute(
+            f"SELECT episode_id, symbol, direction, r_multiple, vix_regime, vpin_regime, "
+            f"day_archetype, provenance FROM trade_episodes "
+            f"WHERE UPPER(COALESCE(provenance,'')) IN ({placeholders})",
+            prov_allow,
+        ).fetchall()
+    finally:
+        con.close()
+
+    out: list[CandidateEventRecord] = []
+    for r in rows:
+        raw_r = r["r_multiple"]
+        if raw_r is None:
+            continue
+        try:
+            r_val = float(raw_r)
+        except (TypeError, ValueError):
+            continue
+        if not np.isfinite(r_val):
+            continue
+        sym = str(r["symbol"] or "").upper().strip()
+        raw_dir = str(r["direction"] or "NEUTRAL").upper().strip()
+        if raw_dir in ("LONG", "BUY", "BULL", "BULLISH"):
+            norm_dir = "BULLISH"
+        elif raw_dir in ("SHORT", "SELL", "BEAR", "BEARISH"):
+            norm_dir = "BEARISH"
+        else:
+            norm_dir = "NEUTRAL"
+        vix_r = str(r["vix_regime"] or "UNAVAILABLE").upper().strip()
+        vpin_r = str(r["vpin_regime"] or "UNAVAILABLE").upper().strip()
+        is_idx = sym in _INDEX_ROOTS
+        out.append(
+            CandidateEventRecord(
+                event_id=str(r["episode_id"] or ""),
+                symbol=sym,
+                is_index=is_idx,
+                direction=norm_dir,
+                dte_bucket="UNKNOWN",
+                time_bucket="UNKNOWN",
+                vix_regime=vix_r,
+                is_big_move=(r_val >= 1.5),
+                net_r=r_val,
+                stage_passes={
+                    "BASELINE": True,
+                    "VIX_VERIFIED": (vix_r not in ("", "UNAVAILABLE", "UNKNOWN")),
+                    "VPIN_NON_TOXIC": (vpin_r != "HIGH_TOXICITY"),
+                    "INDEX_ONLY": is_idx,
+                },
+            )
+        )
+    return out
+
+
+def main() -> int:
+    """CLI entrypoint: evaluate real ``trade_episodes`` causal ablation read-only."""
+    import json
+
+    from config.encoding import fix_windows_console
+
+    fix_windows_console()
+    episodes = load_observed_trade_episodes()
+    report = run_causal_ablation(
+        episodes,
+        stage_order=("BASELINE", "VIX_VERIFIED", "VPIN_NON_TOXIC", "INDEX_ONLY"),
+        min_obs=20,
+    )
+    report["source"] = "alerts.db:trade_episodes (ALERT_FORWARD_PATH_ONLY)"
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
