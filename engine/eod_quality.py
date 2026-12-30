@@ -326,10 +326,17 @@ def reconcile_eod_with_udiff_cm(
                 if to_quarantine:
                     conn.executemany(
                         """
-                        INSERT OR REPLACE INTO eod_data_quality_quarantine (
+                        INSERT INTO eod_data_quality_quarantine (
                             symbol, trade_date, reason, severity, action_taken,
                             old_close, new_close, details_json, detected_at
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(symbol, trade_date, reason) DO UPDATE SET
+                            severity = excluded.severity,
+                            action_taken = excluded.action_taken,
+                            old_close = excluded.old_close,
+                            new_close = excluded.new_close,
+                            details_json = excluded.details_json,
+                            detected_at = excluded.detected_at
                         """,
                         to_quarantine,
                     )
@@ -437,10 +444,17 @@ def quarantine_corrupt_renamed_collision(
             return {"status": "SKIPPED", "reason": "prices_consistent_no_collision"}
         conn.execute(
             """
-            INSERT OR REPLACE INTO eod_data_quality_quarantine (
+            INSERT INTO eod_data_quality_quarantine (
                 symbol, trade_date, reason, severity, action_taken,
                 old_close, new_close, details_json, detected_at
             ) VALUES (?, ?, 'RENAMED_SYMBOL_COLLISION', 'P0', 'REMOVED_CORRUPT_ALIAS_ROW', ?, ?, ?, ?)
+            ON CONFLICT(symbol, trade_date, reason) DO UPDATE SET
+                severity = excluded.severity,
+                action_taken = excluded.action_taken,
+                old_close = excluded.old_close,
+                new_close = excluded.new_close,
+                details_json = excluded.details_json,
+                detected_at = excluded.detected_at
             """,
             (
                 symbol,
@@ -530,10 +544,17 @@ def quarantine_commodity_unit_outlier_bars(
             ratio = round(float(cl) / mid, 4) if mid > 0 else 0.0
             conn.execute(
                 """
-                INSERT OR REPLACE INTO eod_data_quality_quarantine (
+                INSERT INTO eod_data_quality_quarantine (
                     symbol, trade_date, reason, severity, action_taken,
                     old_close, new_close, details_json, detected_at
                 ) VALUES (?, ?, 'COMMODITY_UNIT_COLLISION', 'P0', 'REMOVED_ISOLATED_UNIT_OUTLIER', ?, NULL, ?, ?)
+                ON CONFLICT(symbol, trade_date, reason) DO UPDATE SET
+                    severity = excluded.severity,
+                    action_taken = excluded.action_taken,
+                    old_close = excluded.old_close,
+                    new_close = excluded.new_close,
+                    details_json = excluded.details_json,
+                    detected_at = excluded.detected_at
                 """,
                 (
                     str(sym),

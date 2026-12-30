@@ -95,10 +95,14 @@ def test_episodic_memory_captures_cached_unified_regime(
         lambda s: snap if s == "NIFTY" else None,
     )
 
+    from datetime import datetime
+
+    from config.constants import IST
+
     store = EpisodicTradeMemoryStore(db_path=tmp_path / "ep.db")
     ep = TradeEpisode(
         episode_id="ep-test-1",
-        session_date="2026-12-29",
+        session_date=datetime.now(IST).strftime("%Y-%m-%d"),
         symbol="NIFTY",
         direction="LONG",
         entry_price=26000.0,
