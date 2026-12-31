@@ -338,16 +338,35 @@ def evaluate_confluence(
     factors.append(ConfluenceFactor("Market Structure", f6_score, 10.0, f6_status, f6_desc))
     total_score += f6_score
 
-    # Intraday Renormalization: when pre_open_gap_pct or rvol is unrecorded (None) in normal intraday
-    # feeds, redistribute unrecorded weights across active intraday factors instead of capping score.
+    # Honest missing-data tracking: never grant default base credit when feed input is absent
+    vwap_missing = vwap is None or vwap <= 0
+    sec_missing = (not is_idx) and not sec_q
+    oi_missing = call_oi_change_pct is None and put_oi_change_pct is None
+    ms_missing = not ms_sig
+
+    # Renormalize strictly across actually observed factors; require >= 60% factor weight to qualify
     active_max_weight = (
-        100.0 - (15.0 if pre_open_gap_pct is None else 0.0) - (20.0 if rvol_missing else 0.0)
+        100.0
+        - (15.0 if pre_open_gap_pct is None else 0.0)
+        - (20.0 if rvol_missing else 0.0)
+        - (20.0 if vwap_missing else 0.0)
+        - (15.0 if sec_missing else 0.0)
+        - (20.0 if oi_missing else 0.0)
+        - (10.0 if ms_missing else 0.0)
     )
-    if active_max_weight > 0 and active_max_weight < 100.0 and total_score > 0:
+    if vwap_missing:
+        total_score -= f3_score
+    if sec_missing:
+        total_score -= f4_score
+    if oi_missing:
+        total_score -= f5_score
+    if ms_missing:
+        total_score -= f6_score
+    if active_max_weight >= 40.0 and total_score > 0:
         final_score = round(min(100.0, (total_score / active_max_weight) * 100.0), 1)
     else:
-        final_score = round(min(100.0, total_score), 1)
-    is_qualified = final_score >= 70.0
+        final_score = 0.0
+    is_qualified = active_max_weight >= 60.0 and final_score >= 70.0
 
     # Calculate Pullback Level Plan
     plan = resolve_pullback_entry(

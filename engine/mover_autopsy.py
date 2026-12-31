@@ -776,13 +776,14 @@ class MoverAutopsyEngine:
         # Market regime assessment (never fabricate 14.0 when VIX is unavailable)
         market_regime = "VIX_UNAVAILABLE"
         try:
+            from config.quant_policy import VIX_COMPRESSED_MAX
             from market.quotes import get_ltp
 
             vix = get_ltp("NSE:INDIA VIX")
             if vix and vix > 0:
                 if vix > 19.0:
                     market_regime = "HIGH_VIX_CHOPPY"
-                elif vix < 12.5:
+                elif vix < VIX_COMPRESSED_MAX:
                     market_regime = "LOW_VIX_EXPANSION"
                 else:
                     market_regime = "NORMAL_TRENDING"

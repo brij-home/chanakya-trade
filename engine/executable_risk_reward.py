@@ -227,7 +227,7 @@ def calculate_net_executable_rr(
 
     # 2. Option Premium Scenario R:R
     opt_scenario_rr = None
-    if segment in ("OPTIONS", "NFO", "BFO"):
+    if str(segment or "").upper() in ("OPTIONS", "OPT", "NFO", "BFO", "FNO_INDEX", "FNO_STOCK"):
         if valid_anchors and gross_risk > 0 and gross_reward > 0:
             opt_scenario_rr = round(gross_reward / gross_risk, 2)
 
@@ -403,9 +403,11 @@ def calculate_net_executable_rr(
     if tot_charges is not None:
         charges_per_unit = tot_charges / qty
         for bps in (10.0, 25.0, 50.0):
-            s_pts = p_entry * (bps / 10000.0)
-            s_rew = max(0.0, gross_reward - (s_pts * 2.0) - charges_per_unit)
-            s_rsk = max(0.05, gross_risk + (s_pts * 2.0) + charges_per_unit)
+            s_entry = p_entry * (bps / 10000.0)
+            s_exit_t = p_tgt * (bps / 10000.0)
+            s_exit_s = p_sl * (bps / 10000.0)
+            s_rew = max(0.0, gross_reward - (s_entry + s_exit_t) - charges_per_unit)
+            s_rsk = max(0.05, gross_risk + (s_entry + s_exit_s) + charges_per_unit)
             sensitivity[f"{int(bps)}bps_slippage_rr"] = round(s_rew / s_rsk, 2)
     else:
         for bps in (10.0, 25.0, 50.0):
@@ -457,7 +459,8 @@ def rank_desk_opportunities(
         tier_str = str(c.get("conviction_tier", "") or "").upper()
         tier_score = 3 if "APEX" in tier_str else (2 if "HIGH" in tier_str else 1)
 
-        net_rr = float(c.get("executable_indicative_rr") or c.get("rr") or 0.0)
+        raw_exec_rr = c.get("executable_indicative_rr")
+        net_rr = float(raw_exec_rr if raw_exec_rr is not None else (c.get("rr") or 0.0))
 
         # Sort descending by (is_index, not_over_exposed, tier_score, net_rr)
         return (is_idx, has_exp, tier_score, net_rr)

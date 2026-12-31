@@ -232,34 +232,7 @@ def _classify_discrete_market_regime(
 
     # ── Regime Decision Logic ───────────────────────────────────────────────
 
-    # Regime 4: Macro Shock
-    if (vix_val is not None and vix_val >= 19.0) or macro_score <= -50.0:
-        return MarketRegimeClassification(
-            regime="MACRO_SHOCK",
-            vix=vix_val,
-            is_orb_trapped=is_orb_trapped,
-            is_expiry_session=is_afternoon_expiry,
-            min_scrutiny_score=85,
-            dominant_bias="CAPITAL_PRESERVATION",
-            guidance="Extreme macro/volatility shock. Strict defined-risk hedged spreads mandated; reduce size 50%.",
-            active_detectors=["DEFINED_RISK_NEUTRAL", "CIRCUIT_WARNING"],
-            suppressed_detectors=["SQUEEZE_BREAKOUT", "OPTIONS_MOMENTUM"],
-        )
-
-    # Regime 3: Volatility Expansion Expiry
-    if is_afternoon_expiry and vix_val is not None and vix_val >= 12.0:
-        return MarketRegimeClassification(
-            regime="VOLATILITY_EXPANSION_EXPIRY",
-            vix=vix_val,
-            is_orb_trapped=is_orb_trapped,
-            is_expiry_session=True,
-            min_scrutiny_score=75,
-            dominant_bias="GAMMA_DRIVEN",
-            guidance="Expiry day gamma expansion active. Fast-paced options unwinding setups prioritized.",
-            active_detectors=["GAMMA_BLAST", "OPTIONS_MOMENTUM", "INTRADAY_SPARK"],
-            suppressed_detectors=["MULTIBAGGER", "DEFINED_RISK_NEUTRAL"],
-        )
-
+    # Fail closed on missing LIVE India VIX BEFORE evaluating macro shock
     if vix_val is None:
         return MarketRegimeClassification(
             regime="UNAVAILABLE",
@@ -273,6 +246,34 @@ def _classify_discrete_market_regime(
             suppressed_detectors=["ALL_DIRECTIONAL_BREAKOUTS"],
             data_status="UNAVAILABLE",
             unavailable_reasons=["FRESH_LIVE_INDIA_VIX_MISSING"],
+        )
+
+    # Regime 4: Macro Shock
+    if vix_val >= 19.0 or macro_score <= -50.0:
+        return MarketRegimeClassification(
+            regime="MACRO_SHOCK",
+            vix=vix_val,
+            is_orb_trapped=is_orb_trapped,
+            is_expiry_session=is_afternoon_expiry,
+            min_scrutiny_score=85,
+            dominant_bias="CAPITAL_PRESERVATION",
+            guidance="Extreme macro/volatility shock. Strict defined-risk hedged spreads mandated; reduce size 50%.",
+            active_detectors=["DEFINED_RISK_NEUTRAL", "CIRCUIT_WARNING"],
+            suppressed_detectors=["SQUEEZE_BREAKOUT", "OPTIONS_MOMENTUM"],
+        )
+
+    # Regime 3: Volatility Expansion Expiry
+    if is_afternoon_expiry and vix_val >= 12.0:
+        return MarketRegimeClassification(
+            regime="VOLATILITY_EXPANSION_EXPIRY",
+            vix=vix_val,
+            is_orb_trapped=is_orb_trapped,
+            is_expiry_session=True,
+            min_scrutiny_score=75,
+            dominant_bias="GAMMA_DRIVEN",
+            guidance="Expiry day gamma expansion active. Prefer defined-risk spreads for afternoon gamma unwinding.",
+            active_detectors=["GAMMA_BLAST", "OPTIONS_MOMENTUM", "INTRADAY_SPARK"],
+            suppressed_detectors=["MULTIBAGGER", "DEFINED_RISK_NEUTRAL"],
         )
 
     # Regime 2b / 2c: Benchmark Institutional Distribution vs Symmetric Accumulation
@@ -866,7 +867,7 @@ def evaluate_regime_adaptation(
                     )
             elif atype in ("OPENING_DRIVE", "AFTERNOON_THRUST", "SQUEEZE_BREAKOUT"):
                 rvol_floor = 1.60 if sector_rs_leading else 2.50
-                if rvol < rvol_floor:
+                if not has_structural_sweep and rvol < rvol_floor:
                     tag = (
                         "Leading/Defensive Sector Decoupler"
                         if sector_rs_leading
@@ -905,7 +906,7 @@ def evaluate_regime_adaptation(
                     str(symbol or "").upper().replace("NSE:", "").replace("BSE:", "").strip()
                 )
                 is_idx_root = clean_sym_u in FNO_INDEX_ROOTS
-                rvol_floor = 1.60 if sector_rs_lagging else 2.20
+                rvol_floor = 1.60 if sector_rs_lagging else 2.50
                 if not has_structural_sweep and rvol < rvol_floor:
                     if is_idx_root:
                         tag = "Index Underlying"

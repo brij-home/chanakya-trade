@@ -20,6 +20,7 @@ import logging
 from dataclasses import asdict, dataclass
 from typing import Any, Optional
 
+from config.quant_policy import VIX_NORMAL_MAX
 from engine.alert_identity import canonical_alert_symbol
 
 logger = logging.getLogger("engine.index_payoff_router")
@@ -128,7 +129,12 @@ def select_optimal_index_payoff(
         )
 
     # 4. Event shock / Ultra-compressed coil with low/moderate IV -> 1x2 Ratio Backspread
-    elif is_event_window and is_compressed and dte_val >= 2 and (vix is None or float(vix) <= 17.5):
+    elif (
+        is_event_window
+        and is_compressed
+        and dte_val >= 2
+        and (vix is None or float(vix) <= VIX_NORMAL_MAX)
+    ):
         chosen = "RATIO_BACKSPREAD"
         mandate = "SPREAD_PREFERRED"
         free_roll_r = None

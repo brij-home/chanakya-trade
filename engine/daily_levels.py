@@ -647,10 +647,17 @@ class DailyLevelsStore:
         cpr_width_pct = abs(cpr_tc - cpr_bc) / max(1.0, cpr_pivot) * 100.0
 
         is_index = clean in BENCHMARK_INDICES
-        is_narrow = cpr_width_pct <= (
-            0.22 if clean in ("BANKNIFTY", "SENSEX", "BANKEX") else (0.15 if is_index else 0.25)
-        )
-        is_wide = cpr_width_pct >= (0.35 if is_index else 0.60)
+        try:
+            from engine.index_calibration import get_calibrated_cpr_thresholds
+
+            narrow_thr, wide_thr = get_calibrated_cpr_thresholds(clean, is_index=is_index)
+        except Exception:
+            narrow_thr = (
+                0.22 if clean in ("BANKNIFTY", "SENSEX", "BANKEX") else (0.15 if is_index else 0.25)
+            )
+            wide_thr = 0.35 if is_index else 0.60
+        is_narrow = cpr_width_pct <= narrow_thr
+        is_wide = cpr_width_pct >= wide_thr
         cpr_regime = (
             "NARROW_CPR (Trend Day Expected)"
             if is_narrow

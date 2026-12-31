@@ -98,13 +98,15 @@ def run_vix_and_options_gates(ctx: Tier1Context) -> tuple[bool, str, dict[str, b
         )
         req_rr = 0.25 if is_credit_like else min(req_rr, 1.0)
 
-    # Extreme Tail Risk Gate: If VIX > 25.0, naked option buying carries extreme IV crush hazard
-    if vix_val and vix_val > 25.0 and is_option_premium_levels:
+    # Extreme Tail Risk Gate: If VIX > canonical VIX_ELEVATED_MAX (24.0), naked option buying carries extreme IV crush hazard
+    from config.quant_policy import VIX_ELEVATED_MAX
+
+    if vix_val and vix_val > VIX_ELEVATED_MAX and is_option_premium_levels:
         act = str((getattr(alert, "actionable_plan", None) or {}).get("action", "")).upper()
         if "BUY" in act and "SPREAD" not in act:
             return (
                 False,
-                f"VIX Tail Risk Veto: India VIX {vix_val:.1f} > 25 (Extreme IV crush risk on naked option buying). Mandate defined-risk spread structure.",
+                f"VIX Tail Risk Veto: India VIX {vix_val:.1f} > {VIX_ELEVATED_MAX:.1f} (Extreme IV crush risk on naked option buying). Mandate defined-risk spread structure.",
                 flags,
             )
 

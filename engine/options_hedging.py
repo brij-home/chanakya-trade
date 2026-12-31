@@ -172,7 +172,9 @@ def classify_vix_strategy_regime(vix: Optional[float] = None) -> VIXStrategyRegi
             description="India VIX unavailable: neutral posture with zero synthetic VIX baseline.",
         )
 
-    if current_vix < 12.0:
+    from config.quant_policy import VIX_COMPRESSED_MAX, VIX_ELEVATED_MAX, VIX_NORMAL_MAX
+
+    if current_vix < VIX_COMPRESSED_MAX:
         return VIXStrategyRegime(
             regime="ULTRA_LOW_IV",
             vix=round(current_vix, 2),
@@ -181,7 +183,7 @@ def classify_vix_strategy_regime(vix: Optional[float] = None) -> VIXStrategyRegi
             delta_target_long=0.68,
             description="Ultra-low IV: Option premiums underpriced. Prioritize Deep ITM (Delta ~0.65-0.70) as synthetic futures with near-zero theta drag.",
         )
-    if current_vix <= 17.5:
+    if current_vix <= VIX_NORMAL_MAX:
         return VIXStrategyRegime(
             regime="NORMAL_IV",
             vix=round(current_vix, 2),
@@ -190,7 +192,7 @@ def classify_vix_strategy_regime(vix: Optional[float] = None) -> VIXStrategyRegi
             delta_target_long=0.55,
             description="Optimal IV environment: Standard ATM / 1-ITM strike selection. Spreads mandated during midday theta grind (11:15-13:15 IST) or on wide CPR.",
         )
-    if current_vix <= 25.0:
+    if current_vix <= VIX_ELEVATED_MAX:
         return VIXStrategyRegime(
             regime="INFLATED_IV",
             vix=round(current_vix, 2),
@@ -205,7 +207,7 @@ def classify_vix_strategy_regime(vix: Optional[float] = None) -> VIXStrategyRegi
         mandate_spread=True,
         preferred_moneyness="SPREAD_MANDATORY",
         delta_target_long=0.45,
-        description="Tail Risk IV (>25.0): Extreme volatility hazard. Mandatory defined-risk spreads with 50% position sizing haircut.",
+        description=f"Tail Risk IV (>{VIX_ELEVATED_MAX:.1f}): Extreme volatility hazard. Mandatory defined-risk spreads with 50% position sizing haircut.",
     )
 
 

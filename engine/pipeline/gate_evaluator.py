@@ -8,6 +8,7 @@ Meta-Labeler Half-Kelly 0-lot cost gate, and CoherenceGate.
 from __future__ import annotations
 
 import logging
+import math
 import os
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -258,15 +259,25 @@ def evaluate_unified_candidate_gates(
             is_spread_setup and ((exp_val is None) or (float(exp_val) >= -0.15))
         )
         if not proven_negative_naked and mild_spread_eligible:
-            lots = max(1, int(round(budget_lots * 0.50)))
-            shadow_quarantined = False
-            exp_txt = f" (OOS net_exp={exp_val:+.2f}R)" if isinstance(exp_val, (int, float)) else ""
-            reason = (
-                f"Policy ACCEPTED (Adaptive PROBATION 0.50x on {t_family or atype}{exp_txt}: "
-                f"defined-risk spread)"
+            # Preserve 0-lot floor: floor() instead of max(1, round(...)) so 1-lot budgets aren't immune to 0.50x cuts
+            lots = (
+                int(math.floor(budget_lots * 0.50))
+                if budget_lots >= 2
+                else (1 if budget_lots == 1 and exp_val is None else 0)
             )
-            if isinstance(metrics, dict):
-                metrics["tournament_adaptation"] = "ADAPTIVE_PROBATION_REDUCED_SIZE"
+            shadow_quarantined = lots == 0
+            exp_txt = f" (OOS net_exp={exp_val:+.2f}R)" if isinstance(exp_val, (int, float)) else ""
+            if lots > 0:
+                reason = (
+                    f"Policy ACCEPTED (Adaptive PROBATION 0.50x on {t_family or atype}{exp_txt}: "
+                    f"defined-risk spread)"
+                )
+                if isinstance(metrics, dict):
+                    metrics["tournament_adaptation"] = "ADAPTIVE_PROBATION_REDUCED_SIZE"
+            else:
+                accepted = False
+                quarantine_reason = f"0-lot reduction floor on {t_family or atype}{exp_txt}: 0.50x of budget {budget_lots} lot yields 0 lots."
+                reason = quarantine_reason
         else:
             accepted = False
             lots = 0
@@ -275,8 +286,9 @@ def evaluate_unified_candidate_gates(
             quarantine_reason = f"Tournament SHADOW_QUARANTINE on {t_family or getattr(alert, 'alert_type', 'UNKNOWN')}{exp_txt}: restricted to shadow tracking."
             reason = quarantine_reason
     elif accepted and t_gov == "PROBATION" and lots > 0:
-        lots = max(1, int(round(lots * max(0.25, min(0.75, bandit_weight)))))
-        reason = f"Policy ACCEPTED (Bandit PROBATION sizing {bandit_weight:.2f}x on {t_family or getattr(alert, 'alert_type', 'UNKNOWN')})"
+        eff_mult = max(0.25, min(0.75, bandit_weight))
+        lots = int(math.floor(lots * eff_mult)) if lots >= 2 else lots
+        reason = f"Policy ACCEPTED (Bandit PROBATION sizing {eff_mult:.2f}x on {t_family or getattr(alert, 'alert_type', 'UNKNOWN')})"
     elif (
         enforce_calibrated_meta_gate
         and meta_res.status == "CALIBRATED"

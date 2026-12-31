@@ -18,6 +18,7 @@ from config.quant_policy import (
     CHOP_SEVERE_MIN,
     CHOP_TRENDING_MAX,
     VIX_ELEVATED_MAX,
+    VIX_NORMAL_MAX,
 )
 from market.single_flight_cache import BoundedTTLCache
 
@@ -106,8 +107,10 @@ def _compute_soft_regime_probs(
     if live_vix is not None and live_vix > 0:
         if live_vix > VIX_ELEVATED_MAX:
             p_shock += 2.0
-        elif live_vix > 17.5:
-            p_shock += 0.6 * ((float(live_vix) - 17.5) / max(1.0, VIX_ELEVATED_MAX - 17.5))
+        elif live_vix > VIX_NORMAL_MAX:
+            p_shock += 0.6 * (
+                (float(live_vix) - VIX_NORMAL_MAX) / max(1.0, VIX_ELEVATED_MAX - VIX_NORMAL_MAX)
+            )
     # Fallback anchor strictly from active discrete state when continuous metrics are sparse
     if (p_trend + p_bal + p_shock) <= 1e-6:
         if active_state in ("TREND", "BREAKOUT_TRANSITION"):
@@ -275,7 +278,8 @@ def update_unified_regime_state(
                 reason = f"Hysteresis holding {active_state} ({streak}/{req_confirm} toward {raw_state})."
 
     prefer_spread = bool(
-        active_state in ("SHOCK_EVENT", "EXHAUSTION") or (live_vix is not None and live_vix >= 17.5)
+        active_state in ("SHOCK_EVENT", "EXHAUSTION")
+        or (live_vix is not None and live_vix >= VIX_NORMAL_MAX)
     )
     soft_probs = _compute_soft_regime_probs(
         active_state=active_state,
