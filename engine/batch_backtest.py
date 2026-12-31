@@ -30,6 +30,7 @@ from config.constants import IST_ZONE
 
 import concurrent.futures
 import logging
+import math
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -488,22 +489,31 @@ class BatchBacktester:
 
     @staticmethod
     def _compute_sortino(result: BacktestResult) -> Optional[float]:
-        """Compute annualized Sortino ratio from trade P&L percentages."""
+        """Compute Sortino ratio using true semi-deviation below MAR=0 over ALL trades."""
         if not result.trades or len(result.trades) < 3:
             return None
         returns = np.array([t.pnl_pct for t in result.trades], dtype=float)
-        downside = returns[returns < 0]
-        if len(downside) < 2:
-            return None
-        downside_std = float(np.std(downside, ddof=1))
-        if downside_std == 0:
+        downside_sq = np.minimum(returns, 0.0) ** 2
+        downside_dev = float(np.sqrt(np.mean(downside_sq)))
+        if downside_dev <= 1e-9:
             return None
         mean_ret = float(returns.mean())
-        # Approximate annualization: assume ~20 trades/year
-        trades_per_year = max(1, len(returns) / max(1, result.total_trades / 20))
-        annualized_mean = mean_ret * trades_per_year
-        annualized_downside = downside_std * (trades_per_year**0.5)
-        return round(annualized_mean / annualized_downside, 2)
+        # Derive actual trades/year from trade entry/exit dates when available (never hardcode 20)
+        dates = []
+        for t in result.trades:
+            dt_v = getattr(t, "entry_date", None) or getattr(t, "exit_date", None)
+            if dt_v is not None:
+                dates.append(dt_v)
+        trades_per_year = 20.0
+        if len(dates) >= 2:
+            try:
+                ts = pd.to_datetime(dates)
+                span_days = float((ts.max() - ts.min()).total_seconds() / 86400.0)
+                if span_days >= 7.0:
+                    trades_per_year = max(1.0, min(252.0, len(returns) * (365.25 / span_days)))
+            except Exception:
+                trades_per_year = 20.0
+        return round((mean_ret / downside_dev) * math.sqrt(trades_per_year), 2)
 
     def _persist(self, report: BatchBacktestReport) -> None:
         """Persist batch report to SQLite for crash-resume and historical comparison."""

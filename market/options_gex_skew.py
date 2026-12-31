@@ -180,6 +180,36 @@ def compute_chain_gex(
         if cum_gex >= 0:
             flip_strike = s
             break
+    gex_flip_method = "CUMULATIVE_STRIKE_FALLBACK"
+    zero_gamma_short_both: Optional[float] = None
+    spot_shifted_summary: Optional[dict[str, Any]] = None
+    try:
+        from analysis.spot_shifted_gex import compute_spot_shifted_zero_gamma
+
+        ss_contracts = [
+            {
+                "strike": float(_field(c, "strike", 0.0) or 0.0),
+                "option_type": str(_field(c, "option_type", "") or "").upper(),
+                "oi": float(_field(c, "oi", 0) or _field(c, "open_interest", 0) or 0),
+                "iv_decimal": (
+                    float(_field(c, "iv", 0.0) or 0.0) / 100.0
+                    if float(_field(c, "iv", 0.0) or 0.0) > 2.0
+                    else float(_field(c, "iv", 0.0) or 0.0)
+                ),
+                "t_years": 4.0 / 365.25,
+                "lot_size": float(resolved_lot),
+            }
+            for c in chain
+        ]
+        ss_res = compute_spot_shifted_zero_gamma(ss_contracts, spot, risk_free_rate=RISK_FREE_RATE)
+        if ss_res is not None:
+            spot_shifted_summary = ss_res.to_dict()
+            zero_gamma_short_both = ss_res.zero_gamma_short_both
+            if ss_res.zero_gamma_long_call_short_put is not None:
+                flip_strike = float(ss_res.zero_gamma_long_call_short_put)
+                gex_flip_method = "SPOT_SHIFTED_BS_GRID"
+    except Exception as exc_ss:
+        logger.debug("[market.options] Spot-shifted GEX delegation skipped: %s", exc_ss)
 
     is_acceleration = net_gex < 0 or (net_gex >= 0 and spot < flip_strike)
     regime = "NEGATIVE_GAMMA_ACCELERATION" if is_acceleration else "POSITIVE_GAMMA_PIN"
@@ -203,10 +233,19 @@ def compute_chain_gex(
         "net_gex": round(net_gex, 2),
         "call_gex": round(total_call_gex, 2),
         "put_gex": round(total_put_gex, 2),
+        "net_gex_cr": round(net_gex / 1e7, 4),
+        "call_gex_cr": round(total_call_gex / 1e7, 4),
+        "put_gex_cr": round(total_put_gex / 1e7, 4),
+        "gex_unit": "INR_RAW_LEGACY_USE_CR_FIELDS",
+        "gex_assumption": "DEALER_LONG_CALL_SHORT_PUT_PROXY",
+        "dex_vanna_charm_assumption": "DEALER_SHORT_BOTH_SIDES_PROXY",
         "call_wall": round(call_wall, 2),
         "put_wall": round(put_wall, 2),
         "gamma_regime": regime,
         "gex_flip_strike": round(flip_strike, 2),
+        "gex_flip_method": gex_flip_method,
+        "zero_gamma_short_both": zero_gamma_short_both,
+        "spot_shifted_gex": spot_shifted_summary,
         "is_acceleration_zone": bool(is_acceleration),
         "net_dex": round(net_dex, 2),
         "call_dex": round(total_call_dex, 2),
@@ -356,6 +395,8 @@ def compute_options_iv_skew(
         if solved_otm_p:
             otm_p_iv = round(solved_otm_p * 100.0, 2)
 
+    # Note: wing_skew is (OTM Call IV - OTM Put IV); negative = put wing richer (normal equity/index skew).
+    # calculate_25delta_skew uses the institutional Put - Call convention (positive = put wing richer).
     wing_skew = round(otm_c_iv - otm_p_iv, 2) if (otm_c_iv > 0 and otm_p_iv > 0) else 0.0
 
     from engine.iv_surface import calculate_25delta_skew
@@ -392,6 +433,7 @@ def compute_options_iv_skew(
         "otm_call_iv": otm_c_iv,
         "otm_put_iv": otm_p_iv,
         "wing_skew": wing_skew,
+        "wing_skew_definition": "otm_call_iv_minus_otm_put_iv (negative = put wing richer)",
         "skew_25d": skew_25d,
         "regime": regime,
         "spread_pricing_edge": edge,

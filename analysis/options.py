@@ -4,7 +4,7 @@ analysis/options.py
 Options analytics: Black-Scholes Greeks, IV, IV Rank, payoff, PCR.
 Uses py_vollib for Black-Scholes calculations.
 
-All prices in INR. Rates in decimals (0.065 = 6.5%).
+All prices in INR. Rates in decimals via config.constants.RISK_FREE_RATE (6.11% 91d T-bill SSOT).
 """
 
 from __future__ import annotations

@@ -575,7 +575,8 @@ def black_scholes_price_and_greeks(
         "charm": round(charm_daily, 6),
         "is_otm": is_otm,
         "charm_decay_risk": is_otm and abs(charm_daily) >= 0.01,
-        "vanna_collapse_risk": is_otm and vanna > 0.005,
+        "vanna_collapse_risk": is_otm
+        and ((is_call and vanna > 0.005) or ((not is_call) and vanna < -0.005)),
         "d1": round(g["d1"], 4),
         "d2": round(g["d2"], 4),
     }

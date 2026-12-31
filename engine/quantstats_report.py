@@ -146,14 +146,15 @@ def key_metrics(
             qs = None
 
     if qs is None:
-        # Pure-Python fallback
-        mean_ret = float(s.mean())
+        # Pure-Python fallback: excess returns over daily rf & true semi-deviation below MAR
+        rf_daily = float(rf or 0.0) / 252.0
+        excess = s - rf_daily
+        mean_exc = float(excess.mean())
         std_ret = float(s.std(ddof=1)) if len(s) > 1 else 0.0
-        downside = s[s < 0.0]
-        downside_std = float(downside.std(ddof=1)) if len(downside) > 1 else 0.0
+        downside_dev = float(np.sqrt(np.mean(np.minimum(excess.to_numpy(dtype=float), 0.0) ** 2)))
 
-        sharpe = (mean_ret / std_ret * math.sqrt(252)) if std_ret > 1e-9 else 0.0
-        sortino = (mean_ret / downside_std * math.sqrt(252)) if downside_std > 1e-9 else 0.0
+        sharpe = (mean_exc / std_ret * math.sqrt(252)) if std_ret > 1e-9 else 0.0
+        sortino = (mean_exc / downside_dev * math.sqrt(252)) if downside_dev > 1e-9 else 0.0
         vol_ann = std_ret * math.sqrt(252) * 100.0
 
         cum = (1.0 + s).cumprod()
@@ -167,7 +168,8 @@ def key_metrics(
             if total_ret > -1.0
             else -100.0
         )
-        calmar = abs(cagr / max_dd) if abs(max_dd) > 1e-9 else 0.0
+        # Signed Calmar (negative CAGR preserves negative Calmar instead of abs() flipping positive)
+        calmar = (cagr / abs(max_dd)) if abs(max_dd) > 1e-9 else 0.0
 
     # Period Win Rate (% profitable days)
     pos_periods = (s > 0.0).sum()

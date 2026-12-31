@@ -244,8 +244,11 @@ def vectorized_compute_gex(
     gamma_arr = np.array(gamma_list, dtype=np.float64)
     t_years_arr = np.array(t_years_list, dtype=np.float64)
 
-    # Determine implied volatility in decimal (strictly use sourced IV; 0.0 when only broker gamma provided)
-    sigmas_arr = np.where(iv_arr > 0, np.clip(iv_arr / 100.0, 0.08, 2.5), np.nan)
+    # Handle decimal vs percentage IV inputs explicitly without corrupting valid low/high IVs
+    pos_ivs = iv_arr[iv_arr > 0]
+    iv_is_pct = bool(len(pos_ivs) > 0 and float(np.nanmedian(pos_ivs)) > 2.0)
+    iv_dec_arr = np.where(iv_arr > 0, (iv_arr / 100.0) if iv_is_pct else iv_arr, np.nan)
+    sigmas_arr = np.where(np.isfinite(iv_dec_arr), np.clip(iv_dec_arr, 0.01, 4.0), np.nan)
     r = RISK_FREE_RATE
 
     # Compute vectorized Greeks for the entire chain
@@ -279,6 +282,9 @@ def vectorized_compute_gex(
     total_call_gex = float(np.nansum(notional_gamma[call_mask]))
     total_put_gex = float(np.nansum(notional_gamma[put_mask]))
     net_gex = total_call_gex - total_put_gex
+    total_call_gex_cr = total_call_gex / 1e7
+    total_put_gex_cr = total_put_gex / 1e7
+    net_gex_cr = net_gex / 1e7
 
     total_call_dex = float(np.nansum(dex_cr[call_mask]))
     total_put_dex = float(np.nansum(dex_cr[put_mask]))
@@ -319,7 +325,7 @@ def vectorized_compute_gex(
     # Put Wall (Maximum Put GEX — strong dealer buying support)
     put_wall = max(strike_put_gex.items(), key=lambda x: x[1])[0] if strike_put_gex else spot
 
-    # Gamma Flip Strike (where cumulative net GEX transitions between positive and negative)
+    # Prefer vectorized spot-shifted Net_GEX(S') = 0 solver; keep cumulative-strike scan strictly as fallback
     sorted_strikes = sorted(strike_gex.keys())
     cum_gex = 0.0
     flip_strike = spot
@@ -328,6 +334,32 @@ def vectorized_compute_gex(
         if cum_gex >= 0:
             flip_strike = s
             break
+    gex_flip_method = "CUMULATIVE_STRIKE_FALLBACK"
+    zero_gamma_short_both: float | None = None
+    spot_shifted_summary: dict[str, Any] | None = None
+    try:
+        from analysis.spot_shifted_gex import compute_spot_shifted_zero_gamma
+
+        ss_contracts = [
+            {
+                "strike": float(strikes_arr[i]),
+                "option_type": "CE" if is_call_arr[i] else "PE",
+                "oi": float(oi_arr[i]),
+                "iv_decimal": float(sigmas_arr[i]) if np.isfinite(sigmas_arr[i]) else 0.0,
+                "t_years": float(t_years_arr[i]) if np.isfinite(t_years_arr[i]) else 0.0,
+                "lot_size": float(resolved_lot),
+            }
+            for i in range(n_contracts)
+        ]
+        ss_res = compute_spot_shifted_zero_gamma(ss_contracts, spot, risk_free_rate=r)
+        if ss_res is not None:
+            spot_shifted_summary = ss_res.to_dict()
+            zero_gamma_short_both = ss_res.zero_gamma_short_both
+            if ss_res.zero_gamma_long_call_short_put is not None:
+                flip_strike = float(ss_res.zero_gamma_long_call_short_put)
+                gex_flip_method = "SPOT_SHIFTED_BS_GRID"
+    except Exception as exc_ss:
+        logger.debug("[vectorized_greeks] Spot-shifted GEX delegation skipped: %s", exc_ss)
 
     is_acceleration = net_gex < 0 or (net_gex >= 0 and spot < flip_strike)
     regime = "NEGATIVE_GAMMA_ACCELERATION" if is_acceleration else "POSITIVE_GAMMA_PIN"
@@ -352,10 +384,19 @@ def vectorized_compute_gex(
         "net_gex": round(net_gex, 2),
         "call_gex": round(total_call_gex, 2),
         "put_gex": round(total_put_gex, 2),
+        "net_gex_cr": round(net_gex_cr, 4),
+        "call_gex_cr": round(total_call_gex_cr, 4),
+        "put_gex_cr": round(total_put_gex_cr, 4),
+        "gex_unit": "INR_RAW_LEGACY_USE_CR_FIELDS",
+        "gex_assumption": "DEALER_LONG_CALL_SHORT_PUT_PROXY",
+        "dex_vanna_charm_assumption": "DEALER_SHORT_BOTH_SIDES_PROXY",
         "call_wall": round(call_wall, 2),
         "put_wall": round(put_wall, 2),
         "gamma_regime": regime,
         "gex_flip_strike": round(flip_strike, 2),
+        "gex_flip_method": gex_flip_method,
+        "zero_gamma_short_both": zero_gamma_short_both,
+        "spot_shifted_gex": spot_shifted_summary,
         "is_acceleration_zone": bool(is_acceleration),
         "net_dex": round(net_dex, 2),
         "call_dex": round(total_call_dex, 2),

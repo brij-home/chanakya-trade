@@ -77,9 +77,11 @@ def run_portfolio_monte_carlo(
     time_horizon_days: int = 21,  # 1 trading month (~21 days)
     num_paths: int = 10_000,
     seed: Optional[int] = None,
+    student_t_df: Optional[float] = 6.0,
+    stress_corr_blend: float = 0.0,
 ) -> MonteCarloSimulationResult:
     """
-    Execute a 10,000-path correlated Geometric Brownian Motion Monte Carlo simulation.
+    Execute a correlated Monte Carlo portfolio stress simulation (fat-tailed Student-t by default).
 
     Args:
         holdings: Map of symbol to current INR market value.
@@ -89,6 +91,9 @@ def run_portfolio_monte_carlo(
         time_horizon_days: Number of days into future to simulate.
         num_paths: Number of Monte Carlo trajectories (default 10,000).
         seed: Random seed for deterministic reproducibility in testing.
+        student_t_df: Degrees of freedom for variance-matched Student-t shocks (default 6.0 captures fat tails;
+            None falls back to pure Gaussian GBM).
+        stress_corr_blend: Blend factor in [0, 1] pulling off-diagonal correlations toward 0.85 crash regime.
     """
     symbols = list(holdings.keys())
     n_assets = len(symbols)
@@ -123,28 +128,36 @@ def run_portfolio_monte_carlo(
         # Ito's drift correction with zero annualized risk-free rate assumption for short horizon
         drifts = np.zeros(n_assets, dtype=float)
 
-    # Correlation matrix C
+    # Correlation matrix C (with optional crisis-regime blend toward 0.85 India equity crash correlation)
     if correlation_matrix is not None and correlation_matrix.shape == (n_assets, n_assets):
         corr = np.array(correlation_matrix, dtype=float)
     else:
         # Default institutional baseline: 0.35 cross-correlation across Indian large/mid-cap equities
         corr = np.full((n_assets, n_assets), 0.35)
         np.fill_diagonal(corr, 1.0)
+    blend = max(0.0, min(1.0, float(stress_corr_blend or 0.0)))
+    if blend > 0.0 and n_assets > 1:
+        crisis_corr = np.full((n_assets, n_assets), 0.85)
+        np.fill_diagonal(crisis_corr, 1.0)
+        corr = (1.0 - blend) * corr + blend * crisis_corr
+        np.fill_diagonal(corr, 1.0)
 
     # Covariance Matrix = diag(vol) * Corr * diag(vol)
     cov = np.outer(vols, vols) * corr
 
-    # Cholesky decomposition L such that L * L^T = Cov
-    # Add tiny jitter to diagonal if needed to ensure positive semi-definiteness
+    # PSD Cholesky repair via eigenvalue clipping when covariance matrix has negative modes
     try:
         L = np.linalg.cholesky(cov)
     except np.linalg.LinAlgError:
-        cov += np.eye(n_assets) * 1e-6
-        L = np.linalg.cholesky(cov)
+        sym_cov = 0.5 * (cov + cov.T)
+        eigvals, eigvecs = np.linalg.eigh(sym_cov)
+        eigvals = np.maximum(eigvals, 1e-10)
+        cov_psd = (eigvecs * eigvals) @ eigvecs.T
+        L = np.linalg.cholesky(cov_psd)
 
     rng = np.random.default_rng(seed)
 
-    # Chunked float32 GBM path simulation (~8x lower peak RSS than monolithic float64 3D arrays)
+    # Chunked GBM path simulation (float64 cumsum prevents drift on long horizons)
     l_f32 = np.asarray(L.T, dtype=np.float32)
     drift_adj_f32 = np.asarray(drifts - 0.5 * vols**2, dtype=np.float32)
     initial_values_f32 = np.array([holdings[s] for s in symbols], dtype=np.float32)
@@ -153,12 +166,27 @@ def run_portfolio_monte_carlo(
     ending_values = np.empty(num_paths, dtype=np.float64)
     max_drawdowns_per_path = np.empty(num_paths, dtype=np.float64)
 
+    use_t_df: Optional[float] = None
+    if student_t_df is not None and float(student_t_df) > 2.0:
+        use_t_df = float(student_t_df)
+    t_var_scale = (
+        np.float32(np.sqrt((use_t_df - 2.0) / use_t_df))
+        if use_t_df is not None
+        else np.float32(1.0)
+    )
+
     offset = 0
     while offset < num_paths:
         n_batch = min(chunk_size, num_paths - offset)
         z_chunk = rng.standard_normal((n_batch, time_horizon_days, n_assets), dtype=np.float32)
+        if use_t_df is not None:
+            # Common chi-square mixture per path/day preserves cross-asset tail co-exceedance (t-copula)
+            chi = rng.chisquare(use_t_df, size=(n_batch, time_horizon_days, 1)).astype(np.float32)
+            z_chunk = z_chunk * (
+                t_var_scale / np.sqrt(np.maximum(chi, np.float32(1e-6)) / np.float32(use_t_df))
+            )
         corr_ret = np.dot(z_chunk, l_f32) + drift_adj_f32
-        cum_mult = np.exp(np.cumsum(corr_ret, axis=1, dtype=np.float32))
+        cum_mult = np.exp(np.cumsum(corr_ret, axis=1, dtype=np.float64)).astype(np.float32)
         port_traj = np.dot(cum_mult, initial_values_f32)
 
         t0_col = np.full((n_batch, 1), total_portfolio_value, dtype=np.float32)

@@ -190,7 +190,11 @@ def calibrate_sabr(
         else float(np.median(_pos_ivs))
     )
     atm_iv_decimal = _seed_iv / 100.0
-    alpha_init = max(0.001, atm_iv_decimal * (forward_price ** (1.0 - beta)))
+    raw_alpha_init = max(0.001, atm_iv_decimal * (forward_price ** (1.0 - beta)))
+    # Scale alpha upper bound with F^(1-beta) so high-spot indices (e.g. SENSEX ~80,000, alpha~35-60)
+    # are never truncated against a NIFTY-only cap of 10.0.
+    alpha_upper = max(10.0, raw_alpha_init * 4.0)
+    alpha_init = max(0.001, min(alpha_upper * 0.90, raw_alpha_init))
 
     # Objective function
     def objective(params: np.ndarray) -> float:
@@ -202,8 +206,7 @@ def calibrate_sabr(
             errors.append(err * w_arr[i])
         return float(np.sum(errors))
 
-    # Parameter bounds: alpha in (0.001, 10.0), rho in (-0.999, 0.999), nu in (0.001, 10.0)
-    bounds = [(0.001, 10.0), (-0.995, 0.995), (0.001, 8.0)]
+    bounds = [(0.001, alpha_upper), (-0.995, 0.995), (0.001, 8.0)]
     initial_guess = [alpha_init, -0.3, 0.5]
 
     try:

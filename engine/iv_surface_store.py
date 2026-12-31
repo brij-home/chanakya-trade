@@ -575,7 +575,19 @@ def fit_ssvi_surface_for_chain(
             if iv_val <= 0:
                 continue
             iv_dec = iv_val / 100.0 if iv_val > 2.5 else iv_val
-            dte_i = max(0.05, float(raw_dte)) if raw_dte is not None else near_dte_fallback
+            if raw_dte is not None:
+                dte_i = max(0.05, float(raw_dte))
+            else:
+                # Derive per-expiry DTE from explicit expiry date string instead of collapsing term structure
+                dte_i = near_dte_fallback
+                if exp_k and exp_k != "NEAR":
+                    try:
+                        from datetime import date as _d_cls
+
+                        exp_d = _d_cls.fromisoformat(str(exp_k).strip()[:10])
+                        dte_i = max(0.05, float((exp_d - ref_dt.date()).days))
+                    except ValueError:
+                        dte_i = near_dte_fallback
             t_y = dte_i / 365.0
             if (
                 (k_strike <= spot and opt_t == "PE")
@@ -587,34 +599,36 @@ def fit_ssvi_surface_for_chain(
         if len(raw_quotes) < 4:
             return None
 
-        # Derive parity-implied forward from nearest ATM CE/PE pair if available
-        fwd_price = float(spot)
-        if by_exp_pairs:
-            first_exp = next(iter(by_exp_pairs.values()))
+        # Derive per-expiry parity-implied forward (never reuse nearest expiry forward across term structure)
+        exp_to_ty: dict[str, float] = {}
+        for exp_k, _, t_y, _ in raw_quotes:
+            exp_to_ty.setdefault(exp_k, t_y)
+        fwd_by_exp: dict[str, float] = {}
+        for exp_k, strikes_d in by_exp_pairs.items():
             pair_list = [
-                (k_s, d["CE"], d["PE"]) for k_s, d in first_exp.items() if "CE" in d and "PE" in d
+                (k_s, d["CE"], d["PE"]) for k_s, d in strikes_d.items() if "CE" in d and "PE" in d
             ]
             if pair_list:
                 best_k, best_c, best_p = min(pair_list, key=lambda x: abs(x[0] - spot))
+                t_e = exp_to_ty.get(exp_k, near_dte_fallback / 365.0)
                 fwd_inferred = compute_parity_forward(
-                    best_c, best_p, best_k, near_dte_fallback / 365.0, risk_free_rate=rate
+                    best_c, best_p, best_k, t_e, risk_free_rate=rate
                 )
                 if fwd_inferred is not None and fwd_inferred > 0:
-                    fwd_price = fwd_inferred
+                    fwd_by_exp[exp_k] = fwd_inferred
+        fwd_price = next(iter(fwd_by_exp.values()), float(spot))
 
         # Compute per-expiry ATM total variance theta = atm_iv^2 * T and transform to (k, t, theta, w)
         atm_iv_by_exp: dict[str, float] = {}
-        for exp_k, k_s, t_y, iv_dec in raw_quotes:
-            prev = atm_iv_by_exp.get(exp_k)
-            if prev is None:
-                atm_iv_by_exp[exp_k] = iv_dec
-        for exp_k in list(atm_iv_by_exp.keys()):
+        for exp_k in {q[0] for q in raw_quotes}:
             sub_q = [q for q in raw_quotes if q[0] == exp_k]
-            atm_iv_by_exp[exp_k] = min(sub_q, key=lambda q: abs(q[1] - fwd_price))[3]
+            f_e = fwd_by_exp.get(exp_k, fwd_price)
+            atm_iv_by_exp[exp_k] = min(sub_q, key=lambda q: abs(q[1] - f_e))[3]
 
         ssvi_obs: list[tuple[float, float, float, float]] = []
         for exp_k, k_s, t_y, iv_dec in raw_quotes:
-            log_m = math.log(k_s / fwd_price)
+            f_e = fwd_by_exp.get(exp_k, fwd_price)
+            log_m = math.log(k_s / f_e)
             atm_iv_e = atm_iv_by_exp.get(exp_k, iv_dec)
             theta_e = (atm_iv_e**2) * t_y
             w_obs = (iv_dec**2) * t_y

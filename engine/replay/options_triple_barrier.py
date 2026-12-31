@@ -649,10 +649,12 @@ def combinatorial_purged_cv_pbo(
     variant_returns: Sequence[Sequence[float]],
     *,
     n_groups: int = 6,
+    purge_bars: int = 1,
 ) -> dict[str, Any]:
     """
     Estimate Probability of Backtest Overfitting (PBO) using Combinatorial Purged Cross-Validation
-    across `n_groups` chronological blocks of variant return trials (Bailey et al.).
+    across `n_groups` chronological blocks of variant return trials (Bailey et al.), with explicit
+    boundary purging between IS and OOS blocks.
     """
     from itertools import combinations
 
@@ -666,13 +668,28 @@ def combinatorial_purged_cv_pbo(
     mat = np.asarray([list(r)[:min_len] for r in variant_returns], dtype=float)
     idx_groups = np.array_split(np.arange(min_len), eff_groups)
     half = eff_groups // 2
+    purge_w = max(0, int(purge_bars))
     logits: list[float] = []
     overfit_count = 0
 
     for is_groups in combinations(range(eff_groups), half):
         oos_groups = [g for g in range(eff_groups) if g not in is_groups]
-        is_idx = np.concatenate([idx_groups[g] for g in is_groups])
+        raw_is = np.concatenate([idx_groups[g] for g in is_groups])
         oos_idx = np.concatenate([idx_groups[g] for g in oos_groups])
+        if purge_w > 0 and len(oos_idx) > 0:
+            # Purge IS observations within +/- purge_w of any OOS block boundary
+            oos_bounds: set[int] = set()
+            for g in oos_groups:
+                blk = idx_groups[g]
+                if len(blk) > 0:
+                    for b_val in (int(blk[0]), int(blk[-1])):
+                        for off in range(-purge_w, purge_w + 1):
+                            oos_bounds.add(b_val + off)
+            is_idx = np.array([i for i in raw_is if int(i) not in oos_bounds], dtype=int)
+            if len(is_idx) < 4:
+                is_idx = raw_is
+        else:
+            is_idx = raw_is
 
         def _sharpe_vec(sub: np.ndarray) -> np.ndarray:
             mu = np.mean(sub, axis=1)

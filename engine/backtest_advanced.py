@@ -442,6 +442,7 @@ class WalkForward:
 
         train_days = self.train_months * 30
         test_days = self.test_months * 30
+        embargo_days = max(1, min(10, int(getattr(self, "embargo_days", 5) or 5)))
 
         windows: list[WalkForwardWindow] = []
         train_results: list[BacktestResult] = []
@@ -450,7 +451,8 @@ class WalkForward:
         while True:
             train_start = current
             train_end = current + timedelta(days=train_days)
-            test_start = train_end
+            # Explicit purge/embargo gap separating IS and OOS windows
+            test_start = train_end + timedelta(days=embargo_days)
             test_end = test_start + timedelta(days=test_days)
 
             if test_end > end_date:
@@ -507,12 +509,19 @@ class WalkForward:
         in_sample_cagr = (
             sum(r.cagr for r in train_results) / len(train_results) if train_results else 0.0
         )
-        out_of_sample_cagr = avg_test_return  # proxy: mean test window return
+        # Annualize avg_test_return from test_months window length before dividing by annualized CAGR
+        test_years = max(1.0 / 12.0, float(self.test_months) / 12.0)
+        if avg_test_return > -100.0:
+            out_of_sample_cagr = (
+                (1.0 + avg_test_return / 100.0) ** (1.0 / test_years) - 1.0
+            ) * 100.0
+        else:
+            out_of_sample_cagr = -100.0
 
-        if in_sample_cagr != 0:
+        if abs(in_sample_cagr) > 1e-6:
             overfitting_ratio = out_of_sample_cagr / in_sample_cagr
         else:
-            overfitting_ratio = 1.0
+            overfitting_ratio = 0.0
 
         return WalkForwardResult(
             windows=windows,

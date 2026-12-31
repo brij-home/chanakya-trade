@@ -111,23 +111,48 @@ def yang_zhang_rv(
     *,
     annualization_factor: float = 252.0,
 ) -> Optional[float]:
-    """Annualized decimal Yang-Zhang (2000) OHLC realized volatility capturing overnight jumps."""
-    parsed = _extract_valid_ohlc(open_, high, low, close)
-    if parsed is None:
+    """Annualized decimal Yang-Zhang (2000) OHLC realized volatility capturing overnight jumps.
+
+    Computes adjacent open-to-prior-close returns BEFORE masking invalid rows so missing
+    intermediate bars never stitch non-adjacent sessions into spurious overnight jumps.
+    """
+    o_raw = np.asarray(open_, dtype=np.float64)
+    h_raw = np.asarray(high, dtype=np.float64)
+    l_raw = np.asarray(low, dtype=np.float64)
+    c_raw = np.asarray(close, dtype=np.float64)
+    n_raw = min(len(o_raw), len(h_raw), len(l_raw), len(c_raw))
+    if n_raw < 4:
         return None
-    o, h, l, c = parsed
-    n = len(c)
-    if n < 3:
+    o_raw, h_raw, l_raw, c_raw = o_raw[:n_raw], h_raw[:n_raw], l_raw[:n_raw], c_raw[:n_raw]
+    valid_cur = (
+        np.isfinite(o_raw)
+        & np.isfinite(h_raw)
+        & np.isfinite(l_raw)
+        & np.isfinite(c_raw)
+        & (o_raw > 0)
+        & (h_raw > 0)
+        & (l_raw > 0)
+        & (c_raw > 0)
+        & (h_raw >= l_raw)
+    )
+    pair_valid = valid_cur[1:] & valid_cur[:-1]
+    if int(np.sum(pair_valid)) < 3:
         return None
-    log_oc = np.log(o[1:] / c[:-1])
-    log_co = np.log(c[1:] / o[1:])
-    k_val = 0.34 / (1.34 + (n + 1.0) / max(1.0, n - 1.0))
+    o1, h1, l1, c1 = (
+        o_raw[1:][pair_valid],
+        h_raw[1:][pair_valid],
+        l_raw[1:][pair_valid],
+        c_raw[1:][pair_valid],
+    )
+    c0 = c_raw[:-1][pair_valid]
+    n_eff = len(c1) + 1
+    log_oc = np.log(o1 / c0)
+    log_co = np.log(c1 / o1)
+    k_val = 0.34 / (1.34 + (n_eff + 1.0) / max(1.0, n_eff - 1.0))
 
     var_o = float(np.var(log_oc, ddof=1))
     var_c = float(np.var(log_co, ddof=1))
-    rs_terms = np.log(h[1:] / c[1:]) * np.log(h[1:] / o[1:]) + np.log(l[1:] / c[1:]) * np.log(
-        l[1:] / o[1:]
-    )
+    rs_terms = np.log(h1 / c1) * np.log(h1 / o1) + np.log(l1 / c1) * np.log(l1 / o1)
     var_rs = float(np.mean(rs_terms))
     var_yz = max(0.0, var_o + k_val * var_c + (1.0 - k_val) * var_rs)
     return float(math.sqrt(var_yz * annualization_factor))

@@ -1233,7 +1233,11 @@ TECH_TEMPLATES: dict[str, TechnicalTemplate] = {
             },
         ],
         parameters={
-            "risk_free_rate": {"default": 0.065, "description": "RBI repo rate", "type": "float"},
+            "risk_free_rate": {
+                "default": 0.0611,
+                "description": "RBI 91d T-bill risk-free rate",
+                "type": "float",
+            },
         },
         timeframes=["1m"],
         instruments=["indices", "futures"],
@@ -1330,8 +1334,8 @@ TECH_TEMPLATES: dict[str, TechnicalTemplate] = {
         ],
         parameters={
             "risk_free_rate": {
-                "default": 0.065,
-                "description": "RBI repo rate (decimal)",
+                "default": 0.0611,
+                "description": "RBI 91d T-bill risk-free rate (decimal)",
                 "type": "float",
             },
         },
