@@ -314,8 +314,10 @@ def test_confidence_calibrator_outlier_spread_and_net_rr_friction() -> None:
         bid_ask_spread_pct=45.0,  # Broken ask-bid quote glitch (>25% at premium >= 50)
     )
     rep_clean = calibrate_alert_confidence(corrupt_spread, pillars=["LOCATION", "TRIGGER", "FLOW"])
-    assert rep_clean.high_friction_risk is False
-    assert any("outlier bid-ask spread" in n.lower() for n in rep_clean.notes)
+    # Fail-closed: suspiciously wide bid-ask spread flags high_friction_risk and caps confidence
+    assert rep_clean.high_friction_risk is True
+    assert rep_clean.calibrated_confidence <= 65
+    assert any("bid-ask spread" in n.lower() for n in rep_clean.notes)
 
 
 def test_free_index_router_stages_and_acknowledges_free_telegram_outbox(monkeypatch) -> None:

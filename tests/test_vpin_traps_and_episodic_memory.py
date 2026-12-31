@@ -200,12 +200,14 @@ def test_episodic_trade_memory_store_workflow():
             day_archetype="TREND_DAY",
             vpin_regime="HIGH_TOXICITY",
             top_k=2,
+            verified_only=False,
         )
 
         assert res.sample_size == 2
         assert res.win_rate_pct == 100.0
         assert res.avg_mfe_r >= 2.0
-        assert res.confidence_calibration == "HIGH_CONFIDENCE_SETUP"
+        # n=2 < 5 minimum required for HIGH_CONFIDENCE_SETUP -> honest CHOPPY_REGIME_CAUTION
+        assert res.confidence_calibration == "CHOPPY_REGIME_CAUTION"
 
 
 def test_simulate_trade_trajectories_scenarios():

@@ -72,5 +72,7 @@ def test_tournament_bandit_uses_bailey_ldp_dsr_when_returns_present():
         }
     )
     assert res["DET_WITH_RETURNS"]["dsr_method"] == "BAILEY_LDP_DSR"
-    assert 0.0 <= res["DET_WITH_RETURNS"]["deflated_sharpe_z"] <= 1.0
+    assert 0.0 <= res["DET_WITH_RETURNS"]["dsr_probability"] <= 1.0
+    assert isinstance(res["DET_WITH_RETURNS"]["deflated_sharpe_z"], float)
     assert res["DET_SUMMARY_ONLY"]["dsr_method"] == "APPROX_TSTAT_HURDLE"
+    assert res["DET_SUMMARY_ONLY"]["dsr_probability"] is None

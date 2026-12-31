@@ -203,14 +203,27 @@ def test_phase3_lgbm_purged_meta_model_and_sleeve_coordinator():
     assert art.oos_folds_evaluated >= 2
     assert art.oos_brier_lgbm <= 0.30
 
-    # Positive setup passes cost gate with >= 1 lot
-    strong_score = score_sleeve_with_lgbm(
+    # Zero-lot Kelly floor: tiny budget_lots=2 with half_kelly=13.5% floors to 0 whole lots (never ceil-forced)
+    small_budget_score = score_sleeve_with_lgbm(
         {"tod_rvol": 2.4, "vrp": 5.5, "constituent_lead_impulse": 0.9, "spread_bps": 5.0},
         artifact=art,
         entry_price=200.0,
         lot_size=65,
         risk_inr_per_lot=3000.0,
         budget_lots=2,
+    )
+    assert small_budget_score.status == "CALIBRATED"
+    assert small_budget_score.recommended_lots == 0
+    assert small_budget_score.cost_gate_passed is False
+
+    # Sufficient budget (budget_lots=4) allows >= 1 whole lot under strict floor() Kelly quantization
+    strong_score = score_sleeve_with_lgbm(
+        {"tod_rvol": 2.4, "vrp": 5.5, "constituent_lead_impulse": 0.9, "spread_bps": 5.0},
+        artifact=art,
+        entry_price=200.0,
+        lot_size=65,
+        risk_inr_per_lot=3000.0,
+        budget_lots=4,
     )
     assert strong_score.status == "CALIBRATED"
     assert strong_score.cost_gate_passed is True

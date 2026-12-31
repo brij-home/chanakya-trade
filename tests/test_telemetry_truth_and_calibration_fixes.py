@@ -199,8 +199,8 @@ def test_postmortem_episode_preserves_runner_r_and_avoids_fake_defaults(
         created_at="2026-12-24 13:14:05 IST",
         triggered_at="2026-12-24 13:14:05 IST",
         updated_at="2026-12-24 13:14:10 IST",  # 5s write bump -> MUST NOT record 0.1m hold
-        is_live=False,
-        environment="TEST",
+        is_live=True,
+        environment="LIVE",
     )
     fake_eng = SimpleNamespace(get_alerts=lambda: [alert])
     run_eod_alert_postmortems(

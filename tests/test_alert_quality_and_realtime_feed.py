@@ -182,9 +182,9 @@ def test_orb_stabilization_requires_institutional_volume_0930_to_0945(tmp_path, 
     sparks = eng.scan_intraday_mover_sparks()
     assert next((s for s in sparks if "MAZDOCK" in s.symbol), None) is None
 
-    # 2. Strong institutional surge (RVOL = 2.4x, change = -2.2%) -> Ignites
+    # 2. Strong institutional surge (RVOL = 2.6x >= symmetric 2.50x TREND_EXPANSION bar, change = -2.2%) -> Ignites
     eng.clear_alerts()
-    monkeypatch.setattr("engine.auto_alert_engine.compute_time_of_day_rvol", lambda *a, **kw: 2.4)
+    monkeypatch.setattr("engine.auto_alert_engine.compute_time_of_day_rvol", lambda *a, **kw: 2.6)
     quotes_strong = {
         "NSE:MAZDOCK": DummyQuote(
             symbol="NSE:MAZDOCK",

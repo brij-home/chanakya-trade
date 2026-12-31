@@ -175,7 +175,8 @@ def test_heterogeneous_debate_disagreement_and_anti_sycophancy():
         EvidenceBallot("red_team_critic", "R", "NO_TRADE", 60),
     ]
     ent = compute_disagreement_entropy(polarized)
-    assert ent >= 0.70
+    # Fixed log2(3) normalization over 4 directional seats (2 BULL, 2 BEAR): 1.0 / log2(3) = 0.631
+    assert ent >= 0.60
 
     sizing = compute_sizing_matrix(pkt, disagreement_entropy=ent)
     assert sizing["discount_multiplier"] == 0.5

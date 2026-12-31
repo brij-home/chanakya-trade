@@ -283,13 +283,13 @@ def test_correlated_cluster_headroom_and_aci_sync_idempotency(tmp_path):
     alerts_db = tmp_path / "alerts.db"
     with sqlite3.connect(str(alerts_db)) as conn:
         conn.execute(
-            "CREATE TABLE trade_episodes (episode_id TEXT PRIMARY KEY, win_loss TEXT, r_multiple REAL, vix_regime TEXT, created_at TEXT)"
+            "CREATE TABLE conformal_predictions (obs_id TEXT PRIMARY KEY, y_obs REAL, p_lower REAL, p_upper REAL, regime TEXT, sleeve TEXT, recorded_at TEXT)"
         )
         conn.execute(
-            "INSERT INTO trade_episodes VALUES ('EP-1', 'WIN', 2.0, 'ELEVATED', '2026-12-20T15:35:00')"
+            "INSERT INTO conformal_predictions VALUES ('CP-1', 0.5, 0.2, 0.8, 'VOLATILE', NULL, '2026-12-20T15:35:00')"
         )
         conn.execute(
-            "INSERT INTO trade_episodes VALUES ('EP-2', 'LOSS', -1.0, 'NORMAL', '2026-12-20T15:36:00')"
+            "INSERT INTO conformal_predictions VALUES ('CP-2', 0.9, 0.1, 0.5, 'BALANCED', NULL, '2026-12-20T15:36:00')"
         )
 
     aci_p = tmp_path / "aci.json"

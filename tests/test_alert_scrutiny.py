@@ -282,7 +282,8 @@ def test_auto_alert_engine_gated_approval_attaches_scrutiny():
     stored = engine._alerts[0]
     assert stored.metrics.get("scrutiny") is not None
     assert stored.metrics["scrutiny"]["score"] == 91
-    assert stored.confidence == 91
+    # Anti-inflation invariant: uncalibrated LLM scrutiny cannot ratchet base confidence 75 -> 91
+    assert stored.confidence == 75
 
 
 def test_auto_alert_engine_urgent_signal_enrichment():

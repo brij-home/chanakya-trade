@@ -196,7 +196,8 @@ def test_vix_exception_falls_back_to_70():
     alert = _make_alert("NIFTY", "ORB_BREAKOUT")
     with patch("market.indices.get_vix", side_effect=Exception("unavailable")):
         threshold = auditor._compute_regime_scrutiny_threshold(alert)
-    assert threshold == 70
+    # Fail-closed defensive bar (75) when VIX lookup throws on breakout setups
+    assert threshold == 75
 
 
 # ─── Test Group 3: Detector-Specific Lot Quantization ──────────────────────

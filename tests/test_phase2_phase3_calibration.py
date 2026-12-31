@@ -68,10 +68,34 @@ def test_telegram_apex_gate_quant_whitelist_80():
 
 
 def test_telegram_apex_gate_multi_target_rr_evaluation():
-    """Verify setups with conservative target_1 scale-out but strong target_2 pass R:R filter."""
+    """Verify setups with conservative target_1 (>=1.0R) scale-out and strong target_2 pass R:R filter;
+    formatted risk_reward strings must never spoof sub-1.0R target_1 geometry."""
     engine = AutoAlertEngine()
 
-    # NUVAMA style: Trigger=1886.5, SL=1767.93 (Risk=118.57), T1=1936.0 (+0.42R), T2=2064.7 (+1.5R)
+    # Sub-1.0R T1 (+0.42R) must NOT pass via spoofed risk_reward string "1:2.0"
+    weak_t1 = AutoAlert(
+        alert_id="aa-stage-1-to-2-expansion-nuvama-weak-20261012",
+        alert_type="STAGE_1_TO_2_EXPANSION",
+        stage="IGNITED",
+        symbol="NUVAMA",
+        exchange="NSE",
+        headline="Stage 1 to 2 Base Expansion",
+        summary="Nuvama base breakout",
+        direction="BULLISH",
+        ltp=1886.5,
+        trigger_level=1886.5,
+        stop_loss=1767.93,
+        target_level=1936.0,  # +0.42R (< 1.0R)
+        confidence=82,
+        actionable_plan={"risk_reward": "1:2.0", "target_1": 1936.0, "target_2": 2064.7},
+        is_live=True,
+        environment="LIVE",
+    )
+    ok_weak, reason_weak = engine._eval_telegram_apex_gate(weak_t1, in_market=True)
+    assert ok_weak is False
+    assert "below minimum" in reason_weak
+
+    # Legitimate conservative T1 (+1.01R >= 1.0R) with T2 (+1.50R >= 1.4R) passes
     alert = AutoAlert(
         alert_id="aa-stage-1-to-2-expansion-nuvama-pull-20261012",
         alert_type="STAGE_1_TO_2_EXPANSION",
@@ -84,9 +108,9 @@ def test_telegram_apex_gate_multi_target_rr_evaluation():
         ltp=1886.5,
         trigger_level=1886.5,
         stop_loss=1767.93,
-        target_level=1936.0,  # Target 1 (scale 50%)
+        target_level=2006.0,  # +1.01R scale 50%
         confidence=82,
-        actionable_plan={"risk_reward": "1:2.0", "target_1": 1936.0, "target_2": 2064.7},
+        actionable_plan={"target_1": 2006.0, "target_2": 2064.7},
         is_live=True,
         environment="LIVE",
     )

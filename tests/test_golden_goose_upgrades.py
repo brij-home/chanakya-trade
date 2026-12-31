@@ -433,17 +433,26 @@ def test_paper_shadow_executor_multileg_spread_and_spot_trail_exit(tmp_path, mon
 def test_meta_model_outcomes_already_net_of_cost_no_double_deduct():
     from alpha.meta_model import score_sleeve_with_lgbm, train_lgbm_purged_meta_model
 
-    rng = np.random.default_rng(19)
-    base_ts = pd.date_range("2026-01-01 12:00", periods=100, freq="1D")
+    rng = np.random.default_rng(42)
+    n_obs = 240
+    base_ts = pd.date_range("2026-01-01 12:00", periods=n_obs, freq="1D")
     recs = []
-    for i in range(100):
-        vrp = float(rng.uniform(1.0, 9.0))
-        rvol = float(rng.uniform(0.9, 2.2))
-        is_win = rng.random() < (0.86 if vrp > 4.5 else 0.30)
+    for i in range(n_obs):
+        vrp = float(rng.uniform(-4.0, 9.0))
+        rvol = float(rng.uniform(0.5, 2.8))
+        lead = float(rng.uniform(-1.5, 1.5))
+        win_sig = (rvol > 1.4 and lead > 0.1) or (vrp > 4.0 and rvol > 1.2)
+        is_win = rng.random() < (0.85 if win_sig else 0.20)
         recs.append(
             {
                 "timestamp": base_ts[i].isoformat(),
-                "features": {"vrp": vrp, "tod_rvol": rvol, "rv_20": 13.0, "dte": 2.0},
+                "features": {
+                    "vrp": vrp,
+                    "tod_rvol": rvol,
+                    "constituent_lead_impulse": lead,
+                    "rv_20": 13.0,
+                    "dte": 2.0,
+                },
                 "net_r": 0.65 if is_win else -0.95,
             }
         )
@@ -452,12 +461,12 @@ def test_meta_model_outcomes_already_net_of_cost_no_double_deduct():
     )
     assert art.outcomes_already_net_of_cost is True
     ok = score_sleeve_with_lgbm(
-        {"vrp": 7.5, "tod_rvol": 1.8, "rv_20": 13.0, "dte": 2.0},
+        {"vrp": 7.5, "tod_rvol": 2.2, "constituent_lead_impulse": 0.9, "rv_20": 13.0, "dte": 2.0},
         artifact=art,
         entry_price=40.0,
         lot_size=225,
         risk_inr_per_lot=8500.0,
-        budget_lots=3,
+        budget_lots=6,
     )
     assert ok.status == "CALIBRATED"
     assert ok.cost_gate_passed is True

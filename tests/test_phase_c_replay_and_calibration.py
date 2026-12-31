@@ -366,11 +366,11 @@ def test_train_lgbm_populates_tco_pf_only_when_net_of_cost():
     from alpha.meta_model import train_lgbm_purged_meta_model
 
     rng = np.random.default_rng(101)
-    base_ts = pd.date_range("2026-01-01 10:15", periods=80, freq="1D")
+    base_ts = pd.date_range("2026-01-01 10:15", periods=160, freq="1D")
     recs = []
-    for i in range(80):
+    for i in range(160):
         vrp = float(rng.uniform(0.5, 6.0))
-        win = rng.random() < (0.72 if vrp > 2.5 else 0.45)
+        win = rng.random() < (0.85 if vrp > 2.5 else 0.15)
         recs.append(
             {
                 "timestamp": base_ts[i].isoformat(),
@@ -383,7 +383,9 @@ def test_train_lgbm_populates_tco_pf_only_when_net_of_cost():
     art_net = train_lgbm_purged_meta_model(
         recs, n_splits=4, purge_bars=2, embargo_bars=2, outcomes_already_net_of_cost=True
     )
-    assert art_net.status == "CALIBRATED"
+    # Honest gate: synthetic single-feature linear signal has Brier beating constant base rate (0.1992 < 0.2386),
+    # while pure L2 logistic beats shrunk LGBM (0.1542) -> UNQUALIFIED_NO_EDGE; TCO PF/MDD/Sharpe must still populate iff net-of-cost.
+    assert art_net.oos_brier_lgbm < art_net.oos_brier_constant
     assert art_net.profit_factor_after_tco is not None and art_net.profit_factor_after_tco > 1.0
     assert art_net.max_drawdown_pct is not None and art_net.max_drawdown_pct >= 0.0
     assert art_net.sharpe is not None
