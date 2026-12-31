@@ -230,6 +230,7 @@ def _fit_gbdt_isotonic_bundle(
     y_tr: np.ndarray,
     regimes_tr: Sequence[str],
     means_ext: np.ndarray,
+    sample_weight: Optional[np.ndarray] = None,
 ) -> Optional[dict[str, Any]]:
     """Train dual-depth GradientBoosting + Isotonic calibrator + Mondrian Split Conformal quantiles."""
     n_tr = len(y_tr)
@@ -261,8 +262,14 @@ def _fit_gbdt_isotonic_bundle(
         min_samples_leaf=max(6, fit_end // 18),
         random_state=99,
     )
-    gb1.fit(X_imp[:fit_end], y_tr[:fit_end])
-    gb2.fit(X_imp[:fit_end], y_tr[:fit_end])
+    sw_fit: Optional[np.ndarray] = None
+    if sample_weight is not None and len(sample_weight) >= fit_end:
+        sw_raw = np.clip(np.asarray(sample_weight[:fit_end], dtype=float), 0.01, 1.0)
+        sw_m = float(np.mean(sw_raw))
+        if math.isfinite(sw_m) and sw_m > 0.0:
+            sw_fit = sw_raw / sw_m
+    gb1.fit(X_imp[:fit_end], y_tr[:fit_end], sample_weight=sw_fit)
+    gb2.fit(X_imp[:fit_end], y_tr[:fit_end], sample_weight=sw_fit)
 
     iso_x: list[float] = [0.0, 1.0]
     iso_y: list[float] = [0.0, 1.0]
@@ -278,8 +285,22 @@ def _fit_gbdt_isotonic_bundle(
             p1_cal, y_tr[fit_end:], isotonic_min_samples=250
         )
         p_cal = 0.7 * np.interp(p1_cal, iso_x, iso_y) + 0.3 * p2_cal
-        # Nonconformity residual combines calibration residual + epistemic disagreement
-        nonconf = np.abs(y_tr[fit_end:] - p_cal) * 0.35 + np.abs(p1_cal - p2_cal) * 0.65
+        # Empirical probability calibration error (quantile-bin |y_mean - p_mean| + SE)
+        # combined with epistemic ensemble spread — never mixes raw binary {0,1} point residuals.
+        p_cal_arr = np.asarray(p_cal, dtype=np.float64)
+        y_cal_arr = np.asarray(y_tr[fit_end:], dtype=np.float64)
+        n_cal_obs = len(y_cal_arr)
+        n_cal_bins = max(2, min(6, n_cal_obs // 10))
+        order_c = np.argsort(p_cal_arr)
+        bin_err = np.zeros(n_cal_obs, dtype=np.float64)
+        for chunk_c in np.array_split(order_c, n_cal_bins):
+            if len(chunk_c) == 0:
+                continue
+            pm_c = float(np.mean(p_cal_arr[chunk_c]))
+            ym_c = float(np.mean(y_cal_arr[chunk_c]))
+            se_c = float(np.sqrt(max(1e-4, pm_c * (1.0 - pm_c)) / max(1, len(chunk_c))))
+            bin_err[chunk_c] = abs(ym_c - pm_c) + se_c
+        nonconf = np.maximum(bin_err, np.abs(p1_cal - p2_cal))
         conformal_q_by_regime["GLOBAL"] = round(
             float(np.clip(np.quantile(nonconf, 0.80), 0.04, 0.35)), 4
         )
@@ -698,6 +719,7 @@ def train_purged_meta_model(
     regimes_ordered: list[str] = []
     y = np.zeros(n, dtype=float)
     net_rs = np.zeros(n, dtype=float)
+    sample_weights = np.ones(n, dtype=float)
     maes: list[float] = []
     mfes: list[float] = []
 
@@ -712,10 +734,21 @@ def train_purged_meta_model(
         nr = float(rec["net_r"])
         net_rs[i] = nr
         y[i] = 1.0 if nr > 0.0 else 0.0
+        raw_uw = rec.get("uniqueness_weight")
+        if raw_uw is not None and not isinstance(raw_uw, bool):
+            try:
+                uw = float(raw_uw)
+                if math.isfinite(uw) and uw > 0.0:
+                    sample_weights[i] = max(0.01, min(1.0, uw))
+            except (TypeError, ValueError):
+                sample_weights[i] = 1.0
         if rec.get("mae_r") is not None:
             maes.append(max(0.0, float(rec["mae_r"])))
         if rec.get("mfe_r") is not None:
             mfes.append(max(0.0, float(rec["mfe_r"])))
+    sw_all: Optional[np.ndarray] = (
+        sample_weights if bool(np.any(np.abs(sample_weights - 1.0) > 1e-6)) else None
+    )
 
     win_cnt = int(np.sum(y > 0.5))
     loss_cnt = int(n - win_cnt)
@@ -781,7 +814,11 @@ def train_purged_meta_model(
         if use_gbdt and train_end >= 50:
             means_ext_f, _, _ = _fit_impute_scale(X_ext_raw[:train_end])
             fold_gb_bundle = _fit_gbdt_isotonic_bundle(
-                X_ext_raw[:train_end], y_tr, regimes_ordered[:train_end], means_ext_f
+                X_ext_raw[:train_end],
+                y_tr,
+                regimes_ordered[:train_end],
+                means_ext_f,
+                sample_weight=sw_all[:train_end] if sw_all is not None else None,
             )
         if fold_gb_bundle is not None:
             p_gb_val = [
@@ -855,7 +892,9 @@ def train_purged_meta_model(
     )
     if use_gbdt and n >= 80:
         means_ext_full, _, _ = _fit_impute_scale(X_ext_raw)
-        full_gbdt_bundle = _fit_gbdt_isotonic_bundle(X_ext_raw, y, regimes_ordered, means_ext_full)
+        full_gbdt_bundle = _fit_gbdt_isotonic_bundle(
+            X_ext_raw, y, regimes_ordered, means_ext_full, sample_weight=sw_all
+        )
         if full_gbdt_bundle is not None:
             model_family = "gbdt_isotonic_conformal"
             conf_q_global = float(
@@ -1051,7 +1090,9 @@ def score_meta_label_and_kelly(
 
     if passed and budget_lots > 0:
         # Quarter/Half-Kelly scales down budget_lots cleanly; never invents a 1-lot floor if <= 0.
-        scaled = int(math.floor(budget_lots * min(1.0, half_kelly / 0.10)))
+        # Full budget allocation requires half_kelly >= FULL_SIZE_HALF_KELLY_REF (10% equity risk equivalent).
+        FULL_SIZE_HALF_KELLY_REF = 0.10
+        scaled = int(math.floor(budget_lots * min(1.0, half_kelly / FULL_SIZE_HALF_KELLY_REF)))
         rec_lots = max(0, scaled)
         if rec_lots == 0:
             passed = False

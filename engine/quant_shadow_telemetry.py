@@ -192,12 +192,18 @@ def build_quant_shadow_snapshot(
 
                 closes = np.asarray(df_bars[cols["close"]].to_numpy(dtype=float), dtype=np.float64)
                 valid_c = closes[np.isfinite(closes) & (closes > 0)]
-                if len(valid_c) >= 8:
+                if len(valid_c) >= 12:
                     log_r = np.diff(np.log(valid_c))
-                    sd = float(np.std(log_r, ddof=1))
-                    if sd > 1e-12:
-                        std_r = ((log_r - float(np.mean(log_r))) / sd).tolist()
-                        snap["bocpd"] = run_bocpd(std_r).to_dict()
+                    # Strictly causal expanding standardization (zero future mean/std look-ahead)
+                    burn = 5
+                    causal_z: list[float] = []
+                    for i_r in range(burn, len(log_r)):
+                        hist = log_r[:i_r]
+                        sd_h = float(np.std(hist, ddof=1))
+                        if sd_h > 1e-12:
+                            causal_z.append(float((log_r[i_r] - float(np.mean(hist))) / sd_h))
+                    if len(causal_z) >= 6:
+                        snap["bocpd"] = run_bocpd(causal_z).to_dict()
         except Exception as exc_bars:
             logger.debug("[quant_shadow_v2] Bars analytics skipped for %s: %s", sym, exc_bars)
 

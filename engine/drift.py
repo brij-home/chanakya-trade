@@ -105,6 +105,10 @@ class DriftReport:
     worst_analyst: str = ""
     best_analyst: str = ""
 
+    # Distributional drift diagnostics (KS + PSI via engine.statistical_governance)
+    ks_drift: dict[str, Any] = field(default_factory=dict)
+    psi_drift: dict[str, Any] = field(default_factory=dict)
+
     # Alerts
     alerts: list[str] = field(default_factory=list)
 
@@ -180,21 +184,30 @@ class DriftReport:
                 controls = autopsy.control_cohort or []
 
                 if gainers and controls:
-                    # Compute discriminative SNR: which factors separate gainers from controls
-                    snr_table: dict[str, float] = {}
+                    # Only compute SNR on actual MoverCausalProfile / control fields present in BOTH cohorts
                     factor_keys = [
-                        "trend_score",
-                        "vcp_score",
-                        "smc_score",
-                        "rvol_20d",
-                        "squeeze_coiling",
-                        "sector_tailwind",
-                        "forensic_safe",
+                        "rvol",
+                        "prior_vol_ratio",
+                        "squeeze_bars",
+                        "vcp_tightness_pct",
+                        "oi_change_pct",
+                        "vol_oi_ratio",
                     ]
+
+                    def _val(obj: Any, key: str) -> float | None:
+                        raw = obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+                        if raw is None or isinstance(raw, bool):
+                            return None
+                        try:
+                            return float(raw)
+                        except (TypeError, ValueError):
+                            return None
+
+                    snr_table: dict[str, float] = {}
                     for fk in factor_keys:
-                        gainer_vals = [float(getattr(g, fk, 0) or 0) for g in gainers]
-                        control_vals = [float(getattr(c, fk, 0) or 0) for c in controls]
-                        if gainer_vals and control_vals:
+                        gainer_vals = [v for g in gainers if (v := _val(g, fk)) is not None]
+                        control_vals = [v for c in controls if (v := _val(c, fk)) is not None]
+                        if len(gainer_vals) >= 2 and len(control_vals) >= 2:
                             mean_g = sum(gainer_vals) / len(gainer_vals)
                             mean_c = sum(control_vals) / len(control_vals)
                             spread = abs(mean_g - mean_c)
@@ -402,9 +415,11 @@ def detect_drift() -> DriftReport:
             if analyst not in analyst_stats:
                 analyst_stats[analyst] = {"correct": 0, "total": 0}
             analyst_stats[analyst]["total"] += 1
-            # "Correct" = analyst was bullish (score > 0) and outcome was WIN,
-            # or analyst was bearish (score < 0) and outcome was LOSS
-            if (score > 0 and r.outcome == "WIN") or (score < 0 and r.outcome == "LOSS"):
+            # Correct directional credit: bullish score matches WIN on BUY (or LOSS on SELL);
+            # bearish score matches WIN on SELL (or LOSS on BUY).
+            is_sell_call = str(getattr(r, "verdict", "") or "").upper() in ("SELL", "STRONG_SELL")
+            bull_market_win = (r.outcome == "LOSS") if is_sell_call else (r.outcome == "WIN")
+            if (score > 0 and bull_market_win) or (score < 0 and not bull_market_win):
                 analyst_stats[analyst]["correct"] += 1
 
     for analyst, stats in analyst_stats.items():
@@ -431,10 +446,61 @@ def detect_drift() -> DriftReport:
             f"{report.worst_analyst} analyst accuracy below 35% — consider reducing its weight"
         )
 
-    if report.buy_accuracy > 0 and report.buy_accuracy < 40:
+    if buys and report.buy_accuracy < 40:
         report.alerts.append(
             f"BUY signals only {report.buy_accuracy:.0f}% accurate — model may be too bullish"
         )
+
+    # Surface statistical significance via two-proportion z-test when comparing recent vs older windows
+    if older and len(recent) >= 5 and len(older) >= 5:
+        import math as _math
+
+        p1 = sum(1 for r in recent if r.outcome == "WIN") / float(len(recent))
+        p2 = sum(1 for r in older if r.outcome == "WIN") / float(len(older))
+        p_pool = (p1 * len(recent) + p2 * len(older)) / float(len(recent) + len(older))
+        se = _math.sqrt(max(1e-9, p_pool * (1.0 - p_pool) * (1.0 / len(recent) + 1.0 / len(older))))
+        z_diff = (p1 - p2) / se
+        p_val_approx = 2.0 * (1.0 - 0.5 * (1.0 + _math.erf(abs(z_diff) / _math.sqrt(2.0))))
+        if p_val_approx >= 0.05 and report.win_rate_trend in ("DECLINING", "IMPROVING"):
+            report.alerts.append(
+                f"Win-rate shift ({report.win_rate_delta:+.0f}pp) is NOT yet statistically significant "
+                f"(p={p_val_approx:.2f}, n_recent={len(recent)}, n_older={len(older)})"
+            )
+
+    # Non-parametric distributional drift tests (KS + PSI) across realized outcomes
+    if older and len(recent) >= 5 and len(older) >= 5:
+        try:
+            from engine.statistical_governance import (
+                compute_ks_drift_test,
+                compute_population_stability_index,
+            )
+
+            def _outcome_val(rec: Any) -> float:
+                for attr in ("realized_r", "r_multiple", "pnl_pct"):
+                    raw_v = getattr(rec, attr, None)
+                    if raw_v is not None and not isinstance(raw_v, bool):
+                        try:
+                            return float(raw_v)
+                        except (TypeError, ValueError):
+                            logger.debug(
+                                "[Drift] Non-numeric outcome attr %s=%r skipped", attr, raw_v
+                            )
+                return 1.0 if getattr(rec, "outcome", "") == "WIN" else 0.0
+
+            ref_vals = [_outcome_val(r) for r in older]
+            cur_vals = [_outcome_val(r) for r in recent]
+            report.ks_drift = compute_ks_drift_test(ref_vals, cur_vals, alpha=0.05)
+            report.psi_drift = compute_population_stability_index(ref_vals, cur_vals, n_bins=5)
+            if report.ks_drift.get("drift_detected") and report.psi_drift.get("severity") in (
+                "MODERATE",
+                "SEVERE",
+            ):
+                report.alerts.append(
+                    f"Distribution drift confirmed (KS p={report.ks_drift.get('p_value'):.3f}, "
+                    f"PSI={report.psi_drift.get('psi'):.3f} [{report.psi_drift.get('severity')}])"
+                )
+        except Exception as exc_dist:
+            logger.debug("[Drift] KS/PSI drift check skipped: %s", exc_dist)
 
     return report
 

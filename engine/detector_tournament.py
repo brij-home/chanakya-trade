@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
@@ -818,15 +819,18 @@ def compute_bandit_allocation_weights(detectors_map: dict[str, Any]) -> dict[str
             np.sqrt((alpha * beta_p) / (((alpha + beta_p) ** 2) * (alpha + beta_p + 1.0)))
         )
         ucb = wr_post + float(np.sqrt(0.5 * log_total / max(1, trades + 2)))
-        # True Bailey-Lopez de Prado DSR when per-trade return series exists; else t-stat hurdle
+        # True Bailey-Lopez de Prado DSR-L/DSR-LS when per-trade return series exists; else t-stat hurdle
         _ret_series = stats.get("returns")
+        dsr_prob: Optional[float] = None
         if isinstance(_ret_series, (list, tuple)) and len(_ret_series) >= 20:
             from engine.statistical_governance import compute_deflated_sharpe_ratio
 
             _dsr_res = compute_deflated_sharpe_ratio(_ret_series, n_trials=n_trials)
+            if _dsr_res.dsr_probability is not None:
+                dsr_prob = round(float(_dsr_res.dsr_probability), 4)
             dsr_z = (
-                round(float(_dsr_res.dsr_probability), 4)
-                if _dsr_res.dsr_probability is not None
+                round(float(_dsr_res.z_stat), 4)
+                if _dsr_res.z_stat is not None
                 else round((net_e * float(np.sqrt(max(1, trades)))) - z_max_exp, 4)
             )
             dsr_method = "BAILEY_LDP_DSR"
@@ -835,7 +839,11 @@ def compute_bandit_allocation_weights(detectors_map: dict[str, Any]) -> dict[str
             dsr_z = round(t_stat - z_max_exp, 4)
             dsr_method = "APPROX_TSTAT_HURDLE"
 
-        stat_negative_quarantine = trades >= 200 and net_e <= -0.05 and dsr_z <= -2.5
+        stat_negative_quarantine = (
+            trades >= 200
+            and net_e <= -0.05
+            and ((dsr_prob is not None and dsr_prob < 0.05) or (dsr_z <= -2.5))
+        )
         if gov == "SHADOW_QUARANTINE" or stat_negative_quarantine:
             weight = 0.0
             stage = "SHADOW_QUARANTINE"
@@ -858,6 +866,7 @@ def compute_bandit_allocation_weights(detectors_map: dict[str, Any]) -> dict[str
             "thompson_posterior_mean": round(wr_post, 4),
             "thompson_posterior_std": round(post_std, 4),
             "deflated_sharpe_z": dsr_z,
+            "dsr_probability": dsr_prob,
             "dsr_method": dsr_method,
         }
     return out
@@ -895,7 +904,12 @@ def compute_contextual_strategy_weights(
             losses = int(st.get("losses") or 0)
             if tr >= min_calibrated_trades and wins >= 5 and losses >= 5:
                 net_e = float(st.get("net_expectancy_r") or 0.0)
-                mults.append(max(0.5, min(1.5, 1.0 + net_e)))
+                dsr_p = st.get("dsr_probability")
+                # Only boost above 1.0x when DSR >= 0.95; allow conservative <= 1.0x dampening on negative EV
+                if net_e > 0.0 and (dsr_p is None or float(dsr_p) < 0.95):
+                    mults.append(1.0)
+                else:
+                    mults.append(max(0.5, min(1.5, 1.0 + net_e)))
         emp_mult = (sum(mults) / len(mults)) if mults else 1.0
         blended[bucket] = max(0.05, float(base_w) * emp_mult)
 
@@ -1148,7 +1162,8 @@ def run_detector_tournament(
                 # Enriched causal regime + TOD-RVOL + VWAP + CHOP ablation filter:
                 # Avoid severe chop (CHOP >= 61.8) and midday chop without strong volume+slope impulse
                 def _passes_causal_regime(idx_pos: int) -> bool:
-                    if float(tod_rvol.iloc[idx_pos]) < 1.25:
+                    rv_val = float(tod_rvol.iloc[idx_pos])
+                    if not math.isfinite(rv_val) or rv_val < 1.25:
                         return False
                     if dir_label == "BULLISH" and float(close_s.iloc[idx_pos]) < float(
                         vwap_s.iloc[idx_pos]
@@ -1158,7 +1173,8 @@ def run_detector_tournament(
                         vwap_s.iloc[idx_pos]
                     ):
                         return False
-                    if float(chop_s.iloc[idx_pos]) >= 61.8:
+                    chop_val = float(chop_s.iloc[idx_pos])
+                    if math.isfinite(chop_val) and chop_val >= 61.8:
                         return False
                     if isinstance(df.index, pd.DatetimeIndex):
                         t_bar = df.index[idx_pos].time()
@@ -1168,8 +1184,7 @@ def run_detector_tournament(
                             < datetime.strptime("13:30", "%H:%M").time()
                         )
                         if is_midday and (
-                            float(tod_rvol.iloc[idx_pos]) < 1.50
-                            or abs(float(ema20_slope_s.iloc[idx_pos])) < 0.04
+                            rv_val < 1.50 or abs(float(ema20_slope_s.iloc[idx_pos])) < 0.04
                         ):
                             return False
                     return True
@@ -1253,12 +1268,19 @@ def run_detector_tournament(
                 if mfe_mae["mae_median_r"] is not None:
                     mae_samples.append(float(mfe_mae["mae_median_r"]))
 
-                sess_map = _session_bucket_breakdown(df, oos_outcomes)
-                for b_k, b_val in sess_map.items():
-                    if b_val["trades"] > 0:
-                        per_session.setdefault(b_k, []).extend(
-                            [float(b_val["net_expectancy_r"])] * int(b_val["trades"])
-                        )
+                if isinstance(df.index, pd.DatetimeIndex) and oos_outcomes:
+                    for o_row in oos_outcomes:
+                        _ei_s = int(o_row["entry_idx"])
+                        if 0 <= _ei_s < len(df.index):
+                            _tb_s = df.index[_ei_s].time()
+                            _hm_s = _tb_s.hour * 100 + _tb_s.minute
+                            if _hm_s < 1030:
+                                _bk_s = "OPEN_0915_1030"
+                            elif _hm_s < 1300:
+                                _bk_s = "MID_1030_1300"
+                            else:
+                                _bk_s = "PM_1300_CLOSE"
+                            per_session.setdefault(_bk_s, []).append(float(o_row["net_r"]))
 
                 outcomes = oos_outcomes
 
@@ -1500,6 +1522,7 @@ def run_detector_tournament(
             "mfe_median_r": round(float(np.mean(mfe_samples)), 3) if mfe_samples else None,
             "mae_median_r": round(float(np.mean(mae_samples)), 3) if mae_samples else None,
             "tail_loss_p05_r": round(float(np.percentile(agg_oos_r, 5)), 3) if agg_oos_r else None,
+            "returns": [round(float(r), 5) for r in agg_oos_r],
             "ablation_calibrated_pairs": ablation_calibrated_pairs,
             "ablation_improved_pairs": ablation_improved_votes,
             "by_asset_class": {
@@ -1922,11 +1945,38 @@ def run_multi_profile_tournament(
     )
 
     combined_samples: list[dict[str, Any]] = []
+    meta_sample_uniqueness_mean: Optional[float] = None
     if collect_meta_samples:
         # Train purged meta-model exclusively on structural swing horizon so sub-cost
         # 5m ATR noise stops don't bias feature weights toward spread_bps.
         combined_samples.extend(swing_res.pop("meta_samples", []))
         scalp_res.pop("meta_samples", None)
+        if combined_samples:
+            try:
+                from engine.statistical_governance import compute_overlapping_label_uniqueness
+
+                ts_epoch: list[int] = []
+                valid_idx: list[int] = []
+                for idx_s, s_rec in enumerate(combined_samples):
+                    raw_t = str(s_rec.get("trigger_time") or "").replace(" IST", "").strip()
+                    if not raw_t:
+                        continue
+                    try:
+                        ts_epoch.append(int(datetime.fromisoformat(raw_t).timestamp()))
+                        valid_idx.append(idx_s)
+                    except ValueError:
+                        logger.debug(
+                            "[DetectorTournament] Skipping unparseable trigger_time %r", raw_t
+                        )
+                if ts_epoch:
+                    t0 = min(ts_epoch)
+                    intervals = [((t - t0) // 900, ((t - t0) // 900) + 12) for t in ts_epoch]
+                    uniq = compute_overlapping_label_uniqueness(intervals)
+                    for i_pos, s_idx in enumerate(valid_idx):
+                        combined_samples[s_idx]["uniqueness_weight"] = round(float(uniq[i_pos]), 4)
+                    meta_sample_uniqueness_mean = round(float(np.mean(uniq)), 4)
+            except Exception as exc_uq:
+                logger.debug("[DetectorTournament] Label uniqueness skipped: %s", exc_uq)
 
     # Synthesize top-level options-desk detector governance (prefer verified option profile
     # over high-cost NIFTY Futures drag whenever calibrated, attaching Bandit weights).
@@ -1974,6 +2024,35 @@ def run_multi_profile_tournament(
         if det_name in top_detectors:
             top_detectors[det_name].update(b_meta)
 
+    # Multiple-testing control across all evaluated detectors with >= 10 OOS returns (Hansen 2005 SPA_c)
+    hansen_spa: dict[str, Any] = {
+        "status": "INSUFFICIENT_SAMPLE",
+        "p_value": None,
+        "t_spa": None,
+        "rejects_null_p05": False,
+    }
+    try:
+        from engine.statistical_governance import compute_hansen_spa_pvalue
+
+        ret_series = [
+            [float(x) for x in d_val["returns"]]
+            for d_val in top_detectors.values()
+            if isinstance(d_val, dict)
+            and isinstance(d_val.get("returns"), list)
+            and len(d_val["returns"]) >= 10
+        ]
+        if ret_series:
+            min_len = min(len(s) for s in ret_series)
+            if min_len >= 10:
+                aligned = np.array([s[-min_len:] for s in ret_series], dtype=np.float64)
+                hansen_spa = compute_hansen_spa_pvalue(
+                    aligned, n_bootstrap=300, block_len=5, seed=42
+                )
+                hansen_spa["detectors_tested"] = len(ret_series)
+                hansen_spa["aligned_observations"] = min_len
+    except Exception as exc_spa:
+        logger.debug("[DetectorTournament] Hansen SPA skipped: %s", exc_spa)
+
     profiles: dict[str, Any] = {
         "FUTURES_5M_SCALP": {"detectors": scalp_res["detectors"]},
         "FUTURES_15M_SWING": {"detectors": swing_res["detectors"]},
@@ -1988,11 +2067,13 @@ def run_multi_profile_tournament(
         "symbols_evaluated": scalp_res["symbols_evaluated"],
         "delay_bars": scalp_res["delay_bars"],
         "slippage_bps": scalp_res["slippage_bps"],
+        "hansen_spa": hansen_spa,
         "detectors": top_detectors,
         "profiles": profiles,
     }
     if collect_meta_samples:
         out["meta_samples"] = combined_samples
+        out["meta_sample_uniqueness_mean"] = meta_sample_uniqueness_mean
     return out
 
 
@@ -2003,8 +2084,19 @@ def get_tournament_report_path() -> Path:
 def save_tournament_report(report: dict[str, Any], path: Optional[Path] = None) -> Path:
     from engine.storage.atomic_json import atomic_write_json
 
+    # Strip raw per-trade return arrays before persisting lean JSON (already consumed by DSR-L/DSR-LS)
+    clean_rep = json.loads(json.dumps(report, default=str))
+    for det_val in (clean_rep.get("detectors") or {}).values():
+        if isinstance(det_val, dict):
+            det_val.pop("returns", None)
+    for prof_val in (clean_rep.get("profiles") or {}).values():
+        if isinstance(prof_val, dict):
+            for det_val in (prof_val.get("detectors") or {}).values():
+                if isinstance(det_val, dict):
+                    det_val.pop("returns", None)
+
     target = path or get_tournament_report_path()
-    return atomic_write_json(target, report, indent=2, default=str)
+    return atomic_write_json(target, clean_rep, indent=2, default=str)
 
 
 def load_tournament_report(path: Optional[Path] = None) -> dict[str, Any]:
@@ -2035,6 +2127,9 @@ TOURNAMENT_FAMILY_ALIASES: dict[str, str] = {
     "SMC_SWEEP": "FAILED_SWEEP_REVERSAL",
     "SMT_SWEEP": "FAILED_SWEEP_REVERSAL",  # Single-symbol sweep proxy until paired sibling-bar tournament exists
     "INSTITUTIONAL_SWEEP": "FAILED_SWEEP_REVERSAL",
+    "PREDATOR_SWEEP": "FAILED_SWEEP_REVERSAL",
+    "LIQUIDITY_SWEEP": "FAILED_SWEEP_REVERSAL",
+    "TURTLE_SOUP_SWEEP": "FAILED_SWEEP_REVERSAL",
     "LEVEL_ARMED_TRIGGER": "LEVEL_ARMED_TRIGGER",
     "INDEX_CALL_SETUP": "LEVEL_ARMED_TRIGGER",
     "INDEX_PUT_SETUP": "LEVEL_ARMED_TRIGGER",
@@ -2049,11 +2144,15 @@ TOURNAMENT_FAMILY_ALIASES: dict[str, str] = {
     "DARVAS_BOX_BREAKOUT": "DARVAS_BOX_BREAKOUT",
     "THREE_CANDLE_HTF_LTF": "THREE_CANDLE_HTF_LTF",
     "INSTITUTIONAL_REVERSAL_V2": "INSTITUTIONAL_REVERSAL_V2",
+    "INSTITUTIONAL_REVERSAL": "INSTITUTIONAL_REVERSAL_V2",
+    "INSTITUTIONAL_BOTTOM_REVERSAL": "INSTITUTIONAL_REVERSAL_V2",
+    "INSTITUTIONAL_TOP_REVERSAL": "INSTITUTIONAL_REVERSAL_V2",
     "ORDER_FLOW_MULTI_BAR_CVD": "ORDER_FLOW_MULTI_BAR_CVD",
     "INDEX_MICRO_SCALP": "ORDER_FLOW_MULTI_BAR_CVD",
     "FNO_STOCK_MICRO_SCALP": "ORDER_FLOW_MULTI_BAR_CVD",
     "STRAT_CONTEXT_FILTERED": "STRAT_CONTEXT_FILTERED",
     "GAME_THEORY_TRAP_FADE": "GAME_THEORY_TRAP_FADE",
+    "LIQUIDITY_INVERSION": "GAME_THEORY_TRAP_FADE",
 }
 
 

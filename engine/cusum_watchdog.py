@@ -88,47 +88,33 @@ VALID_CUSUM_STATES: tuple[str, ...] = (
     "COOLDOWN",
 )
 
+_BASE_CUSUM_DEFAULTS: dict[str, Any] = {
+    "k": 0.5,
+    "h": 4.5,
+    "warn_ratio": 0.70,
+    "min_warmup": 15,
+    "cooldown_ticks": 5,
+}
 DEFAULT_STREAM_BASELINES: dict[str, dict[str, Any]] = {
-    STREAM_REALIZED_NET_R: {
-        # Breakeven null baseline until positive OOS DSR edge is empirically established.
-        "mu_0": 0.0,
-        "sigma_0": 1.00,
-        "k": 0.5,
-        "h": 4.5,
-        "warn_ratio": 0.70,
-        "min_warmup": 15,
-        "tail": "LOWER",
-        "cooldown_ticks": 5,
-    },
+    # Breakeven null baseline until positive OOS DSR edge is empirically established.
+    STREAM_REALIZED_NET_R: {**_BASE_CUSUM_DEFAULTS, "mu_0": 0.0, "sigma_0": 1.00, "tail": "LOWER"},
     STREAM_META_BRIER_ERROR: {
+        **_BASE_CUSUM_DEFAULTS,
         "mu_0": 0.20,
         "sigma_0": 0.08,
-        "k": 0.5,
-        "h": 4.5,
-        "warn_ratio": 0.70,
-        "min_warmup": 15,
         "tail": "UPPER",
-        "cooldown_ticks": 5,
     },
     STREAM_EXECUTION_SLIPPAGE_DRAG: {
+        **_BASE_CUSUM_DEFAULTS,
         "mu_0": 8.0,
         "sigma_0": 6.0,
-        "k": 0.5,
-        "h": 4.5,
-        "warn_ratio": 0.70,
-        "min_warmup": 15,
         "tail": "UPPER",
-        "cooldown_ticks": 5,
     },
     STREAM_HIT_RATE_REGIME_MISMATCH: {
+        **_BASE_CUSUM_DEFAULTS,
         "mu_0": 0.25,
         "sigma_0": 0.20,
-        "k": 0.5,
-        "h": 4.5,
-        "warn_ratio": 0.70,
-        "min_warmup": 15,
         "tail": "TWO_SIDED",
-        "cooldown_ticks": 5,
     },
 }
 
@@ -397,16 +383,28 @@ class CusumWatchdog:
             st.updated_at = now_iso
             if record_id:
                 st.seen_record_ids.append(record_id)
-                if len(st.seen_record_ids) > 500:
-                    st.seen_record_ids = st.seen_record_ids[-500:]
+                if len(st.seen_record_ids) > 2000:
+                    st.seen_record_ids = st.seen_record_ids[-2000:]
 
             stat = st.monitored_stat
             warn_thr = st.h * st.warn_ratio
 
             if st.sample_count < st.min_warmup:
-                # Preserve NORMAL state until min_warmup completes; severe drift is surfaced via warmup_drift_alert.
+                # Respect explicit min_warmup for state transitions; surface severe early shocks
+                # loudly via warmup_drift_alert (True when monitored_stat >= h) + warning log.
                 st.state = "NORMAL"
                 st.cooldown_remaining = 0
+                if stat >= st.h:
+                    logger.warning(
+                        "[CusumWatchdog] Severe warmup drift alert on %s::%s (n=%d/%d, stat=%.2f >= h=%.2f, z=%.2f)",
+                        st.detector,
+                        st.stream,
+                        st.sample_count,
+                        st.min_warmup,
+                        stat,
+                        st.h,
+                        z_t,
+                    )
             elif stat >= st.h:
                 if st.state != "ALARM_THROTTLED":
                     st.alarm_count += 1
@@ -549,11 +547,7 @@ class CusumWatchdog:
             )
             if det and not _is_option_contract and det not in ("GLOBAL", grp):
                 self.update(
-                    det,
-                    STREAM_EXECUTION_SLIPPAGE_DRAG,
-                    slip_bps,
-                    record_id=rec_id,
-                    _persist=False,
+                    det, STREAM_EXECUTION_SLIPPAGE_DRAG, slip_bps, record_id=rec_id, _persist=False
                 )
             ingested += 1
         if ingested > 0:
@@ -764,7 +758,6 @@ def apply_cusum_to_candidate_alert(
         alert.metrics = {}
     alert.metrics["cusum_state"] = gov["state"]
     alert.metrics["cusum_weight_multiplier"] = gov["weight_multiplier"]
-
     if gov["weight_multiplier"] < 1.0 and hasattr(alert, "confidence"):
         try:
             cur_conf = float(getattr(alert, "confidence", 0.0) or 0.0)
@@ -772,11 +765,14 @@ def apply_cusum_to_candidate_alert(
                 alert.confidence = max(1, int(round(cur_conf * gov["weight_multiplier"])))
         except (TypeError, ValueError) as exc_conf:
             logger.debug("[CusumWatchdog] Confidence scaling skipped: %s", exc_conf)
-
     if gov["demote_to_shadow"]:
-        alert.metrics["shadow_only"] = True
-        alert.metrics["cusum_demoted_shadow"] = True
-        alert.metrics["cusum_alarmed_streams"] = gov["alarmed_streams"]
+        alert.metrics.update(
+            {
+                "shadow_only": True,
+                "cusum_demoted_shadow": True,
+                "cusum_alarmed_streams": gov["alarmed_streams"],
+            }
+        )
         try:
             if str(getattr(alert, "environment", "")).upper() != "TEST":
                 alert.environment = "SHADOW"

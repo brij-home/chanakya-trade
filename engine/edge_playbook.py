@@ -114,10 +114,17 @@ def _load_tournament_tiers() -> tuple[list[dict[str, Any]], dict[str, Any]]:
                 continue
             gov = str(v.get("governance") or "UNCALIBRATED").upper()
             exp_r = v.get("net_expectancy_r")
+            dsr_prob = v.get("dsr_probability")
             dsr_z = v.get("deflated_sharpe_z")
             n_trades = int(v.get("trades") or 0)
-            has_pos_dsr = isinstance(dsr_z, (int, float)) and float(dsr_z) >= 0.0
-            has_severe_neg_dsr = isinstance(dsr_z, (int, float)) and float(dsr_z) <= -2.5
+            has_pos_dsr = (
+                (isinstance(dsr_prob, (int, float)) and float(dsr_prob) >= 0.95)
+                if dsr_prob is not None
+                else (isinstance(dsr_z, (int, float)) and float(dsr_z) >= 0.0)
+            )
+            has_severe_neg_dsr = (
+                isinstance(dsr_prob, (int, float)) and float(dsr_prob) < 0.05
+            ) or (isinstance(dsr_z, (int, float)) and float(dsr_z) <= -2.5)
             has_severe_neg_ev = (
                 n_trades >= 100 and isinstance(exp_r, (int, float)) and float(exp_r) <= -0.07
             )
@@ -150,6 +157,7 @@ def _load_tournament_tiers() -> tuple[list[dict[str, Any]], dict[str, Any]]:
                     "oos_trades": n_trades,
                     "oos_win_rate_pct": v.get("win_rate_pct"),
                     "oos_expectancy_r": exp_r,
+                    "dsr_probability": dsr_prob,
                     "deflated_sharpe_z": dsr_z,
                     "recommended_structure": v.get("best_profile") or "OPTIONS_ATM_EQUIVALENT",
                 }
@@ -161,6 +169,7 @@ def _load_tournament_tiers() -> tuple[list[dict[str, Any]], dict[str, Any]]:
             "delay_bars": raw.get("delay_bars"),
             "slippage_bps": raw.get("slippage_bps"),
             "symbols_count": len(raw.get("symbols_evaluated") or []),
+            "hansen_spa": raw.get("hansen_spa"),
         }
         return entries, meta
     except Exception as exc:
@@ -471,31 +480,14 @@ def _build_badge_map() -> dict[str, dict[str, Any]]:
     return mapping
 
 
-_PLAYBOOK_FAMILY_ALIASES: dict[str, str] = {
-    "INDEX_CALL_SETUP": "INDEX_CALL_PUT_SETUP",
-    "INDEX_PUT_SETUP": "INDEX_CALL_PUT_SETUP",
-    "INSTITUTIONAL_REVERSAL": "INSTITUTIONAL_REVERSAL_V2",
-    "INSTITUTIONAL_BOTTOM_REVERSAL": "INSTITUTIONAL_REVERSAL_V2",
-    "INSTITUTIONAL_TOP_REVERSAL": "INSTITUTIONAL_REVERSAL_V2",
-    "SMT_SWEEP": "FAILED_SWEEP_REVERSAL",
-    "PREDATOR_SWEEP": "FAILED_SWEEP_REVERSAL",
-    "LIQUIDITY_SWEEP": "FAILED_SWEEP_REVERSAL",
-    "TURTLE_SOUP_SWEEP": "FAILED_SWEEP_REVERSAL",
-    "LIQUIDITY_INVERSION": "GAME_THEORY_TRAP_FADE",
-}
-
-
 def get_detector_playbook_badge(alert_type: str) -> dict[str, Any]:
-    """Fast cached lookup returning the playbook tier & size multiplier for an alert type."""
+    """Fast cached lookup returning the playbook tier & size multiplier via SSOT family aliases."""
     clean = str(alert_type or "").upper().strip()
     if not clean:
         return {"tier": "UNRATED", "size_multiplier": 1.0, "oos_expectancy_r": None}
     bmap = _build_badge_map()
     if clean in bmap:
         return dict(bmap[clean])
-    aliased = _PLAYBOOK_FAMILY_ALIASES.get(clean)
-    if aliased and aliased in bmap:
-        return dict(bmap[aliased])
     try:
         from engine.detector_tournament import resolve_tournament_detector_family
 
@@ -563,6 +555,34 @@ def build_edge_playbook(
         "Require positive Profit Factor >= 1.15 net of statutory STT/slippage across >= 30 GG4 shadow trades before graduating to LIVE.",
     ]
 
+    reconciled_fills_count = 0
+    try:
+        oms_path = app_data_path("oms.db")
+        if oms_path.exists():
+            from engine.db_pool import open_sqlite_connection
+
+            with open_sqlite_connection(oms_path, timeout_sec=2.0) as _oc:
+                row_fc = _oc.execute("SELECT COUNT(*) FROM execution_fills").fetchone()
+                reconciled_fills_count = int(row_fc[0] or 0) if row_fc else 0
+    except Exception as exc_oms:
+        logger.debug("[EdgePlaybook] Reconciled fill count skipped: %s", exc_oms)
+
+    ledger_reconciliation = {
+        "reconciled_broker_fills": reconciled_fills_count,
+        "paper_shadow_detector_trades": sum(int(x.get("trades") or 0) for x in live_dets),
+        "paper_shadow_episode_trades": int(
+            (db_audit.get("directional_episodes_overall") or {}).get("trades") or 0
+        ),
+        "paper_shadow_pattern_outcomes": int(
+            (db_audit.get("clean_outcomes_overall") or {}).get("trades") or 0
+        ),
+        "kelly_edge_authorized": bool(reconciled_fills_count >= 30),
+        "authoritative_source_rule": (
+            "Only RECONCILED_BROKER_FILL rows from oms.db -> execution_fills authorize "
+            "HEALTHY status or positive Kelly sizing; all other ledgers are PAPER_SHADOW_PATH."
+        ),
+    }
+
     result = {
         "as_of": ts.strftime("%Y-%m-%d %H:%M:%S IST"),
         "provenance": "EMPIRICAL_WORKSPACE_AUDIT",
@@ -576,6 +596,7 @@ def build_edge_playbook(
             "not a guarantee of future live profitability."
         ),
         "tournament_meta": t_meta,
+        "ledger_reconciliation": ledger_reconciliation,
         "tiers": {
             "CORE_EDGE": core_edge,
             "PROBATION": probation,

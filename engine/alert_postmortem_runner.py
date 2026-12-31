@@ -1220,6 +1220,10 @@ def run_eod_alert_postmortems(
                 or getattr(alert, "stage", "") in ("CANCELLED", "SETUP_DISQUALIFIED", "SUPERSEDED")
                 or getattr(alert, "is_disqualified", False)
             )
+            # Prevent PAPER/SHADOW/TEST synthetic alerts from contaminating live episodic memory
+            _ep_env = str(getattr(alert, "environment", "") or "").upper().strip()
+            if not (bool(getattr(alert, "is_live", False)) and _ep_env == "LIVE"):
+                continue
             if not has_trig or is_dq or not clean_sym:
                 continue
 

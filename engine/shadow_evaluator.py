@@ -692,7 +692,7 @@ class ShadowCandidateEvaluator:
 
             return summary
 
-    def recommend_gate_adjustments(self, min_evaluated: int = 3) -> list[dict[str, Any]]:
+    def recommend_gate_adjustments(self, min_evaluated: int = 20) -> list[dict[str, Any]]:
         """Identify counterproductive gates (excess opportunity cost) vs high-precision protectors."""
         summary = self.get_suppressor_ablation_summary()
         recommendations: list[dict[str, Any]] = []

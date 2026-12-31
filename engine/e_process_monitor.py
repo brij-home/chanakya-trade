@@ -160,8 +160,9 @@ class EProcessMonitor:
             if record_id and record_id in st.seen_ids:
                 return st
 
-            # Bounded centered payoff in [-1, +1] -> multiplicative martingale factor e_t in [1-lam, 1+lam]
-            payoff = math.tanh(r_val / self._scale)
+            # Linear bounded payoff preserves E[e_t | H0: E[R] <= 0] <= 1 even under skewed R-multiples
+            # (unlike nonlinear tanh(), which yields negative drift on 0-EV +2R/-1R and positive drift on 0-EV +0.5R/-2R).
+            payoff = max(-1.0, min(1.0, r_val / self._scale))
             e_t = max(1e-6, 1.0 + self._lam * payoff)
             st.log_wealth = max(-20.0, min(20.0, st.log_wealth + math.log(e_t)))
             st.max_log_wealth = max(st.max_log_wealth, st.log_wealth)
@@ -171,8 +172,8 @@ class EProcessMonitor:
             st.updated_at = now_iso
             if record_id:
                 st.seen_ids.append(str(record_id))
-                if len(st.seen_ids) > 500:
-                    st.seen_ids = st.seen_ids[-500:]
+                if len(st.seen_ids) > 2000:
+                    st.seen_ids = st.seen_ids[-2000:]
 
             if st.log_wealth <= self._decay_thr:
                 st.state = "DECAY_ALERT"

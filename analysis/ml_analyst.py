@@ -161,7 +161,6 @@ class MLPredictor:
                 clf = xgb.XGBClassifier(
                     n_estimators=self.n_estimators,
                     max_depth=self.max_depth,
-                    use_label_encoder=False,
                     eval_metric="logloss",
                     random_state=42,
                     verbosity=0,
