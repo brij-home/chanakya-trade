@@ -103,11 +103,10 @@ def test_fo_turnover_calculation():
     ]
     res = calculate_fo_turnover(trades)
     # Absolute sum of P&L: 15000 + 8000 = 23000
-    # Option Sell Premium: 100 * 100 = 10000
-    # Total = 33000
+    # Option Sell Premium (tracked separately, NOT added under 2022 ICAI Guidance Note): 100 * 100 = 10000
     assert res["total_abs_pnl"] == 23000.0
     assert res["options_premium_turnover"] == 10000.0
-    assert res["icai_tax_turnover"] == 33000.0
+    assert res["icai_tax_turnover"] == 23000.0
     assert res["tax_audit_required"] is False
 
 
