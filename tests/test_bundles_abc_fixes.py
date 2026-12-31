@@ -260,9 +260,11 @@ def test_score_sleeve_bypasses_ml_resizing_for_negative_causal_bss():
         artifact=art,
         budget_lots=3,
     )
-    assert res.recommended_lots == 3
-    assert res.cost_gate_passed is True
-    assert "ML_RESIZING_BYPASSED" in res.reason
+    # Artifact with oos_brier_lgbm=0.2528 (>0.25 coin flip) fails skill qualification closed
+    assert res.status == "UNQUALIFIED_NO_EDGE"
+    assert res.recommended_lots == 0
+    assert res.abstain_recommended is True
+    assert "ML_RESIZING_BLOCKED_NO_SKILL" in res.reason
 
 
 def test_router_tightens_entry_chase_cap_and_keeps_emergency_wide(monkeypatch):

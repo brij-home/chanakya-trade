@@ -389,10 +389,13 @@ def _theoretical_or_chain_option_price(
     *,
     dte: int = 30,
     atm_premium: float = 0.0,
-    risk_free_rate: float = 0.065,
+    risk_free_rate: Optional[float] = None,
 ) -> float:
     """Resolve live option chain premium if present, else compute Black-Scholes theoretical value."""
     import math
+    from config.constants import RISK_FREE_RATE
+
+    risk_free_rate = RISK_FREE_RATE if risk_free_rate is None else float(risk_free_rate)
 
     opt_u = str(option_type or "CE").upper().strip()
     try:

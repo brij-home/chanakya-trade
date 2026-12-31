@@ -207,7 +207,8 @@ class EngineAdmissionCommitMixin:
                     ):
                         aligned_horizons.add(existing.time_horizon)
 
-                _cb_m_final = float(alert.details.get("_cb_multiplier", 1.0) or 1.0)
+                _raw_cb_m = alert.details.get("_cb_multiplier")
+                _cb_m_final = float(_raw_cb_m) if _raw_cb_m is not None else 1.0
                 if (
                     "INTRADAY" in aligned_horizons
                     and "SWING_MID" in aligned_horizons
@@ -604,7 +605,10 @@ class EngineAdmissionCommitMixin:
 
                 maybe_execute_shadow_paper_entry(to_dispatch)
             except Exception as exc_pse:
-                logger.debug(f"[AutoAlertEngine] Shadow paper entry skipped: {exc_pse}")
+                logger.warning(
+                    f"[AutoAlertEngine] Shadow paper entry failed: {exc_pse}",
+                    exc_info=True,
+                )
             return True
 
         return False

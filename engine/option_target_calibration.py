@@ -78,9 +78,22 @@ def price_option_scenario_grid(
     clean_type = (
         "PE" if str(option_type).upper().strip() in ("PE", "PUT", "BEARISH", "BEAR") else "CE"
     )
-    eff_dte = float(max(0.25, 1.0 if dte_days is None else float(max(0, int(dte_days)))))
+    eff_dte = float(max(0.05, 1.0 if dte_days is None else float(max(0, int(dte_days)))))
     if dte_days == 0:
-        eff_dte = 0.50
+        # Compute real remaining trading-day fraction to expiry close (never hardcode 12h/0.50d!)
+        try:
+            from config.constants import IST as _IST
+            from market.rule_schedule import derivative_close as _deriv_close
+
+            _now_ist = datetime.now(_IST)
+            _cls_t = _deriv_close(_now_ist.date(), expiring_index=True)
+            _cls_dt = _now_ist.replace(
+                hour=_cls_t.hour, minute=_cls_t.minute, second=0, microsecond=0
+            )
+            _rem_mins = (_cls_dt - _now_ist).total_seconds() / 60.0
+            eff_dte = max(0.015, min(0.30, _rem_mins / (24.0 * 60.0))) if _rem_mins > 0 else 0.015
+        except Exception:
+            eff_dte = 0.12
 
     iv_assumed = False
     eff_iv = float(iv)
@@ -319,6 +332,10 @@ def evaluate_option_friction_viability(
     max_spread_pct: float = 4.5,
     max_friction_drag_pct: float = 28.0,
     min_net_rr: float = 1.05,
+    exchange: str = "NSE",
+    broker: str | None = None,
+    broker_plan: str | None = None,
+    trade_date: Any = None,
 ) -> dict[str, Any]:
     """Verify option trade clears bid-ask spread and statutory round-trip friction before emission."""
     if entry_price <= 0 or target_1 <= entry_price or stop_loss <= 0 or stop_loss >= entry_price:
@@ -357,6 +374,10 @@ def evaluate_option_friction_viability(
         segment=segment,
         entry_side="BUY",
         half_spread_pct=half_spread,
+        trade_date=trade_date,
+        exchange=exchange,
+        broker=broker,
+        broker_plan=broker_plan,
     )
     drag_pct = float(net_eval.get("friction_drag_pct", 0.0) or 0.0)
     net_rr = float(net_eval.get("net_rr", 0.0) or 0.0)

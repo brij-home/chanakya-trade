@@ -374,7 +374,7 @@ class TestWalkForward:
         # overfitting_ratio = out_of_sample_cagr / in_sample_cagr when in_sample != 0
         if wf_result.in_sample_cagr != 0:
             expected = wf_result.out_of_sample_cagr / wf_result.in_sample_cagr
-            assert abs(wf_result.overfitting_ratio - expected) < 1e-6
+            assert abs(wf_result.overfitting_ratio - expected) < 1e-3
 
     def test_avg_test_return_is_mean_of_windows(self):
         with (

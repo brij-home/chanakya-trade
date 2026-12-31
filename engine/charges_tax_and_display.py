@@ -60,18 +60,25 @@ def calculate_capital_gains_tax(
     """
     pnl = float(gross_pnl)
     if pnl <= 0:
+        if segment == "EQUITY_DELIVERY":
+            loss_tax_type = "LTCG" if holding_period_days >= 365 else "STCG"
+            loss_rule = "Loss incurred: No tax liability. Can be carried forward for set-off up to 8 assessment years."
+        elif segment == "EQUITY_INTRADAY":
+            loss_tax_type = "SPECULATIVE_INTRADAY"
+            loss_rule = "Speculative loss (Sec 73): No tax liability. Can be carried forward up to 4 assessment years (speculative gains only)."
+        else:
+            loss_tax_type = "BUSINESS_FO"
+            loss_rule = "Loss incurred: No tax liability. Non-speculative F&O business loss carries forward up to 8 assessment years."
         return CapitalGainsEstimate(
             gross_pnl=pnl,
             holding_period_days=holding_period_days,
-            tax_type="LTCG"
-            if holding_period_days >= 365 and segment == "EQUITY_DELIVERY"
-            else ("STCG" if segment == "EQUITY_DELIVERY" else "BUSINESS_FO"),
+            tax_type=loss_tax_type,
             tax_rate_pct=0.0,
             tax_exemption_applied=0.0,
             estimated_tax=0.0,
             net_post_tax_pnl=pnl,
             effective_tax_pct=0.0,
-            rules_applied="Loss incurred: No tax liability. Can be carried forward for set-off up to 8 assessment years.",
+            rules_applied=loss_rule,
         )
 
     if segment == "EQUITY_DELIVERY":
@@ -153,7 +160,9 @@ def calculate_fo_turnover(trades: list[dict]) -> dict[str, Any]:
             qty = abs(int(t.get("quantity", 0)))
             options_premium_turnover += price * qty
 
-    total_turnover = total_abs_pnl + options_premium_turnover
+    # Under revised 2022 ICAI Guidance Note (Section 44AB), F&O options turnover is solely
+    # the absolute sum of positive and negative P&L differences (sell premium is NOT added).
+    total_turnover = total_abs_pnl
     audit_threshold_standard = 100000000.0  # ₹10 Crore for digital transactions (Section 44AB)
 
     return {

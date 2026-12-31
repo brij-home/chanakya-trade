@@ -318,7 +318,10 @@ def bs_all_greeks(
     is_otm = moneyness < 0.985
 
     charm_decay_risk = is_otm and abs(charm) >= 0.01
-    vanna_collapse_risk = is_otm and vanna > 0.005
+    # Call vanna > 0 and Put vanna < 0 both collapse |delta| toward 0 during IV crush
+    vanna_collapse_risk = is_otm and (
+        (is_call and vanna > 0.005) or ((not is_call) and vanna < -0.005)
+    )
 
     return {
         "premium": prem,

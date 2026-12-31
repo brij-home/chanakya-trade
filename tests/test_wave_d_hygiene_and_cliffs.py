@@ -96,7 +96,7 @@ def test_episodic_memory_captures_fresh_live_vix_regime(
         row = conn.execute(
             "SELECT vix_regime, day_archetype FROM trade_episodes WHERE episode_id='ep-vix-1'"
         ).fetchone()
-        assert row["vix_regime"] == "ELEVATED_IV"
+        assert row["vix_regime"] == "ELEVATED"
         assert row["day_archetype"] == "UNAVAILABLE"
     finally:
         conn.close()

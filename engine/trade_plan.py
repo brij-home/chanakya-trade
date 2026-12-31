@@ -1497,21 +1497,42 @@ def calculate_option_execution_plan(
         )
         delta = greeks.delta
         gamma = greeks.gamma
-        # Theta: greeks.theta is per-day in option points; convert to per-bar (per 5 mins)
-        theta_per_bar = abs(greeks.theta) / 75.0  # 75 bars in a trading day
+        vega = float(getattr(greeks, "vega", 0.0) or 0.0)
+        vanna = float(getattr(greeks, "vanna", 0.0) or 0.0)
+        charm = float(getattr(greeks, "charm", 0.0) or 0.0)
+        # Signed theta per 5m bar (deep ITM European puts can carry positive BS theta; don't flip via abs())
+        theta_per_bar = float(greeks.theta) / 75.0
         iv_pct = greeks.iv_pct
     except Exception as e:
         logger.debug("[OptionPlan] Greeks computation failed, using delta=0.5 approximation: %s", e)
         delta = 0.5 if option_type.upper() == "CE" else -0.5
         gamma = 0.002
+        vega = 0.0
+        vanna = 0.0
+        charm = 0.0
         theta_per_bar = 0.0
         iv_pct = None
 
-    def _option_price_at_spot(target_spot: float, bars_elapsed: int) -> float:
-        """Estimate option price at a given spot using Delta/Gamma/Theta."""
+    def _option_price_at_spot(
+        target_spot: float,
+        bars_elapsed: int,
+        iv_shock_pct: float = 0.0,
+    ) -> float:
+        """Estimate option price via Delta/Gamma/signed Theta plus optional Vega/Vanna/Charm shock."""
         ds = target_spot - entry_spot  # positive = up
-        theta_drag = theta_per_bar * bars_elapsed
-        estimated = option_ltp + (delta * ds) + (0.5 * gamma * ds * ds) - theta_drag
+        theta_pnl = theta_per_bar * bars_elapsed
+        vega_pnl = vega * float(iv_shock_pct)
+        vanna_pnl = vanna * ds * float(iv_shock_pct)
+        charm_pnl = (charm / 75.0) * ds * bars_elapsed
+        estimated = (
+            option_ltp
+            + (delta * ds)
+            + (0.5 * gamma * ds * ds)
+            + theta_pnl
+            + vega_pnl
+            + vanna_pnl
+            + charm_pnl
+        )
         return max(0.05, round(estimated, 2))
 
     if trade_plan and hasattr(trade_plan, "invalidation_stop") and trade_plan.invalidation_stop:

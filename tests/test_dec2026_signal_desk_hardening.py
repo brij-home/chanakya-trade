@@ -1053,7 +1053,7 @@ def test_index_call_setup_vix_zero_not_low_vix_and_unquoted_spread_fail_closed(m
     )
     chain_single_strike = [
         SimpleNamespace(
-            symbol="NIFTY26DEC22650CE",
+            symbol="NIFTY27JAN22650CE",
             strike=22650.0,
             option_type="CE",
             last_price=125.0,
@@ -1061,10 +1061,10 @@ def test_index_call_setup_vix_zero_not_low_vix_and_unquoted_spread_fail_closed(m
             oi=12000,
             oi_change=-500,
             pchange=22.0,
-            expiry="2026-12-31",
+            expiry="2027-01-26",
         ),
         SimpleNamespace(
-            symbol="NIFTY26DEC22650PE",
+            symbol="NIFTY27JAN22650PE",
             strike=22650.0,
             option_type="PE",
             last_price=110.0,
@@ -1072,7 +1072,7 @@ def test_index_call_setup_vix_zero_not_low_vix_and_unquoted_spread_fail_closed(m
             oi=15000,
             oi_change=-2000,
             pchange=-10.0,
-            expiry="2026-12-31",
+            expiry="2027-01-26",
         ),
     ]
     monkeypatch.setattr("market.indices.get_vix", lambda *a, **kw: 0.0)

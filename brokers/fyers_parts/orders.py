@@ -731,10 +731,9 @@ class FyersOrdersMixin:
         }
         if symbol:
             payload["symbol"] = _to_fyers_symbol(symbol)
-        if from_date:
-            payload["from_date"] = from_date
-        if to_date:
-            payload["to_date"] = to_date
+        for _k, _v in (("from_date", from_date), ("to_date", to_date)):
+            if _v:
+                payload[_k] = _v
         try:
             res = _tr._record_sdk_outcome(fyers.orderhistory(payload), plane=CircuitPlane.EXECUTION)
             return (
@@ -773,10 +772,9 @@ class FyersOrdersMixin:
         }
         if symbol:
             payload["symbol"] = _to_fyers_symbol(symbol)
-        if from_date:
-            payload["from_date"] = from_date
-        if to_date:
-            payload["to_date"] = to_date
+        for _k, _v in (("from_date", from_date), ("to_date", to_date)):
+            if _v:
+                payload[_k] = _v
         try:
             res = _tr._record_sdk_outcome(fyers.tradehistory(payload), plane=CircuitPlane.EXECUTION)
             return (

@@ -40,9 +40,9 @@ def build_health_summary_payload() -> dict[str, Any]:
     cusum_alarm = 0
     cusum_warmup_drift = 0
     try:
-        from engine.cusum_watchdog import cusum_watchdog
+        from engine.cusum_watchdog import get_cusum_watchdog
 
-        cs = cusum_watchdog.get_status_report()
+        cs = get_cusum_watchdog().get_status_report()
         cusum_state = str(cs.get("overall_state", "UNKNOWN"))
         cusum_warn = int(cs.get("warning_count", 0) or 0)
         cusum_alarm = int(cs.get("alarmed_count", 0) or 0)

@@ -133,10 +133,14 @@ def compute_order_book_metrics(
     spread = book.spread if best_ask > 0 and best_bid > 0 else 0.0
     spread_pct = round((spread / calc_ltp * 100), 3) if calc_ltp > 0 else 0.0
 
-    tot_bid_qty = book.total_bid_qty
-    tot_ask_qty = book.total_ask_qty
+    # Full-book totals for iceberg/wall/liquidity analytics; true top-5 slice for obi_5
+    tot_bid_qty = sum(b.quantity for b in bids)
+    tot_ask_qty = sum(a.quantity for a in asks)
     tot_depth = tot_bid_qty + tot_ask_qty
-    obi_5 = round((tot_bid_qty - tot_ask_qty) / tot_depth, 3) if tot_depth > 0 else 0.0
+    top5_bid_qty = sum(b.quantity for b in bids[:5])
+    top5_ask_qty = sum(a.quantity for a in asks[:5])
+    top5_depth = top5_bid_qty + top5_ask_qty
+    obi_5 = round((top5_bid_qty - top5_ask_qty) / top5_depth, 3) if top5_depth > 0 else 0.0
 
     weights = [1.0, 0.8, 0.6, 0.4, 0.2]
     weighted_bid = sum(

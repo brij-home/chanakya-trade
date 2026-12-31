@@ -525,6 +525,7 @@ def detect_index_micro_scalp(
                 pct_risk=pct_risk,
                 min_risk=min_risk,
                 now_dt=ref_time,
+                max_risk_pct=0.24,
             )
             trigger_level = _coh_risk["entry_anchor"]
             _cal_scalp = _coh_risk["cal_scalp"]

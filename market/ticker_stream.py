@@ -698,23 +698,41 @@ class MarketTickerStream:
                 logger.warning(f"[TickerStream] Ribbon tickers refresh error: {e}", exc_info=True)
 
         # 2. Global Macro Report (GIFT Nifty, NASDAQ, S&P 500, DXY, US 10Y, Brent)
-        try:
-            from market.global_macro import fetch_global_macro_report
+        now_mono = time.monotonic()
+        if now_mono >= getattr(self, "_macro_backoff_until", 0.0):
+            try:
+                from market.global_macro import fetch_global_macro_report
 
-            macro = fetch_global_macro_report(use_cache=True)
-            with self._lock:
-                for macro_key in ("gift_nifty", "nasdaq", "sp500", "dow", "dxy", "us10y", "brent"):
-                    macro_item = macro.items.get(macro_key)
-                    if macro_item and macro_item.ltp > 0 and macro_key in self._items:
-                        item = self._items[macro_key]
-                        item.price = macro_item.ltp
-                        item.change = macro_item.change
-                        item.change_pct = macro_item.change_pct
-                        item.source = "LIVE_MACRO"
-                        item.updated_at = now_iso
-                        item.updated_ts = now_ts
-        except Exception as e:
-            logger.info(f"[TickerStream] Global macro refresh skipped: {e}")
+                macro = fetch_global_macro_report(use_cache=True)
+                self._macro_fail_streak = 0
+                self._macro_backoff_until = 0.0
+                with self._lock:
+                    for macro_key in (
+                        "gift_nifty",
+                        "nasdaq",
+                        "sp500",
+                        "dow",
+                        "dxy",
+                        "us10y",
+                        "brent",
+                    ):
+                        macro_item = macro.items.get(macro_key)
+                        if macro_item and macro_item.ltp > 0 and macro_key in self._items:
+                            item = self._items[macro_key]
+                            item.price = macro_item.ltp
+                            item.change = macro_item.change
+                            item.change_pct = macro_item.change_pct
+                            item.source = "LIVE_MACRO"
+                            item.updated_at = now_iso
+                            item.updated_ts = now_ts
+            except Exception as e:
+                streak = int(getattr(self, "_macro_fail_streak", 0)) + 1
+                self._macro_fail_streak = streak
+                backoff_sec = min(300.0, 30.0 * (2 ** min(streak - 1, 4)))
+                self._macro_backoff_until = now_mono + backoff_sec
+                logger.info(
+                    f"[TickerStream] Global macro refresh skipped (backing off {backoff_sec:.0f}s): {e}"
+                )
 
         self._notify_listeners()
 

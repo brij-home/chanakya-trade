@@ -1461,7 +1461,9 @@ class AsymmetricOpportunityRadar:
             )
             return None
 
-        is_low_vix = vix < 12.0
+        from config.quant_policy import VIX_COMPRESSED_MAX
+
+        is_low_vix = vix < VIX_COMPRESSED_MAX
         direction = "BULLISH" if is_bullish_unpin else "BEARISH"
 
         # Asymmetric risk levels
@@ -1498,7 +1500,7 @@ class AsymmetricOpportunityRadar:
         ]
         if is_low_vix:
             confluences.append(
-                f"Low-VIX Regime Guardrail (VIX {vix:.1f} < 12.0): Naked option buying suppressed; Defined-Risk {'Bull Put' if direction == 'BULLISH' else 'Bear Call'} credit spread enforced."
+                f"Low-VIX Regime Guardrail (VIX {vix:.1f} < {VIX_COMPRESSED_MAX:.1f}): Naked option buying suppressed; Defined-Risk {'Bull Put' if direction == 'BULLISH' else 'Bear Call'} credit spread enforced."
             )
 
         score = 90
@@ -1536,7 +1538,7 @@ class AsymmetricOpportunityRadar:
             else f"⚡ 0DTE Expiry Gamma Straddle Unpinning [{opt_sym}]"
         )
         catalyst = (
-            f"India VIX ({vix:.1f} < 12.0) indicates extreme IV crush risk. Naked option buying suppressed; "
+            f"India VIX ({vix:.1f} < {VIX_COMPRESSED_MAX:.1f}) indicates extreme IV crush risk. Naked option buying suppressed; "
             f"Defined-Risk {'Bull Put' if direction == 'BULLISH' else 'Bear Call'} credit spread enforced to profit from rapid theta decay."
             if is_low_vix
             else "Dealer short-gamma unpinning forcing vertical index momentum as written straddles implode."

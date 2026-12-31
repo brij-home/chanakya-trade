@@ -237,9 +237,9 @@ def _score_fii_futures_position() -> FactorScore:
             net_idx = oi_summary.fii_net_index_futures
 
             if ratio <= 0.20:
-                score = 8
-                sig = "BULLISH"
-                dtl = f"FII Index Long Ratio severely depressed at {ratio * 100:.1f}% ({net_idx:,} net contracts) — Extreme short squeeze coiling setup."
+                score = 5
+                sig = "NEUTRAL"
+                dtl = f"FII Index Long Ratio severely depressed at {ratio * 100:.1f}% ({net_idx:,} net contracts) — Short-crowding squeeze watch (not confirmed bullish until price reclaims)."
             elif ratio >= 0.70:
                 score = 8
                 sig = "BULLISH"
@@ -591,17 +591,23 @@ def _score_gex_posture(
     details = []
 
     if gex_posture == "EXTREME_NEGATIVE":
-        score = 9
-        details.append("Extreme Negative GEX — dealers must buy rallies (fuel for moves)")
+        score = 5
+        details.append(
+            "Extreme Negative GEX — dealers short gamma (amplifies moves in BOTH directions; non-directional volatility cue)"
+        )
     elif gex_posture == "NEGATIVE":
-        score = 7
-        details.append("Negative GEX — dealers short gamma, trend acceleration possible")
+        score = 5
+        details.append(
+            "Negative GEX — dealers short gamma, trend acceleration possible in either direction"
+        )
     elif gex_posture == "POSITIVE":
-        score = 4
+        score = 5
         details.append("Positive GEX — dealers long gamma, dampening volatility (range-bound)")
     elif gex_posture == "EXTREME_POSITIVE":
-        score = 2
-        details.append("Extreme Positive GEX — strong market maker pinning (expiry gravity)")
+        score = 5
+        details.append(
+            "Extreme Positive GEX — strong pinning/volatility dampening (non-directional)"
+        )
     else:
         details.append("GEX posture data not available — assuming neutral")
 
@@ -691,46 +697,38 @@ def _score_iv_skew(iv_skew: Optional[list] = None) -> FactorScore:
             axis="OPTIONS",
         )
 
+    # Strike-slice IV skew (low-strike vs high-strike IVs); NOT calendar term structure.
+    # Avoid penalizing normal equity-index downside put smirk as a "term-structure inversion".
     try:
         ivs = [float(p.get("iv", 0)) for p in iv_skew if p.get("iv", 0) > 0]
         if len(ivs) < 4:
             raise ValueError("Insufficient IV points")
 
         n = len(ivs)
-        # Near-term = first 1/3 of strikes (OTM puts/calls close to ATM)
-        # Far-term = last 1/3 of strikes (deep OTM)
-        near_avg = sum(ivs[: n // 3]) / max(1, n // 3)
-        far_avg = sum(ivs[n * 2 // 3 :]) / max(1, n - n * 2 // 3)
-        skew_spread = far_avg - near_avg  # Positive = normal (far > near)
+        low_avg = sum(ivs[: n // 3]) / max(1, n // 3)
+        high_avg = sum(ivs[n * 2 // 3 :]) / max(1, n - n * 2 // 3)
+        strike_skew = low_avg - high_avg  # Positive = normal downside put smirk
 
-        if skew_spread > 3.0:
-            score = 8
-            detail = f"Normal term structure: far-term IV {far_avg:.1f}% > near {near_avg:.1f}% (+{skew_spread:.1f}%). Calm near-term."
-            signal = "BULLISH"
-        elif skew_spread > 0.5:
-            score = 7
-            detail = f"Slightly positive skew ({skew_spread:+.1f}%). Healthy structure."
-            signal = "BULLISH"
-        elif skew_spread >= -1.0:
-            score = 5
-            detail = f"Near-flat IV skew ({skew_spread:+.1f}%). Neutral term structure."
-            signal = "NEUTRAL"
-        elif skew_spread >= -3.0:
+        if strike_skew > 6.0:
             score = 3
-            detail = f"Mild skew inversion ({skew_spread:+.1f}%): near-term IV higher. Watch for volatility spike."
+            detail = f"Steep put skew (+{strike_skew:.1f} vol pts low vs high strikes) — elevated downside protection demand."
             signal = "BEARISH"
+        elif strike_skew < -2.0:
+            score = 6
+            detail = f"Call-skewed strike smile ({strike_skew:+.1f} vol pts) — upside demand above downside."
+            signal = "BULLISH"
         else:
-            score = 1
-            detail = f"IV INVERSION ({skew_spread:+.1f}%): Institutions buying near-term protection — tail risk hedging."
-            signal = "BEARISH"
+            score = 5
+            detail = f"Normal strike IV skew ({strike_skew:+.1f} vol pts)."
+            signal = "NEUTRAL"
 
         return FactorScore(
             factor_id="iv_skew",
-            label="IV Skew / Term Structure",
+            label="Strike IV Skew (Put vs Call)",
             score=score,
             signal=signal,
             detail=detail,
-            raw_value=round(skew_spread, 2),
+            raw_value=round(strike_skew, 2),
             axis="OPTIONS",
         )
     except Exception as e:
@@ -1186,11 +1184,13 @@ def _check_veto_conditions(
     These are ABSOLUTE blocks, not scoring adjustments.
     """
     try:
-        # Veto 1: Extreme VIX AND rising
-        if vix and vix > 25:
+        # Veto 1: Extreme VIX tail-risk regime (canonical VIX_ELEVATED_MAX SSOT)
+        from config.quant_policy import VIX_ELEVATED_MAX
+
+        if vix and vix > VIX_ELEVATED_MAX:
             return VetoResult(
                 vetoed=True,
-                reason=f"⛔ VETO: India VIX {vix:.1f} > 25 (tail risk event in progress — no new directional positions)",
+                reason=f"⛔ VETO: India VIX {vix:.1f} > {VIX_ELEVATED_MAX:.1f} (tail risk event in progress — no new directional positions)",
             )
 
         # Veto 2: Extreme sustained FII selling
@@ -1248,14 +1248,11 @@ def get_conviction_score(
 
     is_testing = bool(os.environ.get("CHANAKYA_TESTING") or os.environ.get("PYTEST_CURRENT_TEST"))
 
-    # ── Check 45s TTL Cache (Institutional factors are macro/daily/hourly) ───
+    # Full parameter-scoped cache key (never collide on bare clean_sym_key across different spot/PCR/VIX)
     cache_key = f"{underlying.strip().upper()}_{round(spot, 1)}_{round(pcr, 2) if pcr else 0}_{gex_posture}_{round(vix, 1) if vix else 0}_{blast_score}_{blast_option_type}_{data_state}"
-    clean_sym_key = underlying.strip().upper()
 
     if not is_testing:
-        cached_res = _conviction_ttl_cache.get(cache_key) or _conviction_ttl_cache.get(
-            clean_sym_key
-        )
+        cached_res = _conviction_ttl_cache.get(cache_key)
         if cached_res is not None:
             return cached_res
 
@@ -1307,18 +1304,30 @@ def get_conviction_score(
     bearish = sum(1 for f in factors if f.signal == "BEARISH")
     unavail = sum(1 for f in factors if f.signal == "UNAVAILABLE")
 
-    # ── Veto check ────────────────────────────────────────────────────────────
-    veto = _check_veto_conditions(vix, fii_streak, fii_streak_total, data_state)
+    # ── Veto check (use resolved live VIX from Factor 4 when caller passed vix=None) ──
+    _vix_resolved = (
+        vix
+        if vix is not None
+        else next(
+            (
+                f.raw_value
+                for f in factors
+                if f.factor_id == "india_vix" and f.raw_value is not None
+            ),
+            None,
+        )
+    )
+    veto = _check_veto_conditions(_vix_resolved, fii_streak, fii_streak_total, data_state)
     if veto.vetoed:
         total_normalized = min(total_normalized, 55)  # Hard cap at MODERATE
         dir_normalized = min(dir_normalized, 55)
 
-    # ── Verdict ───────────────────────────────────────────────────────────────
+    # ── Verdict (never recommend 2X leverage on an uncalibrated heuristic score) ───
     if total_normalized >= 85:
         verdict = "MAX_CONVICTION"
         verdict_color = "emerald"
-        summary = f"🔥 Maximum Conviction ({total_normalized}/100) — {bullish}/12 factors bullish. Size up 2×."
-        pos_size = "2X"
+        summary = f"High Heuristic Alignment ({total_normalized}/100) — {bullish}/12 factors bullish (UNCALIBRATED: normal size max)."
+        pos_size = "NORMAL"
     elif total_normalized >= 70:
         verdict = "HIGH"
         verdict_color = "cyan"
@@ -1394,6 +1403,5 @@ def get_conviction_score(
 
     if not is_testing:
         _conviction_ttl_cache.set(cache_key, res)
-        _conviction_ttl_cache.set(clean_sym_key, res)
 
     return res

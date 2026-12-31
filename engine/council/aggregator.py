@@ -25,11 +25,12 @@ from engine.council.seats import EvidenceBallot, evaluate_all_fno_seats
 logger = logging.getLogger("engine.council.aggregator")
 
 _STANCE_SCORE = {
-    "BULLISH": 80.0,
+    "BULLISH": 100.0,
     "NEUTRAL": 50.0,
-    "BEARISH": 20.0,
+    "BEARISH": 0.0,
     "NO_TRADE": 50.0,
 }
+_META_SEAT_IDS = frozenset({"calibration_memory", "red_team_critic"})
 
 # Small bounded decision cache for fast repeated UI polls
 _DECISION_CACHE_MAX = 32
@@ -167,7 +168,15 @@ def run_fno_council(
     else:
         sizing = compute_sizing_matrix(pkt, disagreement_entropy=entropy)
 
-    avail = [b for b in ballots if b.stance in _STANCE_SCORE and b.confidence is not None]
+    # Score consensus strictly across directional seats; meta-seats act via hard vetoes & sizing discounts
+    # so STRONG_BUY (>=76) and STRONG_SELL (<=24) are algebraically reachable on unanimous direction.
+    avail = [
+        b
+        for b in ballots
+        if b.seat_id not in _META_SEAT_IDS
+        and b.stance in _STANCE_SCORE
+        and b.confidence is not None
+    ]
     if hard_vetoes:
         verdict = "HOLD"
         score: Optional[float] = 0.0

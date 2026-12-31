@@ -469,24 +469,21 @@ def _volatility_signal(df: pd.DataFrame) -> StrategyVote:
     if len(df) < 30:
         return StrategyVote(0, STRATEGY_WEIGHTS["volatility"], "NEUTRAL", "Insufficient data")
 
-    high = df["high"]
-    low = df["low"]
-    close = df["close"]
+    from analysis.technical import atr_array, extract_hlc_arrays
 
-    tr = pd.concat(
-        [
-            high - low,
-            (high - close.shift()).abs(),
-            (low - close.shift()).abs(),
-        ],
-        axis=1,
-    ).max(axis=1)
-
-    atr14 = tr.rolling(14).mean()
-    atr_pct = (atr14 / close * 100).dropna()  # as % of price
+    h_arr, l_arr, c_arr = extract_hlc_arrays(df)
+    atr14 = pd.Series(
+        atr_array(h_arr, l_arr, c_arr, period=14, smoothing="wilder"),
+        index=df.index,
+        dtype=float,
+    )
+    atr_pct = (atr14 / df["close"] * 100).dropna()  # as % of price
+    if atr_pct.empty:
+        return StrategyVote(0, STRATEGY_WEIGHTS["volatility"], "NEUTRAL", "Insufficient ATR data")
 
     current = float(atr_pct.iloc[-1])
-    median = float(atr_pct.median())
+    # Use rolling 60-bar median (avoids mixing distant multi-year volatility regimes)
+    median = float(atr_pct.tail(60).median())
 
     if median == 0:
         return StrategyVote(0, STRATEGY_WEIGHTS["volatility"], "NEUTRAL", "ATR median=0")
@@ -651,7 +648,7 @@ def ensemble_signal(df: pd.DataFrame) -> EnsembleSignal:
     else:
         signal = 0
         verdict = "NEUTRAL"
-        confidence = 0.5  # tie
+        confidence = 0.0  # Zero directional conviction on an exact tie
 
     ensemble_score = round(bull_score - bear_score, 3)
     feature_families = {

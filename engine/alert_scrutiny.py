@@ -610,7 +610,15 @@ class AlertScrutinyAuditor:
             logger.debug(f"[AlertScrutiny] Session runway check skipped: {e_runway}")
 
         min_score = self._compute_regime_scrutiny_threshold(alert)
-        confidence = float(getattr(alert, "confidence", 80.0) or 80.0)
+        # Gate on pre-breaker _raw_base_confidence so PROBATION (0.75x) survives into scrutiny
+        # (circuit-breaker multiplier is applied strictly once post-scrutiny, never double-gated).
+        _details_d = getattr(alert, "details", None)
+        _raw_pre_cb = (
+            _details_d.get("_raw_base_confidence")
+            if isinstance(_details_d, dict) and _details_d.get("_raw_base_confidence") is not None
+            else getattr(alert, "confidence", 80.0)
+        )
+        confidence = float(_raw_pre_cb if _raw_pre_cb is not None else 80.0)
         if confidence < min_score:
             logger.info(
                 f"[AlertScrutiny] Adaptive Regime Gate REJECTED: {canonical_sym} ({atype}) "
@@ -636,7 +644,15 @@ class AlertScrutinyAuditor:
         is_cb_calibrated = (
             isinstance(cb_info, dict) and cb_info.get("calibration_status") == "CALIBRATED"
         )
-        if ev_raw is not None and is_cb_calibrated and confidence >= 85 and float(ev_raw) >= 1.5:
+        # Require >= 20 calibrated trades (not n=5) before skipping LLM scrutiny fast-track
+        cb_samples = int(cb_info.get("sample_count") or 0) if isinstance(cb_info, dict) else 0
+        if (
+            ev_raw is not None
+            and is_cb_calibrated
+            and cb_samples >= 20
+            and confidence >= 85
+            and float(ev_raw) >= 1.5
+        ):
             logger.info(
                 f"[AlertScrutiny] Zero-Token High-Conviction Fast Track: {canonical_sym} ({atype}) "
                 f"confidence {confidence:.0f} >= 85, calibrated EV {float(ev_raw):.1f}R. Approved quantitatively."
@@ -700,7 +716,7 @@ class AlertScrutinyAuditor:
                 logger.debug("[AlertScrutiny] CAS dispersion check skipped: %s", exc_cas)
             return 70
         except Exception:
-            return 70
+            return 75  # Fail-closed when VIX lookup throws on breakout setups
 
     def _defensive_parse_scrutiny_json(self, raw_text: str) -> dict[str, Any]:
         """Defensively extracts and repairs JSON from LLM output."""

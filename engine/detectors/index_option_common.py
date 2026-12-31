@@ -199,6 +199,7 @@ def calibrate_index_option_risk_and_targets(
     ask: Optional[float] = None,
     default_risk_pct: float = 0.14,
     preserve_raw_risk: bool = False,
+    max_risk_pct: float = 0.30,
 ) -> dict[str, Any]:
     """Calibrate option risk via VIX × |Delta| × 5m-ATR + verify net-after-cost R:R."""
     if opt_ltp <= 0:
@@ -231,7 +232,7 @@ def calibrate_index_option_risk_and_targets(
             atr_opt_risk = round(opt_ltp * default_risk_pct * vix_scalar, 1)
 
         min_risk = max(3.0, round(opt_ltp * 0.08, 1))
-        max_risk = max(min_risk + 1.0, round(opt_ltp * 0.30, 1))
+        max_risk = max(min_risk + 1.0, round(opt_ltp * float(max_risk_pct), 1))
         calc_risk = round(max(min_risk, min(max_risk, max(raw_risk, atr_opt_risk))), 1)
 
     new_sl = round(max(0.5, opt_ltp - calc_risk), 1)

@@ -488,15 +488,18 @@ class EngineAdmissionScrutinyMixin:
                 if "_raw_base_confidence" not in alert.details:
                     alert.details["_raw_base_confidence"] = raw_base_sync
                 alert.details["_cb_multiplier"] = float(cb_m)
-                # Never let QUANT_FALLBACK silently inflate confidence upward (parity with admission_dispatch.py)
+                # Never let QUANT_FALLBACK or uncalibrated LLM scores silently inflate confidence upward
+                # (LLMs may downgrade/veto weak setups; upward conviction comes strictly from verified evidence).
                 _sync_aud_u = str(getattr(scrutiny, "auditor_model", "") or "").upper()
                 best_sync = (
                     raw_base_sync
                     if "FALLBACK" in _sync_aud_u
-                    else max(raw_base_sync, int(scrutiny.score))
+                    else min(raw_base_sync, int(scrutiny.score))
                 )
-                alert.confidence = (
-                    max(1, min(92, int(round(best_sync * cb_m)))) if cb_m < 1.0 else best_sync
+                from engine.pipeline.record_stages import cap_apex_confluence_confidence
+
+                alert.confidence = cap_apex_confluence_confidence(
+                    alert, best_sync, cb_multiplier=cb_m, apply_cb=True
                 )
 
             else:

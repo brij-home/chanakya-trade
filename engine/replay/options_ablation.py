@@ -477,8 +477,13 @@ def evaluate_option_greek_barrier_outcomes(
             cls_spot = float(spot_0 - close_arr[b]) if is_short else float(close_arr[b] - spot_0)
 
             bars_held = b - raw_idx
+            # True afternoon window: 13:30 IST onward (previously missed 14:00-14:29 and 15:00-15:29!)
             is_pm = bool(
-                has_dt_idx and spot_bars.index[b].hour >= 13 and spot_bars.index[b].minute >= 30
+                has_dt_idx
+                and (
+                    (spot_bars.index[b].hour == 13 and spot_bars.index[b].minute >= 30)
+                    or spot_bars.index[b].hour >= 14
+                )
             )
             charm_mult = 2.2 if (is_0dte or is_pm) else 1.0
             theta_drag = prem_0 * 0.00055 * charm_mult * bars_held

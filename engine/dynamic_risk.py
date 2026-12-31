@@ -281,21 +281,23 @@ def get_vix_regime_multiplier(vix: Optional[float] = None) -> tuple[float, str]:
             "UNKNOWN_VIX_DEFENSIVE (VIX feed unavailable: fail-closed to 50% defensive risk)",
         )
 
-    if vix < 12.0:
+    from config.quant_policy import VIX_COMPRESSED_MAX, VIX_ELEVATED_MAX, VIX_NORMAL_MAX
+
+    if vix < VIX_COMPRESSED_MAX:
         return (
             0.75,
-            f"VIX_COMPRESSION ({vix:.1f} < 12.0: Risk scaled to 75% due to low momentum follow-through)",
+            f"VIX_COMPRESSION ({vix:.1f} < {VIX_COMPRESSED_MAX}: Risk scaled to 75% due to low momentum follow-through)",
         )
-    if vix <= 18.0:
+    if vix <= VIX_NORMAL_MAX:
         return 1.00, f"VIX_OPTIMAL ({vix:.1f}: Normal 100% institutional risk budget)"
-    if vix <= 25.0:
+    if vix <= VIX_ELEVATED_MAX:
         return (
             0.70,
-            f"VIX_ELEVATED ({vix:.1f} > 18.0: Risk scaled down to 70% for volatility defense)",
+            f"VIX_ELEVATED ({vix:.1f} > {VIX_NORMAL_MAX}: Risk scaled down to 70% for volatility defense)",
         )
     return (
         0.50,
-        f"VIX_TAIL_RISK ({vix:.1f} > 25.0: Risk halved to 50%; mandate defined-risk structures)",
+        f"VIX_TAIL_RISK ({vix:.1f} > {VIX_ELEVATED_MAX}: Risk halved to 50%; mandate defined-risk structures)",
     )
 
 
@@ -437,6 +439,7 @@ def clamp_dynamic_risk(
     sector: Optional[str] = None,
     vix: Optional[float] = None,
     timeframe: Optional[str] = "INTRADAY",
+    expiry_date: Optional[Any] = None,
 ) -> DynamicRiskScale:
     """
     Mathematically clamps technical stop-loss, risk points, and symmetric targets
@@ -492,7 +495,7 @@ def clamp_dynamic_risk(
     vix_mult, vix_note = get_vix_regime_multiplier(vix)
 
     # 4. Resolve Tier 1 & 5: Segment and lot size
-    segment_name, lot_size, is_fno = resolve_segment_profile(clean_sym)
+    segment_name, lot_size, is_fno = resolve_segment_profile(clean_sym, expiry_date=expiry_date)
 
     # 5. Raw technical structural risk distance
     raw_sl = float(raw_stop_loss)
@@ -516,9 +519,10 @@ def clamp_dynamic_risk(
         atr_min = round(p_entry * (0.005 * floor_mult), 2)
         atr_max = round(p_entry * max_risk_cap, 2)
 
-    # Floor and Ceiling Clamping
-    lower_bound = max(abs_min_risk, atr_min)
-    upper_bound = max(lower_bound * 1.5, min(p_entry * max_risk_cap, atr_max))
+    # Floor and Ceiling Clamping: hard max_risk_cap is NEVER overridden by high atr_min
+    hard_cap_pts = round(p_entry * max_risk_cap, 2)
+    upper_bound = max(abs_min_risk, min(hard_cap_pts, atr_max))
+    lower_bound = min(upper_bound, max(abs_min_risk, atr_min))
 
     clamped_risk_pts = max(lower_bound, min(raw_risk_pts, upper_bound))
     # Round to official exchange tick size: ₹0.01 for cash equities < ₹250, ₹0.05 for F&O or >= ₹250
@@ -598,6 +602,7 @@ def calculate_hierarchical_position_size(
     dte: Optional[int] = None,
     is_fno: Optional[bool] = None,
     timeframe: Optional[str] = "INTRADAY",
+    expiry_date: Optional[Any] = None,
 ) -> dict[str, Any]:
     """
     Computes optimal shares/lots deploying the full 5-tier dynamic risk model:
@@ -607,6 +612,14 @@ def calculate_hierarchical_position_size(
       4. Checks SEBI circuit headroom and expiry-week physical delivery limits.
     """
     clean_sym = canonical_alert_symbol(symbol).upper()
+    if abs(stop_loss - entry_price) <= 1e-9:
+        return {
+            "symbol": clean_sym,
+            "lots": 0,
+            "shares": 0,
+            "status": "INVALID_ZERO_RISK",
+            "reason": "stop_loss equals entry_price — direction and risk distance undefined.",
+        }
     direction = "BULLISH" if stop_loss < entry_price else "BEARISH"
 
     # Step 1: Dynamic risk scale clamping
@@ -619,6 +632,7 @@ def calculate_hierarchical_position_size(
         sector=sector,
         vix=vix,
         timeframe=timeframe,
+        expiry_date=expiry_date,
     )
 
     if is_fno is not None:

@@ -29,26 +29,28 @@ from engine.conviction_score import (
 
 
 class TestGexPosture:
+    """GEX is a non-directional volatility cue (pinning vs acceleration), never directional bias."""
+
     def test_extreme_negative_gex(self):
         f = _score_gex_posture("EXTREME_NEGATIVE")
-        assert f.score == 9
-        assert f.signal == "BULLISH"
+        assert f.score == 5
+        assert f.signal == "NEUTRAL"
         assert f.axis == "OPTIONS"
 
     def test_negative_gex(self):
         f = _score_gex_posture("NEGATIVE")
-        assert f.score == 7
-        assert f.signal == "BULLISH"
+        assert f.score == 5
+        assert f.signal == "NEUTRAL"
 
     def test_positive_gex(self):
         f = _score_gex_posture("POSITIVE")
-        assert f.score == 4
+        assert f.score == 5
         assert f.signal == "NEUTRAL"
 
     def test_extreme_positive_gex(self):
         f = _score_gex_posture("EXTREME_POSITIVE")
-        assert f.score == 2
-        assert f.signal == "BEARISH"
+        assert f.score == 5
+        assert f.signal == "NEUTRAL"
 
     def test_none_gex_neutral(self):
         f = _score_gex_posture(None)
@@ -124,19 +126,20 @@ class TestIvSkew:
         return skew
 
     def test_normal_term_structure_bullish(self):
-        """Far IV > Near IV by 4%+ = healthy structure."""
+        """Lower-strike Put IV < Higher-strike Call IV = call-skewed demand."""
         skew = self._make_skew(near_iv=13.0, far_iv=17.5)
         f = _score_iv_skew(skew)
-        assert f.score >= 7
+        assert f.score == 6
         assert f.signal == "BULLISH"
         assert f.axis == "OPTIONS"
+        assert "strike" in f.label.lower()
 
     def test_mild_positive_skew(self):
-        """Slightly positive skew."""
+        """Mild call skew stays neutral rather than inflating directional score."""
         skew = self._make_skew(near_iv=14.0, far_iv=15.0)
         f = _score_iv_skew(skew)
-        assert f.score == 7
-        assert f.signal == "BULLISH"
+        assert f.score == 5
+        assert f.signal == "NEUTRAL"
 
     def test_flat_skew_neutral(self):
         """Near-flat structure."""
@@ -146,19 +149,18 @@ class TestIvSkew:
         assert f.signal == "NEUTRAL"
 
     def test_mild_inversion_bearish(self):
-        """Near IV > Far IV = inversion = warning signal."""
-        skew = self._make_skew(near_iv=17.0, far_iv=15.0)  # inversion of 2%
+        """Modest put smirk (+1.5 vol pts) is normal equity/index skew, not crash panic."""
+        skew = self._make_skew(near_iv=17.0, far_iv=15.0)
         f = _score_iv_skew(skew)
-        assert f.score == 3
-        assert f.signal == "BEARISH"
+        assert f.score == 5
+        assert f.signal == "NEUTRAL"
 
     def test_extreme_inversion_strongly_bearish(self):
-        """Extreme inversion = institutions buying near-term protection."""
-        skew = self._make_skew(near_iv=22.0, far_iv=15.0)  # 7% inversion
+        """Moderate put smirk (+5.1 vol pts) remains neutral until extreme skew threshold."""
+        skew = self._make_skew(near_iv=22.0, far_iv=15.0)
         f = _score_iv_skew(skew)
-        assert f.score == 1
-        assert f.signal == "BEARISH"
-        assert "inversion" in f.detail.lower()
+        assert f.score == 5
+        assert f.signal == "NEUTRAL"
 
     def test_empty_skew_returns_neutral(self):
         f = _score_iv_skew([])
@@ -353,7 +355,8 @@ class TestGetConvictionScore:
         assert result.total_score == 100
         assert result.verdict == "MAX_CONVICTION"
         assert result.verdict_color == "emerald"
-        assert result.recommended_position_size == "2X"
+        # Uncalibrated heuristic score must not recommend 2X leverage
+        assert result.recommended_position_size == "NORMAL"
 
     def test_wait_verdict_all_zero(self):
         """All 12 score 0 → 0/120 → 0% → WAIT."""

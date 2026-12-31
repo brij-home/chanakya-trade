@@ -5069,7 +5069,8 @@ def test_telegram_suppression_reason_recording(tmp_path, monkeypatch):
     engine = AutoAlertEngine()
     engine._alerts.clear()
 
-    # Case A: Disabled in preferences
+    # Case A1: Explicitly disabled in preferences
+    monkeypatch.setattr(alert_preferences.telegram, "enabled", False)
     monkeypatch.setattr(
         alert_preferences,
         "is_alert_allowed",
@@ -5098,6 +5099,41 @@ def test_telegram_suppression_reason_recording(tmp_path, monkeypatch):
     assert (
         "Telegram notifications disabled in preferences"
         in low_conf_alert.telegram_suppression_reason
+    )
+
+    # Case A2: Enabled in preferences, held by policy (must NOT falsely say "disabled")
+    monkeypatch.setattr(alert_preferences.telegram, "enabled", True)
+    monkeypatch.setattr(
+        alert_preferences,
+        "explain_alert_allowed",
+        lambda a, channel="telegram": (False, "Confidence 70% below telegram threshold 80%"),
+    )
+    policy_held_alert = AutoAlert(
+        alert_id="aa-suppress-conf-001b",
+        alert_type="GENERAL",
+        stage="IGNITED",
+        symbol="TCS",
+        exchange="NSE",
+        direction="BULLISH",
+        headline="Low Conf Policy",
+        summary="Test",
+        ltp=3500.0,
+        trigger_level=3500.0,
+        target_level=3700.0,
+        stop_loss=3450.0,
+        confidence=70,
+        is_live=True,
+        environment="LIVE",
+    )
+    engine._dispatch(policy_held_alert)
+    assert policy_held_alert.telegram_dispatched is False
+    assert policy_held_alert.telegram_suppression_reason is not None
+    assert "Held by Telegram preference policy" in policy_held_alert.telegram_suppression_reason
+    assert "disabled in preferences" not in policy_held_alert.telegram_suppression_reason
+    monkeypatch.setattr(
+        alert_preferences,
+        "explain_alert_allowed",
+        type(alert_preferences).explain_alert_allowed.__get__(alert_preferences),
     )
 
     # Case B: Telegram enabled, but confidence below bar (70 < 85%)

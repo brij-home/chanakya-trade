@@ -537,6 +537,9 @@ class EngineMilestoneTrackerMixin:
                 }
             manage_shadow_paper_exits(alerts_by_id=_all_alerts_map, quotes_map=quotes_map)
         except Exception as exc_pse_exit:
-            logger.debug(f"[AutoAlertEngine] Shadow paper exit check skipped: {exc_pse_exit}")
+            logger.warning(
+                f"[AutoAlertEngine] Shadow paper exit check failed: {exc_pse_exit}",
+                exc_info=True,
+            )
 
         return updated_alerts

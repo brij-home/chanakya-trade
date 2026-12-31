@@ -162,7 +162,7 @@ def test_cleanse_expired_derivatives():
 
             # Seed an expired contract and a future active contract
             expired_sym = "NSE:NIFTY24O1725000CE"  # 2024
-            active_sym = "NSE:NIFTY26D3126000CE"  # Dec 2026
+            active_sym = "NSE:NIFTY27JAN26000CE"  # Future active contract (Jan 2027)
 
             mgr.add_subscriptions([expired_sym, active_sym], ws_client=mock_ws)
             desired = mgr.get_all_desired_subscriptions()

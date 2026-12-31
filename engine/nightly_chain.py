@@ -161,9 +161,9 @@ def run_nightly_post_market_chain(
 
     # ── Stage 3c: CUSUM Watchdog Execution TCO Ingestion (read-only logs, no env mutation) ──
     try:
-        from engine.cusum_watchdog import cusum_watchdog
+        from engine.cusum_watchdog import get_cusum_watchdog
 
-        tco_ingested = cusum_watchdog.ingest_execution_tco_logs()
+        tco_ingested = get_cusum_watchdog().ingest_execution_tco_logs()
         result["stage3c_cusum_tco_ingested"] = int(tco_ingested)
         logger.info(
             "[NightlyChain] Stage 3c complete — %d TCO logs ingested into CUSUM", tco_ingested

@@ -116,6 +116,13 @@ class GovernanceVerdict:
     mtscm_tier: str = ""
     cb_sample_count: int = 0
     cb_payoff_ratio: Optional[float] = None
+    # 4-output decoupled envelope (non-probabilistic quality rank vs fill-proven calibrated edge)
+    setup_quality_rank: Optional[float] = None
+    edge_status: str = "UNCALIBRATED"  # "CALIBRATED" | "UNQUALIFIED_NO_EDGE" | "UNCALIBRATED"
+    calibrated_prob_lower: Optional[float] = None
+    calibrated_prob_upper: Optional[float] = None
+    expected_net_r: Optional[float] = None
+    eligibility_reasons: tuple[str, ...] = ()
     coaching_notes: tuple[str, ...] = ()
     veto_reasons: tuple[str, ...] = ()
     data_provenance: str = "UNKNOWN"
@@ -317,6 +324,38 @@ def build_envelope_from_alert(raw: dict[str, Any]) -> DecisionEnvelope:
     notes_raw = metrics.get("coaching_notes") or []
     notes_tuple = tuple(str(x) for x in notes_raw) if isinstance(notes_raw, list) else ()
 
+    # Derive honest 4-output GovernanceVerdict fields (never treat uncalibrated score as win prob)
+    ortho_d = (
+        metrics.get("orthogonal_score") if isinstance(metrics.get("orthogonal_score"), dict) else {}
+    )
+    setup_q_rank = _to_float(ortho_d.get("conviction_score"))
+    meta_d = metrics.get("meta_label") if isinstance(metrics.get("meta_label"), dict) else {}
+    raw_edge_st = str(meta_d.get("status") or metrics.get("edge_status") or "UNCALIBRATED").upper()
+    edge_st = (
+        raw_edge_st
+        if raw_edge_st in ("CALIBRATED", "UNQUALIFIED_NO_EDGE", "UNCALIBRATED")
+        else "UNCALIBRATED"
+    )
+    p_lo = _to_float(
+        meta_d.get("conformal_p_lower")
+        if "conformal_p_lower" in meta_d
+        else metrics.get("conformal_p_lower")
+    )
+    p_hi = _to_float(
+        meta_d.get("conformal_p_upper")
+        if "conformal_p_upper" in meta_d
+        else metrics.get("conformal_p_upper")
+    )
+    exp_net_r = _to_float(
+        meta_d.get("expected_net_r")
+        if "expected_net_r" in meta_d
+        else metrics.get("expected_value_r")
+    )
+    if edge_st != "CALIBRATED":
+        # Non-calibrated artifacts never masquerade as fill-proven probabilities in the envelope
+        p_lo = None
+        p_hi = None
+
     return DecisionEnvelope(
         envelope_id=str(raw.get("alert_id") or ""),
         symbol=str(raw.get("symbol") or "").upper(),
@@ -368,6 +407,12 @@ def build_envelope_from_alert(raw: dict[str, Any]) -> DecisionEnvelope:
             mtscm_tier=str(mtscm_d.get("tier") or "").upper(),
             cb_sample_count=int(cb_d.get("sample_count") or 0),
             cb_payoff_ratio=_to_float(cb_d.get("payoff_ratio")),
+            setup_quality_rank=setup_q_rank,
+            edge_status=edge_st,
+            calibrated_prob_lower=p_lo,
+            calibrated_prob_upper=p_hi,
+            expected_net_r=exp_net_r,
+            eligibility_reasons=tuple(veto_reasons),
             coaching_notes=notes_tuple,
             veto_reasons=tuple(veto_reasons),
             data_provenance=str(metrics.get("data_provenance") or "UNKNOWN"),

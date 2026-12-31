@@ -132,6 +132,7 @@ def dispatch_alert(
     alert: Any,
     *,
     datetime_cls: Any = None,
+    telegram_only: bool = False,
 ) -> None:
     """Broadcasts alert across SSE, desktop, Telegram, and terminal channels."""
     import logging
@@ -144,7 +145,7 @@ def dispatch_alert(
     logger = logging.getLogger("engine.auto_alert_engine")
     from config.constants import IST
 
-    if (
+    if not telegram_only and (
         getattr(alert, "telegram_dispatched", False)
         or getattr(alert, "is_invalidated", False)
         or getattr(alert, "target_status", None)
@@ -421,157 +422,163 @@ def dispatch_alert(
 
     # 1. Server-Sent Events (SSE) stream -> pushes to React UI Toast & Alerts View
 
-    try:
-        from web.sse import event_bus
+    if not telegram_only:
+        try:
+            from web.sse import event_bus
 
-        sys_type = "market_alert"
+            sys_type = "market_alert"
 
-        if alert.is_invalidated:
-            sys_type = "invalidation_alert"
+            if alert.is_invalidated:
+                sys_type = "invalidation_alert"
 
-        elif is_runner_exit:
-            sys_type = "runner_exit_achieved"
+            elif is_runner_exit:
+                sys_type = "runner_exit_achieved"
 
-        elif is_time_stop_exit:
-            sys_type = "time_stop_expired"
+            elif is_time_stop_exit:
+                sys_type = "time_stop_expired"
 
-        elif is_t0_5:
-            sys_type = "target_0_5_achieved"
+            elif is_t0_5:
+                sys_type = "target_0_5_achieved"
 
-        elif is_t1:
-            sys_type = "target_1_achieved"
+            elif is_t1:
+                sys_type = "target_1_achieved"
 
-        elif is_t2:
-            sys_type = "target_2_achieved"
+            elif is_t2:
+                sys_type = "target_2_achieved"
 
-        elif is_target:
-            sys_type = "target_achieved"
+            elif is_target:
+                sys_type = "target_achieved"
 
-        from web.domain_events import create_alert_domain_event
+            from web.domain_events import create_alert_domain_event
 
-        evt_type = "ALERT_CREATED"
+            evt_type = "ALERT_CREATED"
 
-        if alert.is_invalidated:
-            evt_type = "ALERT_INVALIDATED"
+            if alert.is_invalidated:
+                evt_type = "ALERT_INVALIDATED"
 
-        elif is_runner_exit:
-            evt_type = "RUNNER_CLOSED"
+            elif is_runner_exit:
+                evt_type = "RUNNER_CLOSED"
 
-        elif is_t1 or is_t2 or is_target or is_t0_5:
-            evt_type = "MILESTONE_ACHIEVED"
+            elif is_t1 or is_t2 or is_target or is_t0_5:
+                evt_type = "MILESTONE_ACHIEVED"
 
-        elif is_trail:
-            evt_type = "TRAILING_STOP_UPDATE"
+            elif is_trail:
+                evt_type = "TRAILING_STOP_UPDATE"
 
-        elif getattr(alert, "is_ignited", False):
-            evt_type = "ALERT_IGNITED"
+            elif getattr(alert, "is_ignited", False):
+                evt_type = "ALERT_IGNITED"
 
-        domain_evt = create_alert_domain_event(alert, event_type=evt_type)
+            domain_evt = create_alert_domain_event(alert, event_type=evt_type)
 
-        event_bus.publish_domain_event(domain_evt)
+            event_bus.publish_domain_event(domain_evt)
 
-        event_bus.publish_sync("alert", alert_dict)
+            event_bus.publish_sync("alert", alert_dict)
 
-        event_bus.publish_sync(
-            "system",
-            {
-                "type": sys_type,
-                "alert": alert_dict,
-                "is_invalidated": alert.is_invalidated,
-                "is_runner_exit": is_runner_exit,
-                "is_target": is_target,
-                "is_trail": is_trail,
-                "environment": alert.environment,
-                "segment": alert_dict["segment"],
-                "ui_allowed": ui_allowed,
-                "sound_allowed": sound_allowed,
-            },
-        )
-
-        if hasattr(alert, "record_audit"):
-            alert.record_audit(
-                "SSE_BROADCAST",
-                f"Broadcast to UI clients via SSE ({alert.stage})",
-                actor="DISPATCH_GATE",
-                details={"sys_type": sys_type, "ui_allowed": ui_allowed},
+            event_bus.publish_sync(
+                "system",
+                {
+                    "type": sys_type,
+                    "alert": alert_dict,
+                    "is_invalidated": alert.is_invalidated,
+                    "is_runner_exit": is_runner_exit,
+                    "is_target": is_target,
+                    "is_trail": is_trail,
+                    "environment": alert.environment,
+                    "segment": alert_dict["segment"],
+                    "ui_allowed": ui_allowed,
+                    "sound_allowed": sound_allowed,
+                },
             )
 
-    except Exception as e:
-        logger.debug(f"[AutoAlertEngine] SSE publish error: {e}")
+            if hasattr(alert, "record_audit"):
+                alert.record_audit(
+                    "SSE_BROADCAST",
+                    f"Broadcast to UI clients via SSE ({alert.stage})",
+                    actor="DISPATCH_GATE",
+                    details={"sys_type": sys_type, "ui_allowed": ui_allowed},
+                )
+
+        except Exception as e:
+            logger.debug(f"[AutoAlertEngine] SSE publish error: {e}")
 
     # 2. Desktop notification
 
-    try:
-        if desktop_allowed:
-            from engine.alerts import _desktop_notify
+    if not telegram_only:
+        try:
+            if desktop_allowed:
+                from engine.alerts import _desktop_notify
 
-            ts_short = now_ts_str.split(" ")[-2] if " " in now_ts_str else now_ts_str
+                ts_short = now_ts_str.split(" ")[-2] if " " in now_ts_str else now_ts_str
 
-            item_label = alert.contract_symbol or alert.symbol
+                item_label = alert.contract_symbol or alert.symbol
 
-            if alert.is_invalidated:
-                desktop_title = f"⚠️ {env_tag} [{ts_short}] VIEW INVALIDATED: {item_label}"
+                if alert.is_invalidated:
+                    desktop_title = f"⚠️ {env_tag} [{ts_short}] VIEW INVALIDATED: {item_label}"
 
-                desktop_msg = alert.invalidation_reason or alert.summary
+                    desktop_msg = alert.invalidation_reason or alert.summary
 
-            elif is_runner_exit:
-                desktop_title = (
-                    f"🏁 {env_tag} [{ts_short}] RUNNER EXIT (PROFIT SECURED): {item_label}"
+                elif is_runner_exit:
+                    desktop_title = (
+                        f"🏁 {env_tag} [{ts_short}] RUNNER EXIT (PROFIT SECURED): {item_label}"
+                    )
+
+                    desktop_msg = (
+                        alert.archive_reason
+                        or alert.summary
+                        or "Trailing stop triggered, profit secured."
+                    )
+
+                elif is_time_stop_exit:
+                    desktop_title = (
+                        f"⏱️ {env_tag} [{ts_short}] SETUP EXPIRED (TIME-STOP): {item_label}"
+                    )
+
+                    desktop_msg = (
+                        alert.archive_reason
+                        or alert.invalidation_reason
+                        or alert.summary
+                        or "Setup did not trigger within momentum window."
+                    )
+
+                elif is_t0_5:
+                    desktop_title = (
+                        f"🎯 {env_tag} [{ts_short}] TARGET 0.5 (SCALE 1) HIT: {item_label}"
+                    )
+
+                    desktop_msg = f"{alert.trailing_decision or 'SCALE 35% & TRAIL TO COST'}: {alert.trailing_rationale or alert.summary}"
+
+                elif is_t1:
+                    desktop_title = f"🎯 {env_tag} [{ts_short}] TARGET 1 HIT: {item_label}"
+
+                    desktop_msg = f"{alert.trailing_decision or 'BOOK 50% & TRAIL TO BREAKEVEN'}: {alert.trailing_rationale or alert.summary}"
+
+                elif is_t2:
+                    desktop_title = f"🚀 {env_tag} [{ts_short}] TARGET 2 HIT: {item_label}"
+
+                    desktop_msg = f"{alert.trailing_decision or 'SCALE FURTHER / TRAIL RUNNER'}: {alert.trailing_rationale or alert.summary}"
+
+                elif is_target:
+                    desktop_title = f"🏁 {env_tag} [{ts_short}] FINAL TARGET HIT: {item_label}"
+
+                    desktop_msg = f"{alert.trailing_decision or 'TARGET ACHIEVED'}: {alert.trailing_rationale or alert.summary}"
+
+                elif is_trail:
+                    desktop_title = f"📈 {env_tag} [{ts_short}] TRAIL STOP: {item_label} → ₹{alert.trailing_stop or 0:,.2f}"
+
+                    desktop_msg = alert.trailing_rationale or alert.summary
+
+                else:
+                    desktop_title = f"{env_tag} [{ts_short}] {alert.headline}"
+
+                    desktop_msg = alert.summary
+
+                _desktop_notify(
+                    title=desktop_title,
+                    message=desktop_msg,
                 )
 
-                desktop_msg = (
-                    alert.archive_reason
-                    or alert.summary
-                    or "Trailing stop triggered, profit secured."
-                )
-
-            elif is_time_stop_exit:
-                desktop_title = f"⏱️ {env_tag} [{ts_short}] SETUP EXPIRED (TIME-STOP): {item_label}"
-
-                desktop_msg = (
-                    alert.archive_reason
-                    or alert.invalidation_reason
-                    or alert.summary
-                    or "Setup did not trigger within momentum window."
-                )
-
-            elif is_t0_5:
-                desktop_title = f"🎯 {env_tag} [{ts_short}] TARGET 0.5 (SCALE 1) HIT: {item_label}"
-
-                desktop_msg = f"{alert.trailing_decision or 'SCALE 35% & TRAIL TO COST'}: {alert.trailing_rationale or alert.summary}"
-
-            elif is_t1:
-                desktop_title = f"🎯 {env_tag} [{ts_short}] TARGET 1 HIT: {item_label}"
-
-                desktop_msg = f"{alert.trailing_decision or 'BOOK 50% & TRAIL TO BREAKEVEN'}: {alert.trailing_rationale or alert.summary}"
-
-            elif is_t2:
-                desktop_title = f"🚀 {env_tag} [{ts_short}] TARGET 2 HIT: {item_label}"
-
-                desktop_msg = f"{alert.trailing_decision or 'SCALE FURTHER / TRAIL RUNNER'}: {alert.trailing_rationale or alert.summary}"
-
-            elif is_target:
-                desktop_title = f"🏁 {env_tag} [{ts_short}] FINAL TARGET HIT: {item_label}"
-
-                desktop_msg = f"{alert.trailing_decision or 'TARGET ACHIEVED'}: {alert.trailing_rationale or alert.summary}"
-
-            elif is_trail:
-                desktop_title = f"📈 {env_tag} [{ts_short}] TRAIL STOP: {item_label} → ₹{alert.trailing_stop or 0:,.2f}"
-
-                desktop_msg = alert.trailing_rationale or alert.summary
-
-            else:
-                desktop_title = f"{env_tag} [{ts_short}] {alert.headline}"
-
-                desktop_msg = alert.summary
-
-            _desktop_notify(
-                title=desktop_title,
-                message=desktop_msg,
-            )
-
-    except Exception as e_suppressed:
-        logger.debug(f"[AutoAlertEngine] Non-fatal exception suppressed: {e_suppressed}")
+        except Exception as e_suppressed:
+            logger.debug(f"[AutoAlertEngine] Non-fatal exception suppressed: {e_suppressed}")
 
     # 3. Telegram push with multi-layer deduplication & decisive institutional formatting
 
@@ -746,11 +753,22 @@ def dispatch_alert(
         # Check Alert Preferences routing gate
 
         if not telegram_allowed:
-            _suppress_tg(
-                f"Telegram notifications disabled in preferences ({tg_pref_reason})"
-                if tg_pref_reason
-                else "Telegram notifications disabled in preferences"
+            _tg_enabled = bool(
+                getattr(getattr(alert_preferences, "telegram", None), "enabled", True)
             )
+            if not _tg_enabled:
+                _pref_msg = (
+                    f"Telegram notifications disabled in preferences ({tg_pref_reason})"
+                    if tg_pref_reason
+                    else "Telegram notifications disabled in preferences"
+                )
+            else:
+                _pref_msg = (
+                    f"Held by Telegram preference policy: {tg_pref_reason}"
+                    if tg_pref_reason
+                    else "Held by Telegram preference policy"
+                )
+            _suppress_tg(_pref_msg)
 
             return
 
@@ -776,9 +794,17 @@ def dispatch_alert(
             ) not in ("HELD", "HELD_RADAR", "SUPPRESSED")
 
             if not has_sent_setup:
-                _suppress_tg(
-                    f"Lifecycle milestone ({alert.stage} / is_invalidated={alert.is_invalidated}) held: Original signal was not broadcast to Telegram"
-                )
+                if is_disqualified:
+                    _dq_reason = (
+                        getattr(alert, "archive_reason", None)
+                        or getattr(alert, "invalidation_reason", None)
+                        or f"Setup disqualified ({alert.target_status or alert.stage})"
+                    )
+                    _suppress_tg(f"Setup disqualified before Telegram dispatch: {_dq_reason}")
+                else:
+                    _suppress_tg(
+                        f"Lifecycle milestone ({alert.stage} / is_invalidated={alert.is_invalidated}) held: Original signal was not broadcast to Telegram"
+                    )
 
                 return
 
@@ -945,9 +971,23 @@ def dispatch_alert(
                 )
 
                 if not has_sent_setup_locked:
-                    _suppress_tg(
-                        f"Lifecycle milestone ({cur_stage} / is_invalidated={alert.is_invalidated}) held: Original signal was not broadcast to Telegram"
-                    )
+                    if is_disqualified or cur_target_status in (
+                        "SETUP_DISQUALIFIED",
+                        "DISQUALIFIED",
+                        "CANCELLED",
+                    ):
+                        _dq_reason_lk = (
+                            getattr(alert, "archive_reason", None)
+                            or getattr(alert, "invalidation_reason", None)
+                            or f"Setup disqualified ({cur_target_status or cur_stage})"
+                        )
+                        _suppress_tg(
+                            f"Setup disqualified before Telegram dispatch: {_dq_reason_lk}"
+                        )
+                    else:
+                        _suppress_tg(
+                            f"Lifecycle milestone ({cur_stage} / is_invalidated={alert.is_invalidated}) held: Original signal was not broadcast to Telegram"
+                        )
 
                     return
 

@@ -851,17 +851,19 @@ def calculate_position_size(
             logger.debug(f"[engine.position_sizer] Non-fatal exception suppressed: {e_suppressed}")
 
     if vix is not None and vix > 0:
-        if vix >= 25.0:
+        from config.quant_policy import VIX_COMPRESSED_MAX, VIX_ELEVATED_MAX, VIX_NORMAL_MAX
+
+        if vix > VIX_ELEVATED_MAX:
             effective_risk_pct = round(
                 max_risk_pct * 0.50, 2
             )  # Cut risk in half during extreme turbulence
             vix_note = f" [VIX={vix:.1f} EXTREME: Risk scaled down 50% to {effective_risk_pct}%]"
-        elif vix >= 18.0:
+        elif vix > VIX_NORMAL_MAX:
             effective_risk_pct = round(
                 max_risk_pct * 0.70, 2
             )  # Scale down 30% during elevated volatility
             vix_note = f" [VIX={vix:.1f} ELEVATED: Risk scaled down 30% to {effective_risk_pct}%]"
-        elif vix < 12.0:
+        elif vix < VIX_COMPRESSED_MAX:
             effective_risk_pct = round(
                 max_risk_pct * 0.75, 2
             )  # Scale down 25% during low-volatility compression (diminished follow-through)
@@ -918,19 +920,21 @@ def calculate_position_size(
         p = max(0.0, min(1.0, float(win_rate)))
         full_kelly = (p * b - (1.0 - p)) / b
         if full_kelly <= 0 or risk_budget <= 0:
-            half_kelly_frac = 0.0
-            allocated = 0.0
             raw_shares = 0
             notes = f"Sized via Half-Kelly: Non-positive edge ({full_kelly:.3f}) — zero capital allocated.{vix_note}"
         else:
-            cap_fraction = (max_capital_pct / 100.0) if max_capital_pct else 0.20
-            half_kelly_frac = min(cap_fraction, full_kelly * 0.5)
-            allocated = capital * half_kelly_frac
-            raw_shares = int(allocated / entry_price)
+            # Stop-adjusted Half-Kelly: size through stop_distance inside risk_budget (never binary 100%-loss stake)
+            half_kelly_risk_frac = min(effective_risk_pct / 100.0, full_kelly * 0.5)
+            kelly_risk_budget = min(risk_budget, capital * half_kelly_risk_frac)
+            raw_shares = (
+                int(kelly_risk_budget / stop_distance)
+                if (stop_distance > 0 and kelly_risk_budget > 0)
+                else 0
+            )
             qual_note = (
                 "" if has_reconciled else " [UNVERIFIED_KELLY_PAYOFF: not reconciled account fills]"
             )
-            notes = f"Sized via Half-Kelly ({half_kelly_frac * 100:.1f}% capital allocation for {p * 100:.0f}% win-rate).{vix_note}{qual_note}"
+            notes = f"Sized via Stop-Adjusted Half-Kelly ({half_kelly_risk_frac * 100:.2f}% risk budget for {p * 100:.0f}% win-rate, b={b:.2f}).{vix_note}{qual_note}"
 
     else:  # fixed_fractional
         raw_shares = int(risk_budget / stop_distance) if risk_budget > 0 else 0
@@ -1185,10 +1189,12 @@ def calculate_volatility_risk_parity_size(
     if alert_type and result.lot_size > 1 and result.lots >= 1:
         mult = get_detector_lot_multiplier(alert_type)
         if mult != 1.0:
-            adj_lots = max(0, int(round(result.lots * mult)))
+            # Always floor whole lots (never round() UP above target_risk_pct) and preserve result fields
+            adj_lots = max(0, int(math.floor(result.lots * mult)))
             adj_shares = adj_lots * result.lot_size
             adj_capital = adj_shares * result.entry_price
             adj_risk = adj_shares * abs(result.entry_price - result.stop_loss)
+            adj_status = "ZERO_LOT_RISK_BUDGET" if adj_lots == 0 else result.status
             result = PositionSizeResult(
                 symbol=result.symbol,
                 shares=adj_shares,
@@ -1203,6 +1209,11 @@ def calculate_volatility_risk_parity_size(
                 target_price=result.target_price,
                 r_multiple=result.r_multiple,
                 sizing_model="atr_volatility",
+                status=adj_status,
+                capital_basis=result.capital_basis,
+                reason=result.reason,
+                recommended_structure=result.recommended_structure,
+                market_impact=result.market_impact,
                 notes=(
                     f"{result.notes} [Detector '{alert_type}' {mult:.2f}x sizing applied: "
                     f"{adj_lots} lots; no minimum lot is forced.]"
@@ -1463,23 +1474,38 @@ def calculate_position_size_for_alert(
             )
         return base
 
-    # 4. Apply combined multiplier to lots (always round down to whole contracts)
+    # 4. Apply combined multiplier to lots (floor whole contracts) & re-clamp to hard risk/capital caps
     raw_lots = base.lots * combined_multiplier
-    adjusted_lots = max(0, int(raw_lots))  # Zero lots when the risk budget cannot fund one lot
+    adjusted_lots = max(0, int(math.floor(raw_lots)))
 
-    # Non-offsettable physical-expiry cap over cumulative committed + candidate lots (H + P + candidate <= floor(N_base / 2))
+    # Non-offsettable physical-expiry cap (50% reduction applied multiplicatively AND cumulative cap)
     if apply_physical_cap:
         total_cap_lots = max(0, int(base.lots * 0.50))
         remaining_cap_lots = max(0, total_cap_lots - max(0, int(committed_exposure_lots or 0)))
-        adjusted_lots = min(adjusted_lots, remaining_cap_lots)
+        adjusted_lots = min(int(math.floor(adjusted_lots * 0.50)), remaining_cap_lots)
         combined_multiplier = round(combined_multiplier * 0.50, 2)
         physical_discount_applied = True
 
+    # Re-clamp stacked multipliers strictly inside hard max_risk_pct and max_capital_pct ceilings
+    stop_dist_cap = abs(base.entry_price - base.stop_loss)
+    if base.lot_size > 0 and capital > 0:
+        if max_risk_pct and max_risk_pct > 0 and stop_dist_cap > 0:
+            max_lots_risk = int(
+                math.floor((capital * (max_risk_pct / 100.0)) / (base.lot_size * stop_dist_cap))
+            )
+            adjusted_lots = min(adjusted_lots, max_lots_risk)
+        if max_capital_pct and max_capital_pct > 0 and base.entry_price > 0:
+            max_lots_cap = int(
+                math.floor(
+                    (capital * (max_capital_pct / 100.0)) / (base.lot_size * base.entry_price)
+                )
+            )
+            adjusted_lots = min(adjusted_lots, max_lots_cap)
+
     # Bound by exact rupee risk cap if specified
     if max_risk_rupees is not None and max_risk_rupees > 0:
-        stop_dist = abs(base.entry_price - base.stop_loss)
-        if base.lot_size > 0 and stop_dist > 0:
-            max_allowed_lots = int(max_risk_rupees / (base.lot_size * stop_dist))
+        if base.lot_size > 0 and stop_dist_cap > 0:
+            max_allowed_lots = int(max_risk_rupees / (base.lot_size * stop_dist_cap))
             adjusted_lots = min(adjusted_lots, max_allowed_lots)
 
     # 5. Recompute derived fields from adjusted lots
@@ -1641,7 +1667,7 @@ def generate_execution_ticket(
 
     if bid is not None and ask is not None and bid > 0 and ask > 0:
         midpoint_price = round((bid + ask) / 2.0, 2)
-        spread_pct = round(((ask - bid) / ask) * 100.0, 2)
+        spread_pct = round(((ask - bid) / midpoint_price) * 100.0, 2) if midpoint_price > 0 else 0.0
         if spread_pct > 1.8 or is_opt:
             final_order_type = "LIMIT"
             final_limit_price = midpoint_price
@@ -1939,10 +1965,9 @@ def calculate_episodic_kelly_position_size(
     )
 
     if is_fno:
+        # Always floor whole lots — never round() UP above Kelly budget or defeat the 0-lot floor
         raw_adj_lots = base.lots * quarter_kelly
-        adj_lots = (
-            max(0, int(raw_adj_lots)) if quarter_kelly >= 0.50 else max(0, round(raw_adj_lots))
-        )
+        adj_lots = max(0, int(math.floor(raw_adj_lots)))
         adj_shares = adj_lots * base.lot_size
     else:
         adj_shares = max(0, int(base.shares * quarter_kelly))

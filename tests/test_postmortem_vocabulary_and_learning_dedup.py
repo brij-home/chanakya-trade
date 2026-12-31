@@ -221,7 +221,12 @@ def test_conduct_invalidation_canonical_archetype():
     mock_alert.trigger_level = 150.0
     mock_alert.ltp = 146.5
     mock_alert.option_type = None
+    mock_alert.option_premium = None
+    mock_alert.initial_entry_premium = None
     mock_alert.contract_symbol = None
+    mock_alert.actionable_plan = None
+    mock_alert.segment = "CASH_EQUITY"
+    mock_alert.initial_stop_loss = 0.0
     mock_alert.metrics = {}
 
     pm = engine.conduct_invalidation_post_mortem(

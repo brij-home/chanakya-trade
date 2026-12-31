@@ -515,6 +515,7 @@ def build_evidence_packet(
                 clean_sym,
                 direction_hint,
                 vix_regime=vix_reg,
+                verified_only=False,
             )
             if res_ep.sample_size > 0:
                 ep_n = res_ep.sample_size

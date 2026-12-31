@@ -54,7 +54,14 @@ def calibrate_alert_confidence(
     as_of: Optional[datetime] = None,
 ) -> CalibratedConfidenceReport:
     """Evaluate honest, cost-aware calibrated confidence for an AutoAlert candidate or dict."""
-    raw_val = _alert_field(alert, "confidence", None)
+    details = _alert_field(alert, "details", None)
+    details = details if isinstance(details, dict) else {}
+    # Read pre-breaker _raw_base_confidence when present so PROBATION is NEVER double/triple-discounted!
+    raw_val = (
+        details.get("_raw_base_confidence")
+        if details.get("_raw_base_confidence") is not None
+        else _alert_field(alert, "confidence", None)
+    )
     raw_conf = int(raw_val) if raw_val is not None else 0
     raw_conf = max(0, min(100, raw_conf))
     notes: list[str] = []
@@ -88,9 +95,13 @@ def calibrate_alert_confidence(
                 notes.append(f"Detector HALTED (E={expectancy:.2f}R, n={sample_count})")
             elif cal_status == "PROBATION":
                 max_cap = 74
-                empirical_adj = -15
-                notes.append(f"Detector PROBATION (E={expectancy:.2f}R, n={sample_count})")
+                cb_mult = float(getattr(dm, "confidence_multiplier", 0.75))
+                empirical_adj = int(round(raw_conf * min(1.0, max(0.0, cb_mult)))) - raw_conf
+                notes.append(
+                    f"Detector PROBATION ({cb_mult:.2f}x, E={expectancy:.2f}R, n={sample_count})"
+                )
             elif cal_status == "HEALTHY" and expectancy >= 0.25 and sample_count >= 10:
+                # Single empirical alpha bonus (no stacking on top of CB 1.05x)
                 empirical_adj = min(5, int(round(expectancy * 4.0)))
                 notes.append(f"Calibrated HEALTHY (E=+{expectancy:.2f}R, n={sample_count})")
             else:
@@ -174,10 +185,12 @@ def calibrate_alert_confidence(
                 or 0.0
             )
             if bas_pct > 25.0 and entry >= 50.0:
+                # Fail-closed on suspiciously wide bid-ask spread (do NOT silently zero friction!)
+                high_friction_risk = True
+                max_cap = min(max_cap, 65)
                 notes.append(
-                    f"Ignored outlier bid-ask spread glitch ({bas_pct:.1f}% at entry ₹{entry:.1f})"
+                    f"Abnormal/extreme bid-ask spread ({bas_pct:.1f}% at entry ₹{entry:.1f}) — capped fail-closed"
                 )
-                bas_pct = 0.0
             spread_per_unit = entry * (bas_pct / 100.0) if bas_pct > 0 else 0.0
             total_friction = stat_per_unit + spread_per_unit
             cost_friction_pct = round((total_friction / reward_per_unit) * 100.0, 2)
@@ -225,7 +238,6 @@ def evaluate_telegram_confidence_calibration(
     and AutoAlertEngine._dispatch(). Prevents uncalibrated single-pillar or high-friction
     setups from bypassing Telegram min_confidence thresholds on arbitrary raw scores.
     """
-    raw_conf = int(_alert_field(alert, "confidence", 0) or 0)
     pillars: Optional[list[str]] = None
     three_ok = True
     metrics = _alert_field(alert, "metrics", None)
@@ -271,8 +283,6 @@ def evaluate_telegram_confidence_calibration(
             report,
             f"Detector in PROBATION: calibrated confidence {report.calibrated_confidence}% below bar {min_conf}%",
         )
-    if raw_conf < min_conf:
-        return False, report, f"Confidence {raw_conf}% below threshold {min_conf}%"
 
     # Prevent uncalibrated single-pillar (< 2) alerts with indicator telemetry from clearing high-confidence Telegram bars on raw score alone
     if (

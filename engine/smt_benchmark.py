@@ -360,23 +360,23 @@ def run_smt_benchmark(
     years = days_total / 365.25 if days_total > 0 else 1.0
     bh_cagr = ((last_c / first_c) ** (1 / years) - 1) * 100 if (years > 0 and first_c > 0) else 0.0
 
+    from config.constants import RISK_FREE_RATE
+
     bh_daily_ret = primary_df["close"].pct_change().dropna()
-    bh_sharpe = (
-        (bh_daily_ret.mean() / bh_daily_ret.std()) * math.sqrt(252)
-        if (len(bh_daily_ret) > 1 and bh_daily_ret.std() > 0)
+    bh_excess = bh_daily_ret - (RISK_FREE_RATE / 252.0)
+    bh_std = float(bh_daily_ret.std(ddof=1)) if len(bh_daily_ret) > 1 else 0.0
+    bh_sharpe = (float(bh_excess.mean()) / bh_std) * math.sqrt(252) if bh_std > 1e-9 else 0.0
+    bh_dd_dev = (
+        float(math.sqrt(float((bh_excess.clip(upper=0.0) ** 2).mean())))
+        if len(bh_excess) > 1
         else 0.0
     )
-    bh_downside = bh_daily_ret[bh_daily_ret < 0]
-    bh_sortino = (
-        (bh_daily_ret.mean() / bh_downside.std()) * math.sqrt(252)
-        if (len(bh_downside) > 1 and bh_downside.std() > 0)
-        else 0.0
-    )
+    bh_sortino = (float(bh_excess.mean()) / bh_dd_dev) * math.sqrt(252) if bh_dd_dev > 1e-9 else 0.0
     bh_equity = (primary_df["close"] / first_c) * capital
     bh_peak = bh_equity.expanding().max()
     bh_dd_series = (bh_equity - bh_peak) / bh_peak * 100
     bh_max_dd = float(bh_dd_series.min())
-    bh_calmar = abs(bh_cagr / bh_max_dd) if abs(bh_max_dd) > 0.01 else 0.0
+    bh_calmar = (bh_cagr / abs(bh_max_dd)) if abs(bh_max_dd) > 0.01 else 0.0
     bh_pos_period = float((bh_daily_ret > 0).mean() * 100.0) if not bh_daily_ret.empty else 0.0
 
     # Buy & Hold statutory delivery charges (1 buy at start, 1 sell at end)

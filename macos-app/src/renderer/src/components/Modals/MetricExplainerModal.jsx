@@ -1,4 +1,5 @@
 import { useChatStore } from '../../store/chatStore'
+import { useInspectorStore } from '../../store/inspectorStore'
 import { useOverlayRegistration } from '../../hooks/useOverlayRegistration'
 
 export default function MetricExplainerModal() {

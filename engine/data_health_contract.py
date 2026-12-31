@@ -163,14 +163,29 @@ def _check_tick_warehouse(today_yyyymmdd: str) -> dict[str, Any]:
             if oc.exists():
                 closed_oc_parts += sum(1 for _ in oc.rglob("part-*.parquet"))
             closed_locks += sum(1 for _ in d.rglob("compact.lock"))
-    tmp_files = sum(1 for _ in tw_dir.rglob("*.tmp"))
-    ok = closed_uncomp == 0 and closed_oc_parts == 0 and tmp_files == 0 and closed_locks == 0
+    import time as _time
+
+    now_ts = _time.time()
+    active_tmp_files = 0
+    stale_tmp_files = 0
+    for tmp_path in tw_dir.rglob("*.tmp"):
+        try:
+            age_s = now_ts - tmp_path.stat().st_mtime
+        except OSError:
+            continue
+        if age_s >= 60.0:
+            stale_tmp_files += 1
+        else:
+            active_tmp_files += 1
+    ok = closed_uncomp == 0 and closed_oc_parts == 0 and stale_tmp_files == 0 and closed_locks == 0
     return {
         "status": "OK" if ok else "WARN",
         "closed_uncomp_parts": closed_uncomp,
         "closed_oc_parts": closed_oc_parts,
         "closed_compact_locks": closed_locks,
-        "tmp_files": tmp_files,
+        "tmp_files": stale_tmp_files,
+        "stale_tmp_files": stale_tmp_files,
+        "active_tmp_files": active_tmp_files,
     }
 
 

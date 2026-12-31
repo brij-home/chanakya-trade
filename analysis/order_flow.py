@@ -469,10 +469,12 @@ def analyze_order_flow(
                 c = float(row.get("close", 0.0))
                 v = float(row.get("volume", 0.0) or 0.0)
 
-                bar_range = max(0.01, h - l)
-                # Intraday bar close location relative to range (-1.0 at low, +1.0 at high)
-                pos = (c - l) / bar_range
-                delta_est = v * (2.0 * pos - 1.0)
+                # Flat/doji bar (h == l): neutral 0 delta instead of attributing 100% volume to SELL
+                if (h - l) <= 1e-6:
+                    delta_est = 0.0
+                else:
+                    pos = (c - l) / (h - l)
+                    delta_est = v * (2.0 * pos - 1.0)
                 deltas.append(delta_est)
 
         cum_deltas = np.cumsum(deltas)

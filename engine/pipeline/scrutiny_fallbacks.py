@@ -363,7 +363,8 @@ def generate_quantitative_fallback(
                 auditor_model="QUANT_FALLBACK",
             )
         elif is_hedged_spread and reg_dict.get("veto_breakout_chase") and _adr_exh_pct < 110.0:
-            score = max(score, 82)
+            # Defined-risk spread survives ADR chase veto without an artificial 82 floor
+            score += 0
         elif is_fade and reg_dict.get("favor_mean_reversion"):
             score += 6
         elif is_breakout and reg_dict.get("regime") == "TREND_EXPANSION":

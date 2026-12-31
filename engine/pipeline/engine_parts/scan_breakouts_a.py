@@ -46,9 +46,11 @@ class EngineScanBreakoutsAMixin:
             except Exception as e_suppressed:
                 logger.debug(f"[AutoAlertEngine] Non-fatal exception suppressed: {e_suppressed}")
 
-        # Low VIX Regime Filter (VIX < 12.5):
+        # Low VIX Regime Filter (canonical VIX_COMPRESSED_MAX):
         # Never fabricate a synthetic 14.0 baseline when live VIX is missing.
-        is_low_vix = bool(vix_val is not None and vix_val < 12.5)
+        from config.quant_policy import VIX_COMPRESSED_MAX
+
+        is_low_vix = bool(vix_val is not None and vix_val < VIX_COMPRESSED_MAX)
 
         session = aae_facade().get_current_ist_session()
 

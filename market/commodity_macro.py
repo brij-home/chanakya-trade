@@ -100,14 +100,14 @@ def get_commodity_macro_snapshot(force_refresh: bool = False) -> CommodityMacroS
 
         def _fetch_yf_pair(ticker: str, chg_is_bps: bool = False) -> tuple[float, float, bool]:
             try:
+                from market.yfinance_provider import extract_fast_info_prev_close
+
                 t_obj = yf.Ticker(ticker)
                 info_obj = t_obj.fast_info
                 px = float(info_obj.get("lastPrice", 0) or info_obj.get("last_price", 0) or 0.0)
                 if px <= 0.0:
                     return 0.0, 0.0, False
-                prev_px = float(
-                    info_obj.get("previousClose", 0) or info_obj.get("previous_close", 0) or 0.0
-                )
+                prev_px = extract_fast_info_prev_close(info_obj)
                 chg_v = 0.0
                 if prev_px > 0.0:
                     chg_v = (

@@ -51,7 +51,7 @@ class OptionsBacktester:
         lot_size: Optional[int] = None,
         strike_step: Optional[float] = None,
         use_real_fno: bool = True,
-        conservative_fills: bool = False,
+        conservative_fills: bool = True,
         slippage_bps: float = 25.0,
         clock: Optional[Any] = None,
     ) -> None:
@@ -204,12 +204,13 @@ class OptionsBacktester:
             rv = (returns.rolling(30).std() * math.sqrt(252)).dropna()
             self._vix_data = pd.DataFrame({"close": rv * 100}, index=rv.index)
 
-    def _get_iv(self, dt) -> float:
-        """Get IV (from VIX) for a given date. Returns decimal (e.g., 0.20)."""
+    def _get_iv(self, dt) -> Optional[float]:
+        """Get IV (from VIX/RV series) for a given date as decimal; None when unavailable (never fabricate 0.20)."""
         if self._vix_data is not None and dt in self._vix_data.index:
-            return float(self._vix_data.loc[dt, "close"]) / 100.0
-        # Fallback: use 20% default
-        return 0.20
+            val = float(self._vix_data.loc[dt, "close"])
+            if math.isfinite(val) and val > 0:
+                return val / 100.0
+        return None
 
     def run(self, strategy: OptionsStrategy) -> OptionsBacktestResult:
         """Execute the options backtest."""
@@ -241,6 +242,9 @@ class OptionsBacktester:
             dt_date = dt.date() if hasattr(dt, "date") else dt
             spot = float(spot_df.iloc[i]["close"])
             iv = self._get_iv(dt)
+            if iv is None:
+                equity.append(capital)
+                continue
             vix = iv * 100  # convert back to VIX scale for strategy
 
             # Find nearest expiry
@@ -262,6 +266,19 @@ class OptionsBacktester:
                     active_legs = []
                     entry_premium_total = 0.0
                     atm_strike = _round_strike(spot, self.strike_step)
+
+                    # Resolve effective-dated contract lot size (e.g. SENSEX 20 Dec 2026 -> 25 Jan 2027+)
+                    eff_lot = self.lot_size
+                    try:
+                        from market.instruments import get_fno_lot_size
+
+                        master_lot = get_fno_lot_size(self.underlying, expiry_date=nearest_exp)
+                        if master_lot and master_lot > 0:
+                            eff_lot = int(master_lot)
+                    except Exception as exc_lot:
+                        logger.debug(
+                            "[OptionsBacktester] Effective lot lookup fallback: %s", exc_lot
+                        )
 
                     for spec in legs_spec:
                         strike = atm_strike + spec["strike_offset"]
@@ -289,13 +306,14 @@ class OptionsBacktester:
                             eff_prem = round(premium * slip_mult, 2)
 
                         sign = 1 if spec["transaction"] == "BUY" else -1
-                        entry_premium_total += sign * eff_prem * self.lot_size
+                        entry_premium_total += sign * eff_prem * eff_lot
 
                         active_legs.append(
                             {
                                 **spec,
                                 "strike": strike,
                                 "entry_premium": eff_prem,
+                                "lot_size": eff_lot,
                                 "provenance": prov,
                                 "symbol": leg_sym,
                             }
@@ -320,7 +338,7 @@ class OptionsBacktester:
                     )
                     sign = 1 if leg["transaction"] == "BUY" else -1
                     pnl_per_unit = sign * (current_prem - leg["entry_premium"])
-                    unrealised += pnl_per_unit * self.lot_size
+                    unrealised += pnl_per_unit * int(leg.get("lot_size") or self.lot_size)
 
                 # unrealised_pnl as % of premium deployed
                 premium_deployed = abs(entry_premium_total) if entry_premium_total != 0 else 1
@@ -368,12 +386,16 @@ class OptionsBacktester:
                         sign = 1 if leg["transaction"] == "BUY" else -1
                         from engine.charges import calculate_transaction_charges
 
-                        qty = self.lot_size
+                        qty = int(leg.get("lot_size") or self.lot_size)
+                        exch = "BSE" if self.underlying in ("SENSEX", "BANKEX") else "NSE"
+                        entry_td = date.fromisoformat(entry_date) if entry_date else dt_date
                         entry_chg = calculate_transaction_charges(
                             price=max(0.05, float(leg["entry_premium"])),
                             quantity=qty,
                             segment="FNO_OPTIONS",
                             side=leg["transaction"],
+                            trade_date=entry_td,
+                            exchange=exch,
                         )
                         exit_side = "SELL" if leg["transaction"] == "BUY" else "BUY"
                         exit_chg = calculate_transaction_charges(
@@ -381,6 +403,8 @@ class OptionsBacktester:
                             quantity=qty,
                             segment="FNO_OPTIONS",
                             side=exit_side,
+                            trade_date=dt_date,
+                            exchange=exch,
                         )
                         leg_charges = round(
                             float(entry_chg.total_charges + exit_chg.total_charges), 2
@@ -396,7 +420,7 @@ class OptionsBacktester:
                                 strike=leg["strike"],
                                 entry_premium=round(leg["entry_premium"], 2),
                                 exit_premium=round(eff_exit_prem, 2),
-                                lot_size=self.lot_size,
+                                lot_size=qty,
                                 lots=1,
                                 pnl=round(leg_pnl, 2),
                                 charges=leg_charges,

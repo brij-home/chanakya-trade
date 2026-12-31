@@ -49,6 +49,7 @@ class DSRResult:
     passes_p05: bool
     dsr_ls_probability: float | None = None  # DSR-LS (Location-Scale, LdP & Porcu 2026)
     min_trl: int | None = None  # Minimum Track Record Length to clear DSR-L >= 0.95
+    z_stat: float | None = None  # Underlying PSR/DSR-L z-statistic (sr_obs - sr_star) / SE
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -232,6 +233,7 @@ def compute_deflated_sharpe_ratio(
         passes_p05=bool(dsr_prob >= 0.95),
         dsr_ls_probability=round(dsr_ls_prob, 6),
         min_trl=min_trl,
+        z_stat=round(z_stat, 4),
     )
 
 
@@ -283,19 +285,235 @@ def fit_monotone_calibrator(
     )
 
 
+def compute_venn_abers_bounds(
+    cal_probs: Sequence[float],
+    cal_labels: Sequence[int | float],
+    query_probs: Sequence[float],
+) -> list[tuple[float, float]]:
+    """Inductive Venn-Abers Predictor returning finite-sample calibrated bounds [p0, p1].
+
+    Fits two isotonic regressions per query point (assuming label 0 and label 1)
+    so width ``p1 - p0`` honestly measures epistemic calibration uncertainty.
+    """
+    from sklearn.isotonic import IsotonicRegression
+
+    p_c = np.clip(np.asarray(cal_probs, dtype=np.float64), 1e-4, 1.0 - 1e-4)
+    y_c = np.asarray(cal_labels, dtype=np.float64)
+    n = min(len(p_c), len(y_c))
+    q_arr = np.clip(np.asarray(query_probs, dtype=np.float64), 1e-4, 1.0 - 1e-4)
+    if n < 12 or len(np.unique(y_c[:n])) < 2:
+        return [(0.0, 1.0) for _ in q_arr]
+    p_c, y_c = p_c[:n], y_c[:n]
+
+    bounds: list[tuple[float, float]] = []
+    iso0 = IsotonicRegression(out_of_bounds="clip")
+    iso1 = IsotonicRegression(out_of_bounds="clip")
+    for q in q_arr:
+        p_ext = np.append(p_c, q)
+        p0 = float(iso0.fit(p_ext, np.append(y_c, 0.0)).predict([q])[0])
+        p1 = float(iso1.fit(p_ext, np.append(y_c, 1.0)).predict([q])[0])
+        lo, hi = min(p0, p1), max(p0, p1)
+        bounds.append((round(max(0.0, lo), 6), round(min(1.0, hi), 6)))
+    return bounds
+
+
+def compute_population_stability_index(
+    expected: Sequence[float],
+    actual: Sequence[float],
+    *,
+    n_bins: int = 10,
+    eps: float = 1e-4,
+) -> dict[str, Any]:
+    """Compute Population Stability Index (PSI) across quantile bins of reference distribution."""
+    exp_a = np.asarray(
+        [float(v) for v in expected if v is not None and math.isfinite(float(v))], dtype=np.float64
+    )
+    act_a = np.asarray(
+        [float(v) for v in actual if v is not None and math.isfinite(float(v))], dtype=np.float64
+    )
+    if len(exp_a) < 10 or len(act_a) < 10:
+        return {"status": "INSUFFICIENT_SAMPLE", "psi": None, "drift_level": "UNKNOWN"}
+    edges = np.unique(np.quantile(exp_a, np.linspace(0.0, 1.0, max(3, int(n_bins)) + 1)))
+    if len(edges) < 3:
+        return {"status": "ZERO_VARIANCE", "psi": None, "drift_level": "UNKNOWN"}
+    edges[0] = -np.inf
+    edges[-1] = np.inf
+    e_cnt, _ = np.histogram(exp_a, bins=edges)
+    a_cnt, _ = np.histogram(act_a, bins=edges)
+    e_pct = np.maximum(eps, e_cnt / float(len(exp_a)))
+    a_pct = np.maximum(eps, a_cnt / float(len(act_a)))
+    psi = float(np.sum((a_pct - e_pct) * np.log(a_pct / e_pct)))
+    level = "SIGNIFICANT" if psi >= 0.25 else ("MODERATE" if psi >= 0.10 else "NONE")
+    return {
+        "status": "OK",
+        "psi": round(psi, 4),
+        "drift_level": level,
+        "n_ref": len(exp_a),
+        "n_cur": len(act_a),
+    }
+
+
+def compute_ks_drift_test(
+    reference: Sequence[float],
+    current: Sequence[float],
+    *,
+    alpha: float = 0.05,
+) -> dict[str, Any]:
+    """Two-sample Kolmogorov-Smirnov distribution drift test (scipy.stats.ks_2samp)."""
+    from scipy.stats import ks_2samp
+
+    ref_a = np.asarray(
+        [float(v) for v in reference if v is not None and math.isfinite(float(v))], dtype=np.float64
+    )
+    cur_a = np.asarray(
+        [float(v) for v in current if v is not None and math.isfinite(float(v))], dtype=np.float64
+    )
+    if len(ref_a) < 5 or len(cur_a) < 5:
+        return {
+            "status": "INSUFFICIENT_SAMPLE",
+            "statistic": None,
+            "p_value": None,
+            "drift_detected": False,
+        }
+    res = ks_2samp(ref_a, cur_a)
+    stat = float(res.statistic)
+    pval = float(res.pvalue)
+    return {
+        "status": "OK",
+        "statistic": round(stat, 4),
+        "p_value": round(pval, 6),
+        "drift_detected": bool(pval < float(alpha)),
+        "n_ref": len(ref_a),
+        "n_cur": len(cur_a),
+    }
+
+
+def compute_overlapping_label_uniqueness(
+    intervals: Sequence[tuple[int, int]],
+) -> np.ndarray:
+    """Compute Lopez de Prado average uniqueness weights w_i = mean_{t in [s_i, e_i]}(1 / c_t)."""
+    n = len(intervals)
+    if n == 0:
+        return np.array([], dtype=np.float64)
+    min_t = min(int(s) for s, _ in intervals)
+    max_t = max(int(e) for _, e in intervals)
+    span = max(1, max_t - min_t + 1)
+    conc = np.zeros(span, dtype=np.float64)
+    for s, e in intervals:
+        s_i = int(s) - min_t
+        e_i = max(s_i, int(e) - min_t)
+        conc[s_i : e_i + 1] += 1.0
+    weights = np.zeros(n, dtype=np.float64)
+    for i, (s, e) in enumerate(intervals):
+        s_i = int(s) - min_t
+        e_i = max(s_i, int(e) - min_t)
+        seg = conc[s_i : e_i + 1]
+        weights[i] = float(np.mean(1.0 / np.maximum(seg, 1.0)))
+    return weights
+
+
+def compute_hansen_spa_pvalue(
+    excess_returns_matrix: Sequence[Sequence[float]] | np.ndarray,
+    *,
+    n_bootstrap: int = 500,
+    block_len: int = 5,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Hansen (2005) Superior Predictive Ability (SPA_c) stationary-bootstrap p-value.
+
+    Tests H0: max_{k=1..K} E[d_{k,t}] <= 0 across K candidate strategies vs benchmark.
+    """
+    d = np.asarray(excess_returns_matrix, dtype=np.float64)
+    if d.ndim == 1:
+        d = d.reshape(1, -1)
+    if d.ndim != 2 or d.shape[1] < 10 or d.shape[0] < 1:
+        return {
+            "status": "INSUFFICIENT_SAMPLE",
+            "p_value": None,
+            "t_spa": None,
+            "rejects_null_p05": False,
+        }
+    d = np.where(np.isfinite(d), d, 0.0)
+    k_strat, t_obs = d.shape
+    means = np.mean(d, axis=1)
+    stds = np.std(d, axis=1, ddof=1)
+    if not np.any(stds > 1e-12):
+        return {
+            "status": "ZERO_VARIANCE",
+            "p_value": None,
+            "t_spa": None,
+            "rejects_null_p05": False,
+        }
+    omega = np.maximum(stds, 1e-12)
+    t_stats = math.sqrt(float(t_obs)) * (means / omega)
+    t_spa = max(0.0, float(np.max(t_stats)))
+
+    # Studentized consistent recentering threshold (Hansen 2005 SPA_c)
+    recenter_thr = -omega * math.sqrt(
+        2.0 * math.log(max(math.e, math.log(float(t_obs)))) / float(t_obs)
+    )
+    mu_c = np.where(means >= recenter_thr, means, 0.0).reshape(-1, 1)
+    centered = d - means.reshape(-1, 1) + mu_c
+
+    rng = np.random.default_rng(int(seed))
+    p_geom = 1.0 / max(1.0, float(block_len))
+    n_boot = max(50, int(n_bootstrap))
+    exceed = 0
+    for _ in range(n_boot):
+        idx = np.empty(t_obs, dtype=np.int64)
+        idx[0] = int(rng.integers(0, t_obs))
+        jumps = rng.random(t_obs - 1) < p_geom
+        for t in range(1, t_obs):
+            idx[t] = int(rng.integers(0, t_obs)) if jumps[t - 1] else (idx[t - 1] + 1) % t_obs
+        b_means = np.mean(centered[:, idx], axis=1)
+        b_stat = max(0.0, float(np.max(math.sqrt(float(t_obs)) * (b_means / omega))))
+        if b_stat >= t_spa:
+            exceed += 1
+    p_val = float(exceed + 1) / float(n_boot + 1)
+    return {
+        "status": "OK",
+        "t_spa": round(t_spa, 4),
+        "p_value": round(p_val, 6),
+        "rejects_null_p05": bool(p_val < 0.05),
+        "n_strategies": int(k_strat),
+        "n_obs": int(t_obs),
+    }
+
+
+def record_aci_interval_observation(
+    *,
+    y_obs: float,
+    p_lower: float,
+    p_upper: float,
+    regime: str = "GLOBAL",
+    sleeve: str | None = None,
+    aci_state_path: Any = None,
+) -> bool:
+    """Update ACI strictly with true interval coverage I(y_obs in [p_lower, p_upper])."""
+    from engine.meta_labeler import update_aci_coverage
+
+    lo = min(float(p_lower), float(p_upper))
+    hi = max(float(p_lower), float(p_upper))
+    covered = bool(lo <= float(y_obs) <= hi)
+    update_aci_coverage(was_covered=covered, regime=regime, sleeve=sleeve, path=aci_state_path)
+    return covered
+
+
 def sync_aci_from_recent_outcomes(*, alerts_db_path: Any = None, aci_state_path: Any = None) -> int:
-    """Incrementally feed resolved terminal trade outcomes from alerts.db into Adaptive Conformal (ACI)."""
+    """Incrementally feed ONLY verified conformal-interval coverage events into ACI.
+
+    Never feeds raw trade win/loss or R-multiples as ``was_covered`` (Gibbs & Candes 2021):
+    rows lacking explicit ``conformal_p_lower`` / ``conformal_p_upper`` bounds are skipped cleanly.
+    """
     import json
+    from pathlib import Path
     from config.paths import app_data_path
     from engine.db_pool import managed_sqlite_connection
-    from engine.meta_labeler import update_aci_coverage
     from engine.storage.atomic_json import atomic_write_json
 
-    db_p = alerts_db_path or app_data_path("alerts.db")
+    db_p = Path(alerts_db_path) if alerts_db_path is not None else app_data_path("alerts.db")
     if not db_p.exists():
         return 0
-
-    from pathlib import Path
 
     cursor_p = (
         Path(aci_state_path).with_name("aci_sync_cursor.json")
@@ -311,68 +529,105 @@ def sync_aci_from_recent_outcomes(*, alerts_db_path: Any = None, aci_state_path:
         except Exception:
             seen_ids = set()
 
-    rows: list[tuple[str, str, float, str]] = []
+    rows: list[tuple[str, float, float, float, str, str | None]] = []
     with managed_sqlite_connection(db_p, timeout_sec=5.0) as conn:
         tbls = {
             r[0]
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
-        if "trade_episodes" in tbls:
-            ep_cols = {
-                str(r[1]) for r in conn.execute("PRAGMA table_info(trade_episodes)").fetchall()
-            }
-            where_parts = ["r_multiple IS NOT NULL", "ABS(r_multiple) <= 10.0"]
-            if "provenance" in ep_cols:
-                where_parts.append("COALESCE(provenance, '') != 'CORRUPTED_TRAILED_SL'")
-            arch_sel = "day_archetype" if "day_archetype" in ep_cols else "'UNAVAILABLE'"
-            where_sql = " AND ".join(where_parts)
-            for ep_id, win_loss, r_mult, vix_reg, day_arch in conn.execute(
-                f"""
-                SELECT episode_id, win_loss, r_multiple, vix_regime, {arch_sel}
-                FROM trade_episodes
-                WHERE {where_sql}
-                ORDER BY created_at DESC
+        # Only consume tables that actually persist explicit predicted conformal bounds
+        if "conformal_predictions" in tbls:
+            for obs_id, y_obs, p_lo, p_hi, reg, slv in conn.execute(
+                """
+                SELECT obs_id, y_obs, p_lower, p_upper, regime, sleeve
+                FROM conformal_predictions
+                WHERE y_obs IS NOT NULL AND p_lower IS NOT NULL AND p_upper IS NOT NULL
+                ORDER BY recorded_at DESC
                 LIMIT 200
                 """
             ).fetchall():
-                if ep_id and str(ep_id) not in seen_ids:
+                if obs_id and str(obs_id) not in seen_ids:
                     rows.append(
                         (
-                            str(ep_id),
-                            str(win_loss or "").upper(),
-                            float(r_mult or 0.0),
-                            f"{str(vix_reg or 'UNAVAILABLE').upper()}|{str(day_arch or 'UNAVAILABLE').upper()}",
+                            str(obs_id),
+                            float(y_obs),
+                            float(p_lo),
+                            float(p_hi),
+                            str(reg or "GLOBAL").upper(),
+                            str(slv).upper() if slv else None,
                         )
                     )
+        elif "trade_episodes" in tbls:
+            ep_cols = {
+                str(r[1]) for r in conn.execute("PRAGMA table_info(trade_episodes)").fetchall()
+            }
+            if {"conformal_p_lower", "conformal_p_upper"}.issubset(ep_cols):
+                where_parts = [
+                    "r_multiple IS NOT NULL",
+                    "conformal_p_lower IS NOT NULL",
+                    "conformal_p_upper IS NOT NULL",
+                    "ABS(r_multiple) <= 10.0",
+                ]
+                if "provenance" in ep_cols:
+                    where_parts.append("COALESCE(provenance, '') != 'CORRUPTED_TRAILED_SL'")
+                arch_sel = "day_archetype" if "day_archetype" in ep_cols else "'UNAVAILABLE'"
+                for ep_id, win_loss, r_mult, p_lo, p_hi, vix_reg, day_arch in conn.execute(
+                    f"""
+                    SELECT episode_id, win_loss, r_multiple, conformal_p_lower, conformal_p_upper,
+                           vix_regime, {arch_sel}
+                    FROM trade_episodes
+                    WHERE {" AND ".join(where_parts)}
+                    ORDER BY created_at DESC
+                    LIMIT 200
+                    """
+                ).fetchall():
+                    if ep_id and str(ep_id) not in seen_ids:
+                        y_bin = (
+                            1.0
+                            if (str(win_loss or "").upper() == "WIN" or float(r_mult or 0.0) > 0.0)
+                            else 0.0
+                        )
+                        vix_part = str(vix_reg or "UNAVAILABLE").upper()
+                        arch_part = str(day_arch or "UNAVAILABLE").upper()
+                        vol_bucket = (
+                            "VOLATILE"
+                            if (
+                                "ELEVATED" in vix_part
+                                or "HIGH" in vix_part
+                                or "EXTREME" in vix_part
+                            )
+                            else ("UNAVAILABLE" if vix_part in ("", "UNAVAILABLE") else "BALANCED")
+                        )
+                        arch_bucket = (
+                            "TREND"
+                            if "TREND" in arch_part
+                            else (
+                                "CHOP"
+                                if any(k in arch_part for k in ("NORMAL", "BALANCE", "VARIATION"))
+                                else "GLOBAL"
+                            )
+                        )
+                        bucket = (
+                            f"{vol_bucket}|{arch_bucket}"
+                            if (vol_bucket != "UNAVAILABLE" and arch_bucket != "GLOBAL")
+                            else (vol_bucket if vol_bucket != "UNAVAILABLE" else arch_bucket)
+                        )
+                        rows.append((str(ep_id), y_bin, float(p_lo), float(p_hi), bucket, None))
 
     if not rows:
         return 0
 
     applied = 0
-    for ep_id, win_loss, r_mult, reg_pair in reversed(rows):
-        covered = bool(win_loss == "WIN" or r_mult > 0.0)
-        vix_part, _, arch_part = reg_pair.partition("|")
-        vol_bucket = (
-            "VOLATILE"
-            if ("ELEVATED" in vix_part or "HIGH" in vix_part or "EXTREME" in vix_part)
-            else ("UNAVAILABLE" if vix_part in ("", "UNAVAILABLE") else "BALANCED")
+    for obs_id, y_obs, p_lo, p_hi, bucket, slv in reversed(rows):
+        record_aci_interval_observation(
+            y_obs=y_obs,
+            p_lower=p_lo,
+            p_upper=p_hi,
+            regime=bucket,
+            sleeve=slv,
+            aci_state_path=aci_state_path,
         )
-        arch_bucket = (
-            "TREND"
-            if "TREND" in arch_part
-            else (
-                "CHOP"
-                if any(k in arch_part for k in ("NORMAL", "BALANCE", "VARIATION"))
-                else "GLOBAL"
-            )
-        )
-        bucket = (
-            f"{vol_bucket}|{arch_bucket}"
-            if (vol_bucket != "UNAVAILABLE" and arch_bucket != "GLOBAL")
-            else (vol_bucket if vol_bucket != "UNAVAILABLE" else arch_bucket)
-        )
-        update_aci_coverage(was_covered=covered, regime=bucket, path=aci_state_path)
-        seen_ids.add(ep_id)
+        seen_ids.add(obs_id)
         applied += 1
 
     cursor_p.parent.mkdir(parents=True, exist_ok=True)

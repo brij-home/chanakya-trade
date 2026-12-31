@@ -480,5 +480,7 @@ def calculate_net_expectancy(
         "total_friction_target": round(float(fees_target) + slippage_entry + slippage_exit, 2),
         "total_friction_stop": round(float(fees_stop) + slippage_entry + slippage_stop, 2),
         "friction_drag_pct": round(friction_drag_pct, 2),
+        # Note: net_rr >= 1.0 checks payoff viability only (true positive expectancy also requires win_rate > 1 / (1 + net_rr))
+        "net_rr_viable": net_reward > 0 and net_rr >= 1.0,
         "is_positive_expectancy": net_reward > 0 and net_rr >= 1.0,
     }

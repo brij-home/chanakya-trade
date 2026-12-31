@@ -146,15 +146,30 @@ def load_persisted_meta_artifact(
         return None
 
 
+def compute_allowed_ece_ceiling(sample_count: int) -> float:
+    """Finite-sample ECE tolerance for 10-bin empirical calibration error (tightens to 0.05 at n>=2000)."""
+    n = max(1, int(sample_count or 0))
+    if n >= 2000:
+        return 0.05
+    if n >= 500:
+        return 0.10
+    return 0.12
+
+
 def is_meta_artifact_skill_qualified(
     artifact: Optional[LGBMPurgedMetaArtifact],
     *,
-    max_ece: float = 0.05,
+    max_ece: Optional[float] = None,
     min_bss_causal: float = 0.0,
 ) -> tuple[bool, str]:
     """Return (qualified, reason) rejecting overfitted or miscalibrated OOS artifacts."""
     if artifact is None or artifact.status != "CALIBRATED":
         return False, "Meta artifact missing or UNCALIBRATED"
+    eff_max_ece = (
+        compute_allowed_ece_ceiling(int(artifact.sample_count or 0))
+        if max_ece is None
+        else float(max_ece)
+    )
     if (
         int(artifact.oos_folds_evaluated or 0) < 1
         or int(artifact.sample_count or 0) < MIN_META_CALIBRATION_TRADES
@@ -179,8 +194,8 @@ def is_meta_artifact_skill_qualified(
     if bss_full is not None and math.isfinite(float(bss_full)) and float(bss_full) < 0.0:
         return False, f"Negative BSS vs full base rate ({float(bss_full):+.4f})"
     ece = getattr(artifact, "expected_calibration_error", None)
-    if ece is not None and math.isfinite(float(ece)) and float(ece) > float(max_ece):
-        return False, f"Miscalibrated ECE ({float(ece):.4f} > {max_ece:.4f})"
+    if ece is not None and math.isfinite(float(ece)) and float(ece) > float(eff_max_ece):
+        return False, f"Miscalibrated ECE ({float(ece):.4f} > {eff_max_ece:.4f})"
     return True, "Meta artifact skill-qualified"
 
 
@@ -241,15 +256,7 @@ def score_sleeve_with_lgbm(
     sleeve: Optional[str] = None,
 ) -> LGBMScoreResult:
     """Score candidate with calibrated LightGBM probability and strict 0-lot Fyers Prime cost gate."""
-    if (
-        artifact is None
-        or artifact.status != "CALIBRATED"
-        or artifact._model is None
-        or artifact.sample_count < MIN_META_CALIBRATION_TRADES
-        or artifact.win_count < MIN_SIDE_COUNT
-        or artifact.loss_count < MIN_SIDE_COUNT
-        or artifact.oos_folds_evaluated < 1
-    ):
+    if artifact is None:
         return LGBMScoreResult(
             status="UNCALIBRATED",
             calibrated_win_probability=None,
@@ -260,7 +267,46 @@ def score_sleeve_with_lgbm(
             cost_gate_passed=False,
             oos_brier_lgbm=None,
             beats_baseline=False,
-            reason="Meta-model UNCALIBRATED (< 30 OOS samples or < 5 wins/losses) -> 0 lots.",
+            reason="Meta-model UNCALIBRATED (missing artifact) -> 0 lots.",
+            abstain_recommended=True,
+        )
+
+    qual_ok, qual_why = is_meta_artifact_skill_qualified(artifact)
+    if not qual_ok:
+        return LGBMScoreResult(
+            status="UNQUALIFIED_NO_EDGE",
+            calibrated_win_probability=None,
+            expected_net_r=None,
+            cost_r=0.0,
+            half_kelly_fraction=0.0,
+            recommended_lots=0,
+            cost_gate_passed=False,
+            oos_brier_lgbm=artifact.oos_brier_lgbm,
+            beats_baseline=False,
+            reason=f"Skill gate blocked meta-model: {qual_why}",
+            abstain_recommended=True,
+        )
+
+    if (
+        artifact.status != "CALIBRATED"
+        or artifact._model is None
+        or artifact.sample_count < MIN_META_CALIBRATION_TRADES
+        or artifact.win_count < MIN_SIDE_COUNT
+        or artifact.loss_count < MIN_SIDE_COUNT
+        or artifact.oos_folds_evaluated < 1
+    ):
+        return LGBMScoreResult(
+            status="UNQUALIFIED_NO_EDGE" if artifact.status != "UNCALIBRATED" else "UNCALIBRATED",
+            calibrated_win_probability=None,
+            expected_net_r=None,
+            cost_r=0.0,
+            half_kelly_fraction=0.0,
+            recommended_lots=0,
+            cost_gate_passed=False,
+            oos_brier_lgbm=getattr(artifact, "oos_brier_lgbm", None),
+            beats_baseline=False,
+            reason="Meta-model UNCALIBRATED or UNQUALIFIED_NO_EDGE (< 30 OOS samples or missing estimator) -> 0 lots.",
+            abstain_recommended=True,
         )
 
     vec, _ = extract_meta_feature_vector(dict(features))
@@ -273,17 +319,17 @@ def score_sleeve_with_lgbm(
         _slv_ok, _slv_why = is_sleeve_meta_qualified(artifact, sv_name)
         if not _slv_ok:
             return LGBMScoreResult(
-                status="CALIBRATED",
+                status="UNQUALIFIED_NO_EDGE",
                 calibrated_win_probability=None,
                 expected_net_r=None,
                 cost_r=0.0,
                 half_kelly_fraction=0.0,
-                recommended_lots=max(0, int(budget_lots)),
-                cost_gate_passed=True,
+                recommended_lots=0,
+                cost_gate_passed=False,
                 oos_brier_lgbm=artifact.oos_brier_lgbm,
                 beats_baseline=artifact.beats_baseline,
-                reason=f"ML_RESIZING_BYPASSED: {_slv_why}",
-                abstain_recommended=False,
+                reason=f"ML_RESIZING_BLOCKED_NO_SKILL: {_slv_why}",
+                abstain_recommended=True,
             )
     if isinstance(artifact._calibrator, dict) and (
         artifact._calibrator.get("kind") == "stratified_platt_shrinkage_v1"
@@ -394,7 +440,25 @@ def score_sleeve_with_lgbm(
     prob_for_kelly = float(0.65 * cal_p + 0.35 * p_lo)
     kelly = max(0.0, (prob_for_kelly - (1.0 - prob_for_kelly) / max(b_payoff, 1e-6)))
     half_kelly = float(np.clip(0.5 * kelly, 0.0, 0.50))
-    lots = max(1, min(int(budget_lots), int(math.ceil(budget_lots * min(1.0, half_kelly * 2.0)))))
+    # Preserve strict zero-lot floor: floor() down, never ceil() or force >=1 lot when Kelly is tiny
+    lots = max(0, min(int(budget_lots), int(math.floor(budget_lots * min(1.0, half_kelly * 2.0)))))
+    if lots == 0:
+        return LGBMScoreResult(
+            status="CALIBRATED",
+            calibrated_win_probability=round(cal_p, 4),
+            expected_net_r=round(expected_net_r, 4),
+            cost_r=round(cost_r, 4),
+            half_kelly_fraction=round(half_kelly, 4),
+            recommended_lots=0,
+            cost_gate_passed=False,
+            oos_brier_lgbm=artifact.oos_brier_lgbm,
+            beats_baseline=artifact.beats_baseline,
+            reason=f"Zero-lot Kelly floor: Half-Kelly {half_kelly:.2%} yields 0 whole lots from budget={budget_lots}.",
+            conformal_p_lower=p_lo,
+            conformal_p_upper=p_hi,
+            conformal_uncertainty=conf_unc,
+            abstain_recommended=False,
+        )
     return LGBMScoreResult(
         status="CALIBRATED",
         calibrated_win_probability=round(cal_p, 4),

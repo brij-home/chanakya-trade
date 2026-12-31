@@ -83,6 +83,22 @@ class AnalogyQueryResult:
         return asdict(self)
 
 
+def normalize_vix_regime_label(raw: Any) -> str:
+    """Canonical SSOT normalizer unifying historical VIX regime aliases to quant_policy names."""
+    tok = str(raw or "").upper().strip()
+    if not tok or tok in ("UNAVAILABLE", "UNKNOWN", "NONE", "N/A"):
+        return "UNAVAILABLE"
+    if tok in ("ULTRA_LOW_IV", "LOW_IV", "LOW_VIX", "LOW_VOL_COMPRESSED", "COMPRESSED"):
+        return "LOW_VOL_COMPRESSED"
+    if tok in ("NORMAL_IV", "NORMAL_VIX", "NORMAL", "NORMAL_VOLATILITY", "NORMAL_MOMENTUM"):
+        return "NORMAL"
+    if tok in ("INFLATED_IV", "ELEVATED_IV", "ELEVATED_VIX", "ELEVATED", "HIGH_VOL"):
+        return "ELEVATED"
+    if tok in ("TAIL_RISK", "HIGH_IV", "CRISIS_VIX", "EXTREME_TAIL", "EXTREME"):
+        return "EXTREME_TAIL"
+    return tok
+
+
 class EpisodicTradeMemoryStore:
     """Thread-safe persistent store for trade episodes and regime analogy queries."""
 
@@ -217,27 +233,19 @@ class EpisodicTradeMemoryStore:
                 "[EpisodicMemory] Rejected negative excursion/duration on %s", ep.episode_id
             )
             return False
-        vix_reg = str(ep.vix_regime or "").upper().strip()
+        vix_reg = normalize_vix_regime_label(ep.vix_regime)
         day_arch = str(ep.day_archetype or "").upper().strip()
         vpin_reg = str(ep.vpin_regime or "").upper().strip()
         # Capture genuine same-day live VIX & cached unified regime only (never apply today's regime to a past session!)
         is_today_session = str(ep.session_date or "")[:10] == datetime.now(IST).strftime("%Y-%m-%d")
-        if is_today_session and (not vix_reg or vix_reg == "UNAVAILABLE"):
+        if is_today_session and vix_reg == "UNAVAILABLE":
             try:
                 from analysis.regime_governor import _fresh_live_vix
+                from config.quant_policy import classify_vix_regime
 
                 vix_val = _fresh_live_vix()
                 if vix_val is not None and float(vix_val) > 0:
-                    vx = float(vix_val)
-                    vix_reg = (
-                        "LOW_IV"
-                        if vx < 12.0
-                        else (
-                            "NORMAL_IV"
-                            if vx < 18.0
-                            else ("ELEVATED_IV" if vx < 25.0 else "HIGH_IV")
-                        )
-                    )
+                    vix_reg = classify_vix_regime(float(vix_val))
             except Exception as exc_vx:
                 logger.debug("[EpisodicMemory] Fresh live VIX regime unavailable: %s", exc_vx)
         if is_today_session and (not day_arch or day_arch == "UNAVAILABLE"):
@@ -349,7 +357,7 @@ class EpisodicTradeMemoryStore:
         vpin_regime: str = "UNAVAILABLE",
         top_k: int = 5,
         *,
-        verified_only: bool = False,
+        verified_only: bool = True,
         min_similarity_score: float = 35.0,
     ) -> AnalogyQueryResult:
         """
@@ -418,8 +426,12 @@ class EpisodicTradeMemoryStore:
             if day_archetype not in ("", "UNAVAILABLE") and d.get("day_archetype") == day_archetype:
                 score += 20.0
 
-            # 4. VIX regime match (15 pts; unknown UNAVAILABLE never counts as a match)
-            if vix_regime not in ("", "UNAVAILABLE") and d.get("vix_regime") == vix_regime:
+            # 4. VIX regime match (15 pts; canonical alias normalization across historical rows)
+            q_vix_norm = normalize_vix_regime_label(vix_regime)
+            if (
+                q_vix_norm != "UNAVAILABLE"
+                and normalize_vix_regime_label(d.get("vix_regime")) == q_vix_norm
+            ):
                 score += 15.0
 
             # 5. VPIN toxicity match (10 pts; unknown UNAVAILABLE never counts as a match)
@@ -452,7 +464,7 @@ class EpisodicTradeMemoryStore:
                 f"Historical Analogy Warning: In analogous setups under {day_archetype} / {vix_regime}, "
                 f"trades suffered high adverse excursion (avg MAE {avg_mae:.1f}R). Strongly favor limit pullback entry over market chase."
             )
-        elif win_rate >= 75.0 and avg_mfe >= 2.0:
+        elif len(top_matches) >= 5 and win_rate >= 75.0 and avg_mfe >= 2.0:
             calibration = "HIGH_CONFIDENCE_SETUP"
             heuristic = (
                 f"High-Conviction Historical Analogy: {win_rate:.0f}% win rate across {len(top_matches)} similar episodes "

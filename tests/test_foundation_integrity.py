@@ -579,6 +579,8 @@ def test_aci_compound_sleeve_regime_bucketing_and_corruption_filter(tmp_path: Pa
 
     alerts_db = tmp_path / "alerts.db"
     c = sqlite3.connect(alerts_db)
+    # 1) Legacy trade_episodes WITHOUT conformal_p_lower/conformal_p_upper must be safely skipped
+    #    (never feed raw WIN/LOSS into ACI — Gibbs & Candes 2021 tracks interval coverage!).
     c.execute(
         "CREATE TABLE trade_episodes (episode_id TEXT PRIMARY KEY, win_loss TEXT, "
         "r_multiple REAL, vix_regime TEXT, day_archetype TEXT, provenance TEXT, created_at TEXT)"
@@ -586,8 +588,26 @@ def test_aci_compound_sleeve_regime_bucketing_and_corruption_filter(tmp_path: Pa
     c.execute(
         "INSERT INTO trade_episodes VALUES ('good','WIN',1.5,'ELEVATED','TREND_DAY','ALERT_FORWARD_PATH','2026-12-23T10:00:00')"
     )
+    c.commit()
+    c.close()
+    assert (
+        sync_aci_from_recent_outcomes(
+            alerts_db_path=alerts_db, aci_state_path=tmp_path / "aci_skip.json"
+        )
+        == 0
+    )
+
+    # 2) Table WITH explicit conformal interval bounds updates ACI cleanly on coverage I(y in [p_lo, p_hi])
+    c = sqlite3.connect(alerts_db)
     c.execute(
-        "INSERT INTO trade_episodes VALUES ('bad','LOSS',-14.0,'NORMAL_IV','NORMAL_DAY','CORRUPTED_TRAILED_SL','2026-12-23T10:01:00')"
+        "CREATE TABLE conformal_predictions (obs_id TEXT PRIMARY KEY, y_obs REAL, "
+        "p_lower REAL, p_upper REAL, regime TEXT, sleeve TEXT, recorded_at TEXT)"
+    )
+    c.execute(
+        "INSERT INTO conformal_predictions VALUES ('cp-1', 0.5, 0.3, 0.7, 'VOLATILE|TREND', 'S1_0DTE_BO_EMA', '2026-12-23T10:05:00')"
+    )
+    c.execute(
+        "INSERT INTO conformal_predictions VALUES ('cp-bad', 0.9, 0.1, 0.4, 'VOLATILE|TREND', 'S1_0DTE_BO_EMA', '2026-12-23T10:06:00')"
     )
     c.commit()
     c.close()
@@ -595,9 +615,9 @@ def test_aci_compound_sleeve_regime_bucketing_and_corruption_filter(tmp_path: Pa
     applied = sync_aci_from_recent_outcomes(
         alerts_db_path=alerts_db, aci_state_path=tmp_path / "aci2.json"
     )
-    assert applied == 1
+    assert applied == 2
     st2 = load_aci_state(tmp_path / "aci2.json")
-    assert "VOLATILE|TREND" in st2.alpha_by_regime
+    assert "S1_0DTE_BO_EMA|VOLATILE|TREND" in st2.alpha_by_regime
 
 
 def test_offline_schema_rebuild_enforces_check_constraints(tmp_path: Path) -> None:

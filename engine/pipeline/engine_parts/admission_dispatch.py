@@ -73,9 +73,16 @@ class EngineAdmissionDispatchMixin:
                             "_raw_base_confidence", alert.confidence or 0
                         )
                     )
-                    best_async = max(raw_base_async, int(scrutiny.score))
-                    adj_score = (
-                        max(1, min(92, int(round(best_async * cb_m)))) if cb_m < 1.0 else best_async
+                    _aud_pre = str(getattr(scrutiny, "auditor_model", "") or "").upper()
+                    best_async = (
+                        raw_base_async
+                        if "FALLBACK" in _aud_pre
+                        else min(raw_base_async, int(scrutiny.score))
+                    )
+                    from engine.pipeline.record_stages import cap_apex_confluence_confidence
+
+                    adj_score = cap_apex_confluence_confidence(
+                        alert, best_async, cb_multiplier=cb_m, apply_cb=True
                     )
                     final_sse_confidence = adj_score
                     applied_to_target = False
@@ -115,20 +122,18 @@ class EngineAdmissionDispatchMixin:
                                 t_details.get("_raw_base_confidence", target.confidence or 0)
                             )
                             _aud_u = str(getattr(scrutiny, "auditor_model", "") or "").upper()
-                            # Never let QUANT_FALLBACK silently inflate confidence upward
+                            # Never let QUANT_FALLBACK or uncalibrated LLM scores silently inflate confidence upward
                             if "FALLBACK" in _aud_u:
                                 best_t = raw_base_t
                             else:
-                                best_t = max(raw_base_t, int(scrutiny.score))
+                                best_t = min(raw_base_t, int(scrutiny.score))
                             from engine.pipeline.record_stages import (
                                 cap_apex_confluence_confidence,
                             )
 
-                            capped_t = cap_apex_confluence_confidence(target, best_t)
-                            target.confidence = (
-                                max(1, min(92, int(round(capped_t * cb_m))))
-                                if cb_m < 1.0
-                                else capped_t
+                            # Single-application CB multiplier inside cap_apex_confluence_confidence (no double-discount)
+                            target.confidence = cap_apex_confluence_confidence(
+                                target, best_t, cb_multiplier=cb_m, apply_cb=True
                             )
                             final_sse_confidence = target.confidence
                             applied_to_target = True

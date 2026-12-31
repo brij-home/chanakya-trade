@@ -1126,13 +1126,20 @@ class PatternLearningEngine:
             if stop_loss <= 0 and 0 < raw_sl <= 3.0 * entry_price:
                 stop_loss = raw_sl
             elif stop_loss <= 0 or stop_loss > 3.0 * entry_price:
-                # If stop_loss was missing or in underlying spot coordinates, use 28% Greek risk floor
-                stop_loss = round(max(0.05, entry_price * 0.72), 2)
+                # Fail closed: never fabricate a -28% stop-loss when option premium SL is missing or spot-scaled
+                logger.debug(
+                    f"[LearningEngine] Skipping invalidation post-mortem R for {clean_sym}: "
+                    f"missing/spot-scaled option stop_loss={raw_sl} vs entry={entry_price}."
+                )
+                return None
 
             # 3. Resolve option exit_price in premium coordinates
-            # If exit_price was passed as underlying spot price (e.g. 56444 vs entry 799), clamp to stop_loss
             if exit_price > 3.0 * entry_price or exit_price <= 0:
-                exit_price = stop_loss
+                logger.debug(
+                    f"[LearningEngine] Skipping invalidation post-mortem R for {clean_sym}: "
+                    f"missing/spot-scaled option exit_price={exit_price} vs entry={entry_price}."
+                )
+                return None
             else:
                 exit_price = float(exit_price)
         else:

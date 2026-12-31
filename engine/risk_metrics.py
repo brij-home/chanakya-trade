@@ -146,37 +146,41 @@ def compute_var(
     if returns is None:
         returns = _get_daily_returns(symbol, lookback_days)
     if returns is None or len(returns) < 30:
-        # Fallback: assume 2% daily vol
+        # Fallback: assume 2% daily vol; true Gaussian 95% CVaR/VaR ratio = 1.2533 (phi(1.645)/(0.05*1.645))
         daily_vol = 0.02
         ann_vol = daily_vol * math.sqrt(252) * 100
+        z_conf = 2.326 if confidence >= 0.99 else 1.645
         var_95 = position_value * daily_vol * 1.645 * math.sqrt(days)
         var_99 = position_value * daily_vol * 2.326 * math.sqrt(days)
+        var_sel = position_value * daily_vol * z_conf * math.sqrt(days)
         return VaRResult(
             symbol=symbol,
             position_value=position_value,
             var_95=round(var_95, 2),
             var_99=round(var_99, 2),
-            cvar_95=round(var_95 * 1.2, 2),
+            cvar_95=round(max(var_95 * 1.2533, var_sel * 1.0), 2),
             volatility=round(ann_vol, 1),
             daily_vol=round(daily_vol * 100, 2),
         )
 
-    daily_vol = float(np.std(returns))
+    daily_vol = float(np.std(returns, ddof=1))
     ann_vol = daily_vol * math.sqrt(252)
 
-    # Historical VaR
+    # Historical VaR (honoring confidence for primary tail threshold)
     sorted_returns = np.sort(returns)
     var_95_pct = float(np.percentile(sorted_returns, (1 - 0.95) * 100))
     var_99_pct = float(np.percentile(sorted_returns, (1 - 0.99) * 100))
+    c_pct = max(0.005, min(0.25, 1.0 - float(confidence)))
+    var_c_pct = float(np.percentile(sorted_returns, c_pct * 100))
 
     # Scale for multi-day
     var_95 = abs(var_95_pct) * position_value * math.sqrt(days)
     var_99 = abs(var_99_pct) * position_value * math.sqrt(days)
 
-    # CVaR (Expected Shortfall): average of returns below VaR
-    tail_returns = sorted_returns[sorted_returns <= var_95_pct]
-    cvar_95_pct = float(np.mean(tail_returns)) if len(tail_returns) > 0 else var_95_pct
-    cvar_95 = abs(cvar_95_pct) * position_value * math.sqrt(days)
+    # CVaR (Expected Shortfall): average of returns below requested VaR cutoff
+    tail_returns = sorted_returns[sorted_returns <= var_c_pct]
+    cvar_pct = float(np.mean(tail_returns)) if len(tail_returns) > 0 else var_c_pct
+    cvar_95 = abs(cvar_pct) * position_value * math.sqrt(days)
 
     return VaRResult(
         symbol=symbol,
@@ -218,73 +222,68 @@ def compute_portfolio_risk() -> PortfolioRiskReport:
     except Exception:
         eod_batch = {}
 
-    # Per-holding VaR & returns (single pass per symbol)
+    # Per-holding VaR & date-indexed returns (single pass per symbol)
     holding_vars = []
-    all_returns = {}
+    all_returns_series: dict[str, pd.Series] = {}
 
     for h in holdings:
         sym = h["symbol"]
-        returns = _get_daily_returns(sym, prefetched_df=eod_batch.get(sym))
-        var = compute_var(sym, h["value"], returns=returns)
+        ret_s = _get_daily_returns_series(sym, prefetched_df=eod_batch.get(sym))
+        ret_arr = ret_s.to_numpy(dtype=float) if ret_s is not None else None
+        var = compute_var(sym, h["value"], returns=ret_arr)
         holding_vars.append(var)
-        if returns is not None:
-            all_returns[sym] = returns
+        if ret_s is not None and len(ret_s) >= 2:
+            all_returns_series[sym] = ret_s
 
-    # Correlation matrix
+    # Date-aligned Correlation Matrix & Portfolio Returns (never tail-slice mismatched dates!)
     corr_matrix = {}
     high_corrs = []
+    aligned_df = pd.DataFrame()
 
-    if len(all_returns) >= 2:
-        # Align returns by length
-        min_len = min(len(r) for r in all_returns.values())
-        aligned = {s: r[-min_len:] for s, r in all_returns.items() if len(r) >= min_len}
-
-        if len(aligned) >= 2:
-            df = pd.DataFrame(aligned)
-            corr = df.corr()
+    if len(all_returns_series) >= 2:
+        aligned_df = pd.concat(all_returns_series, axis=1, join="inner").dropna()
+        if len(aligned_df) >= 20 and len(aligned_df.columns) >= 2:
+            corr = aligned_df.corr()
             corr_matrix = corr.to_dict()
-
-            # Find high correlations
-            syms = list(aligned.keys())
+            syms = list(aligned_df.columns)
             for i in range(len(syms)):
                 for j in range(i + 1, len(syms)):
                     c = float(corr.iloc[i, j])
                     if abs(c) > 0.7:
                         high_corrs.append(f"{syms[i]} ↔ {syms[j]}: {c:.2f}")
 
-    # Portfolio VaR (correlation-adjusted)
-    if len(all_returns) >= 2 and corr_matrix:
-        # Weighted portfolio return
-        weights = np.array([v / total_value for v in values if total_value > 0])
-        syms_with_returns = [s for s in symbols if s in all_returns]
-        if len(syms_with_returns) == len(weights):
-            min_len = min(len(all_returns[s]) for s in syms_with_returns)
-            ret_matrix = np.column_stack([all_returns[s][-min_len:] for s in syms_with_returns])
-            port_returns = ret_matrix @ weights[: len(syms_with_returns)]
-
-            port_vol = float(np.std(port_returns)) * math.sqrt(252)
+    # Portfolio VaR (date-aligned correlation-adjusted)
+    if not aligned_df.empty and len(aligned_df.columns) >= 2 and total_value > 0:
+        val_map = {h["symbol"]: float(h["value"]) for h in holdings}
+        cols = list(aligned_df.columns)
+        col_val_sum = sum(val_map.get(s, 0.0) for s in cols)
+        if col_val_sum > 0 and len(cols) == len(symbols):
+            weights = np.array([val_map.get(s, 0.0) / col_val_sum for s in cols], dtype=float)
+            port_returns = aligned_df.to_numpy(dtype=float) @ weights
+            port_vol = float(np.std(port_returns, ddof=1)) * math.sqrt(252)
             sorted_port = np.sort(port_returns)
-            p_var_95 = abs(float(np.percentile(sorted_port, 5))) * total_value
+            p_var_95_pct = float(np.percentile(sorted_port, 5))
+            p_var_95 = abs(p_var_95_pct) * total_value
             p_var_99 = abs(float(np.percentile(sorted_port, 1))) * total_value
-            tail = sorted_port[sorted_port <= np.percentile(sorted_port, 5)]
-            p_cvar = abs(float(np.mean(tail))) * total_value if len(tail) > 0 else p_var_95 * 1.2
+            tail = sorted_port[sorted_port <= p_var_95_pct]
+            p_cvar = abs(float(np.mean(tail))) * total_value if len(tail) > 0 else p_var_95 * 1.2533
         else:
-            # Fallback: sum of individual VaRs (conservative)
             p_var_95 = sum(v.var_95 for v in holding_vars)
             p_var_99 = sum(v.var_99 for v in holding_vars)
             p_cvar = sum(v.cvar_95 for v in holding_vars)
             port_vol = (
                 sum(v.volatility * (values[i] / total_value) for i, v in enumerate(holding_vars))
-                / 100
+                / 100.0
             )
     else:
         p_var_95 = sum(v.var_95 for v in holding_vars)
         p_var_99 = sum(v.var_99 for v in holding_vars)
         p_cvar = sum(v.cvar_95 for v in holding_vars)
         port_vol = (
-            sum(v.volatility * (values[i] / total_value) for i, v in enumerate(holding_vars)) / 100
-            if holding_vars
-            else 0
+            sum(v.volatility * (values[i] / total_value) for i, v in enumerate(holding_vars))
+            / 100.0
+            if (holding_vars and total_value > 0)
+            else 0.0
         )
 
     # Concentration analysis
@@ -302,7 +301,8 @@ def compute_portfolio_risk() -> PortfolioRiskReport:
         portfolio_var_95=round(p_var_95, 2),
         portfolio_var_99=round(p_var_99, 2),
         portfolio_cvar_95=round(p_cvar, 2),
-        portfolio_volatility=round(port_vol * 100 if port_vol < 1 else port_vol, 1),
+        # port_vol is strictly decimal annualized vol — never skip *100 when >= 1.0 (100%+ vol)!
+        portfolio_volatility=round(port_vol * 100.0, 1),
         holding_vars=holding_vars,
         correlation_matrix=corr_matrix or None,
         high_correlations=high_corrs,
@@ -315,12 +315,12 @@ def compute_portfolio_risk() -> PortfolioRiskReport:
 # ── Helpers ──────────────────────────────────────────────────
 
 
-def _get_daily_returns(
+def _get_daily_returns_series(
     symbol: str,
     days: int = 252,
     prefetched_df: Optional[Any] = None,
-) -> Optional[np.ndarray]:
-    """Fetch daily returns from local EOD store first, falling back to yfinance."""
+) -> Optional[pd.Series]:
+    """Fetch date-indexed daily returns from local EOD store first, falling back to yfinance."""
     try:
         df_local = prefetched_df
         if df_local is None:
@@ -335,23 +335,53 @@ def _get_daily_returns(
         if df_local is not None and len(df_local) >= 30:
             col_c = "close" if "close" in df_local.columns else "Close"
             if col_c in df_local.columns:
-                closes = df_local[col_c].dropna().to_numpy(dtype=float)
-                closes = closes[closes > 0]
-                if len(closes) >= 30:
-                    return np.diff(closes) / closes[:-1]
+                cs = df_local[col_c].dropna().astype(float)
+                cs = cs[cs > 0]
+                if len(cs) >= 30:
+                    rets = cs.pct_change().dropna()
+                    if isinstance(rets.index, pd.DatetimeIndex):
+                        from market.ohlcv_utils import ensure_tz_naive_index
 
+                        rets = ensure_tz_naive_index(rets)
+                        rets.index = rets.index.normalize()
+                    return rets[~rets.index.duplicated(keep="last")]
+
+        from market.ohlcv_utils import ensure_tz_naive_ts
         from market.yfinance_provider import yf_get_ohlcv
 
         data = yf_get_ohlcv(symbol, period="1y")
         if not data or len(data) < 30:
             return None
-        closes = np.array([d["close"] for d in data if d["close"] and d["close"] > 0])
+        pairs = [
+            (
+                ensure_tz_naive_ts(pd.Timestamp(d.get("date") or d.get("timestamp"))).normalize(),
+                float(d["close"]),
+            )
+            for d in data
+            if d.get("close") and float(d["close"]) > 0 and (d.get("date") or d.get("timestamp"))
+        ]
+        if len(pairs) >= 30:
+            s = pd.Series([p[1] for p in pairs], index=[p[0] for p in pairs], dtype=float)
+            s = s[~s.index.duplicated(keep="last")].sort_index()
+            return s.pct_change().dropna()
+        closes = np.array(
+            [float(d["close"]) for d in data if d.get("close") and float(d["close"]) > 0]
+        )
         if len(closes) < 30:
             return None
-        returns = np.diff(closes) / closes[:-1]
-        return returns
+        return pd.Series(np.diff(closes) / closes[:-1], dtype=float)
     except Exception:
         return None
+
+
+def _get_daily_returns(
+    symbol: str,
+    days: int = 252,
+    prefetched_df: Optional[Any] = None,
+) -> Optional[np.ndarray]:
+    """Fetch daily returns array from local EOD store first, falling back to yfinance."""
+    s = _get_daily_returns_series(symbol, days=days, prefetched_df=prefetched_df)
+    return s.to_numpy(dtype=float) if s is not None else None
 
 
 def _get_holdings() -> list[dict]:

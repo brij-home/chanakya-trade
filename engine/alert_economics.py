@@ -246,10 +246,12 @@ def evaluate_option_vehicle_economics(
             reason=f"{hz} defined-risk index spread (2-10 DTE target window) fits INR {cap:,.0f} capital.",
         )
 
-    # Intraday dual-track: prefer spread whenever low VIX, stop > 1R budget, or friction > 12% of stop.
+    # Intraday dual-track: prefer spread whenever low VIX (< canonical VIX_COMPRESSED_MAX), stop > 1R budget, or friction > 12% of stop.
+    from config.quant_policy import VIX_COMPRESSED_MAX
+
     spread_reasons: list[str] = []
-    if vix is not None and vix > 0 and vix < 12.0:
-        spread_reasons.append(f"low VIX ({vix:.1f} < 12.0)")
+    if vix is not None and vix > 0 and vix < VIX_COMPRESSED_MAX:
+        spread_reasons.append(f"low VIX ({vix:.1f} < {VIX_COMPRESSED_MAX:.1f})")
     if single_lot_risk > one_r_budget:
         spread_reasons.append(
             f"1-lot stop risk INR {single_lot_risk:,.0f} > 1R budget INR {one_r_budget:,.0f}"

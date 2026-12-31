@@ -16,6 +16,7 @@ Covers:
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import threading
 from unittest.mock import MagicMock
 
 import pandas as pd
@@ -108,10 +109,18 @@ def test_get_ohlcv_skips_stale_market_matrix_and_fetches_broker_rest(monkeypatch
         }
         for i in range(4)
     ]
+    caller_tid = threading.get_ident()
+    caller_calls: list[tuple] = []
+
+    def _record_hist_call(*args, **kwargs):
+        if threading.get_ident() == caller_tid:
+            caller_calls.append((args, kwargs))
+        return fresh_rows
+
     fake_broker = MagicMock()
     fake_broker._is_mock = False
     fake_broker.get_last_history_partial.return_value = False
-    fake_broker.get_historical_data.return_value = fresh_rows
+    fake_broker.get_historical_data.side_effect = _record_hist_call
 
     monkeypatch.setattr("brokers.session.get_data_broker", lambda: fake_broker)
     monkeypatch.setattr("brokers.session.get_data_broker_key", lambda: "fyers")
@@ -128,7 +137,9 @@ def test_get_ohlcv_skips_stale_market_matrix_and_fetches_broker_rest(monkeypatch
     df = hist_mod.get_ohlcv(
         "NIFTY", exchange="NSE", interval="5minute", days=2, include_live_candle=True
     )
-    assert fake_broker.get_historical_data.call_count == 1
+    # Count only synchronous calls on the test thread so stray background SWR refreshes
+    # from earlier xdist tests cannot flake the single-fetch assertion.
+    assert len(caller_calls) == 1
     assert not df.empty
     latest_ts = df.index[-1].to_pydatetime()
     assert (now_naive - latest_ts).total_seconds() < 600.0

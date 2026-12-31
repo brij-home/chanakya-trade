@@ -18,6 +18,57 @@ if TYPE_CHECKING:
 logger = logging.getLogger("engine.auto_alert_engine")
 
 
+def maybe_dispatch_upgraded_alert_to_telegram(
+    engine_owner: Any,
+    alert: Any,
+    prev_conf: float,
+    new_conf: float,
+) -> bool:
+    """
+    Re-evaluate Telegram eligibility once when APEX_CONFLUENCE_UPGRADE lifts an
+    active, never-dispatched IGNITED alert across the preference confidence bar.
+    Preserves Signal-Once, Zero-Ghost, and hard pre-dispatch safety vetoes.
+    """
+    if new_conf <= prev_conf:
+        return False
+    if getattr(alert, "telegram_dispatched", False):
+        return False
+    if getattr(alert, "telegram_delivery_status", None) not in ("HELD", "HELD_RADAR", None, ""):
+        return False
+    if (
+        not getattr(alert, "is_active", False)
+        or getattr(alert, "is_archived", False)
+        or getattr(alert, "is_invalidated", False)
+    ):
+        return False
+    if str(getattr(alert, "target_status", "") or "").upper() in (
+        "SETUP_DISQUALIFIED",
+        "DISQUALIFIED",
+        "CANCELLED",
+    ):
+        return False
+    if str(getattr(alert, "stage", "") or "").upper() not in ("IGNITED", "ACTIVE", "ACTIONABLE"):
+        return False
+    if isinstance(getattr(alert, "metrics", None), dict) and alert.metrics.get(
+        "_pre_dispatch_held"
+    ):
+        return False
+
+    from engine.alert_preferences import alert_preferences
+
+    if not alert_preferences.is_alert_allowed(alert, channel="telegram"):
+        return False
+
+    from engine.pipeline.alert_dispatcher import dispatch_alert
+
+    logger.info(
+        f"[AutoAlertEngine] Re-evaluating Telegram dispatch for {alert.symbol} "
+        f"({alert.alert_id}) after confluence upgrade ({prev_conf:.0f}% -> {new_conf:.0f}%)."
+    )
+    dispatch_alert(engine_owner, alert, datetime_cls=aae_facade().datetime, telegram_only=True)
+    return bool(getattr(alert, "telegram_dispatched", False))
+
+
 class EngineAdmissionDedupConsolidationMixin:
     def _adm_dedup_consolidation(self, state: Any) -> Optional[bool]:
         alert = state.alert
@@ -303,9 +354,23 @@ class EngineAdmissionDedupConsolidationMixin:
 
                     from engine.pipeline.record_stages import cap_apex_confluence_confidence
 
+                    prev_conf = float(existing_same_thesis.confidence or 0.0)
+                    _d_ex = getattr(existing_same_thesis, "details", None)
+                    _base_ex = (
+                        int(_d_ex["_raw_base_confidence"])
+                        if isinstance(_d_ex, dict) and _d_ex.get("_raw_base_confidence") is not None
+                        else int(existing_same_thesis.confidence or 0)
+                    )
+                    _d_in = getattr(alert, "details", None)
+                    _base_in = (
+                        int(_d_in["_raw_base_confidence"])
+                        if isinstance(_d_in, dict) and _d_in.get("_raw_base_confidence") is not None
+                        else int(alert.confidence or 0)
+                    )
                     boosted_conf = cap_apex_confluence_confidence(
                         existing_same_thesis,
-                        max(existing_same_thesis.confidence, alert.confidence) + 10,
+                        max(_base_ex, _base_in) + 5,
+                        apply_cb=True,
                     )
 
                     existing_same_thesis.confidence = boosted_conf
@@ -369,6 +434,10 @@ class EngineAdmissionDedupConsolidationMixin:
                         )
 
                     self._save()
+
+                    maybe_dispatch_upgraded_alert_to_telegram(
+                        self, existing_same_thesis, prev_conf, float(boosted_conf)
+                    )
 
                     return False
 

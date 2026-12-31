@@ -33,13 +33,14 @@ def _student_t_pdf(
     x: float, mu: np.ndarray, kappa: np.ndarray, alpha: np.ndarray, beta: np.ndarray
 ) -> np.ndarray:
     """Vectorized Student-t predictive density for Normal-Inverse-Gamma conjugate prior."""
+    from scipy.special import gammaln
+
     df = 2.0 * alpha
     scale_sq = (beta * (kappa + 1.0)) / (alpha * kappa)
     z_sq = ((x - mu) ** 2) / (df * np.maximum(1e-12, scale_sq))
-    # Use log-gamma for numerical stability
     log_c = (
-        np.vectorize(math.lgamma)(0.5 * (df + 1.0))
-        - np.vectorize(math.lgamma)(0.5 * df)
+        gammaln(0.5 * (df + 1.0))
+        - gammaln(0.5 * df)
         - 0.5 * np.log(df * math.pi * np.maximum(1e-12, scale_sq))
     )
     log_p = log_c - 0.5 * (df + 1.0) * np.log1p(z_sq)
@@ -51,9 +52,9 @@ def run_bocpd(
     *,
     hazard_lambda: float = 25.0,
     mu0: float = 0.0,
-    kappa0: float = 0.1,
-    alpha0: float = 1.0,
-    beta0: float = 1.0,
+    kappa0: float = 0.5,
+    alpha0: float = 2.5,
+    beta0: float = 2.0,
     recent_window: int = 3,
     break_threshold: float = 0.45,
     max_run_length: int = 120,
@@ -86,6 +87,9 @@ def run_bocpd(
         new_r[0] = cp_mass
         tail_n = len(new_r) - 1
         new_r[1:] = growth[:tail_n]
+        # Preserve truncated tail probability mass in final bin rather than inflating r=0
+        if len(growth) > tail_n:
+            new_r[-1] += float(np.sum(growth[tail_n:]))
         total = float(np.sum(new_r))
         if total > 0 and math.isfinite(total):
             r_probs = new_r / total

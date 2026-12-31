@@ -471,7 +471,8 @@ def evaluate_option_chain_payoffs(
             credit0 = bid_sh0 - ask_wg0
             if bid_sh0 <= 4.0 or ask_wg0 <= 0.2 or credit0 <= 4.0:
                 continue
-            risk_cs = max(credit0 * 1.4, wing_step * 0.12)
+            # True defined max loss for vertical credit spread is wing_width - net_credit
+            risk_cs = max(1.0, float(wing_step) - float(credit0))
             cost = _charges(bid_sh0, "SELL", td, snap_lot) + _charges(ask_wg0, "BUY", td, snap_lot)
             last_sa, last_lb = bid_sh0, ask_wg0
             close_cost: Optional[float] = None
@@ -662,7 +663,15 @@ def replay_option_chain_through_bus(
             if dt_raw is not None
             else datetime.now(_IST_Z).replace(tzinfo=None)
         )
-        contracts = tuple(list(snap.get("ce", [])) + list(snap.get("pe", [])))
+
+        def _rows_of(obj: Any) -> list[Any]:
+            if obj is None:
+                return []
+            if isinstance(obj, pd.DataFrame):
+                return obj.to_dict(orient="records")
+            return list(obj)
+
+        contracts = tuple(_rows_of(snap.get("ce")) + _rows_of(snap.get("pe")))
         ev = OptionChainEvent(
             underlying=str(underlying).upper().strip(),
             expiry_date=str(snap.get("expiry_date") or snap.get("expiry") or ""),

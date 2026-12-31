@@ -413,13 +413,16 @@ class FundamentalAnalyst(BaseAnalyst):
                     error=result["error"],
                 )
 
-            score = result.get("score", 50)
-            if score >= 70:
+            raw_score = float(result.get("score", 50))
+            if raw_score >= 70:
                 verdict = "BULLISH"
-            elif score <= 30:
+            elif raw_score <= 30:
                 verdict = "BEARISH"
             else:
                 verdict = "NEUTRAL"
+            # Center Fundamental score onto [-100, +100] matching Technical/Options/Macro/Sentiment
+            # (previously [0, 100] injected +10.0 systematic bullish bias on neutral 50.0!).
+            score = max(-100.0, min(100.0, (raw_score - 50.0) * 2.0))
 
             points = []
             if result.get("pe") is not None:
@@ -442,7 +445,7 @@ class FundamentalAnalyst(BaseAnalyst):
             return AnalystReport(
                 analyst=self.name,
                 verdict=verdict,
-                confidence=min(score, 100),
+                confidence=int(max(0, min(raw_score, 100))),
                 score=score,
                 key_points=points,
                 data=result,
@@ -504,7 +507,7 @@ class FundamentalAnalyst(BaseAnalyst):
             analyst=self.name,
             verdict="NEUTRAL",
             confidence=65,
-            score=50.0,
+            score=0.0,
             key_points=points,
             data={"asset_type": "commodity", "symbol": symbol, "source": "macro_commodity_model"},
         )
@@ -522,7 +525,7 @@ class FundamentalAnalyst(BaseAnalyst):
             analyst=self.name,
             verdict="NEUTRAL",
             confidence=65,
-            score=50.0,
+            score=0.0,
             key_points=points,
             data={"asset_type": "currency", "symbol": symbol, "source": "macro_fx_model"},
         )
@@ -540,7 +543,7 @@ class FundamentalAnalyst(BaseAnalyst):
             analyst=self.name,
             verdict="NEUTRAL",
             confidence=65,
-            score=50.0,
+            score=0.0,
             key_points=points,
             data={"asset_type": "index", "symbol": symbol, "source": "macro_index_model"},
         )
@@ -604,18 +607,19 @@ class FundamentalAnalyst(BaseAnalyst):
 
                 points.append("Source: yfinance (broker data unavailable)")
 
-                # Heuristic score: ROE-driven with PE adjustment
-                score = 50.0
+                # Center onto [-100, +100] scale (0 = neutral, matching all sibling analysts)
+                raw_sc = 50.0
                 if roe is not None:
-                    score += min((roe * 100 - 15) * 1.5, 20)
+                    raw_sc += min((roe * 100 - 15) * 1.5, 20)
                 if pe is not None and pe > 0:
                     if pe < 15:
-                        score += 10
+                        raw_sc += 10
                     elif pe > 40:
-                        score -= 10
-                score = max(10.0, min(score, 80.0))
+                        raw_sc -= 10
+                raw_sc = max(10.0, min(raw_sc, 80.0))
 
-                verdict = "BULLISH" if score >= 60 else "BEARISH" if score <= 40 else "NEUTRAL"
+                verdict = "BULLISH" if raw_sc >= 60 else "BEARISH" if raw_sc <= 40 else "NEUTRAL"
+                score = round((raw_sc - 50.0) * 2.0, 2)
                 return AnalystReport(
                     analyst=self.name,
                     verdict=verdict,
@@ -650,7 +654,7 @@ class FundamentalAnalyst(BaseAnalyst):
                 analyst=self.name,
                 verdict="NEUTRAL",
                 confidence=40,  # lower — text-parsed, not structured numbers
-                score=50,
+                score=0.0,
                 key_points=points,
                 data={"perplexity_finance": result.summary},
             )
@@ -2218,7 +2222,7 @@ class MultiAgentAnalyzer:
         )
 
         v_label = scorecard.verdict
-        confidence = max(int(scorecard.agreement), 65)
+        confidence = int(scorecard.agreement)
 
         if v_label in ("STRONG_BUY", "BUY"):
             strategy = "SWING_DELIVERY (Positional Markup)"

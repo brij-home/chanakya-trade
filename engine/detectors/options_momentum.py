@@ -1452,19 +1452,21 @@ def detect_options_momentum_breakouts(
                     except Exception as e_vix_om:
                         logger.debug(f"[OptionsMomentum] Live VIX lookup skipped: {e_vix_om}")
 
+                from config.quant_policy import VIX_COMPRESSED_MAX, VIX_ELEVATED_MAX, VIX_NORMAL_MAX
+
                 if vix_val and vix_val > 0:
-                    if vix_val < 12.0:
+                    if vix_val < VIX_COMPRESSED_MAX:
                         vix_regime = "LOW_VOLATILITY"
-                    elif vix_val <= 18.0:
+                    elif vix_val <= VIX_NORMAL_MAX:
                         vix_regime = "NORMAL_VOLATILITY"
-                    elif vix_val <= 24.0:
+                    elif vix_val <= VIX_ELEVATED_MAX:
                         vix_regime = "ELEVATED_VOLATILITY"
                     else:
                         vix_regime = "EXTREME_VOLATILITY"
                 else:
-                    vix_regime = "NORMAL_VOLATILITY"
+                    vix_regime = "UNAVAILABLE"
 
-                is_high_iv_risk = bool(vix_val is not None and vix_val >= 18.0)
+                is_high_iv_risk = bool(vix_val is not None and vix_val >= VIX_NORMAL_MAX)
 
                 confirmation_bonus = 0
                 divergence_bonus = 0

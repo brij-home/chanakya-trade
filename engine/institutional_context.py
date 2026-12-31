@@ -173,10 +173,11 @@ def build_institutional_context(
                 or abs(cpr_ctx.tc - cpr_ctx.bc) / max(1.0, cpr_ctx.pivot) * 100.0
             )
             cpr_ctx.is_narrow_cpr = bool(c_dict.get("is_narrow", cpr_ctx.cpr_width_pct <= 0.15))
+            is_wide_flag = bool(c_dict.get("is_wide", cpr_ctx.cpr_width_pct >= 0.40))
             cpr_ctx.cpr_regime = (
                 "NARROW_CPR"
                 if cpr_ctx.is_narrow_cpr
-                else ("WIDE_CPR" if cpr_ctx.cpr_width_pct >= 0.35 else "AVERAGE_CPR")
+                else ("WIDE_CPR" if is_wide_flag else "AVERAGE_CPR")
             )
             cpr_ctx.pdh = dl.pdh
             cpr_ctx.pdl = dl.pdl

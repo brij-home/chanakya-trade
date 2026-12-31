@@ -1597,6 +1597,7 @@ class AutoAlert:
             "INVALIDATED",
             "EXPIRED",
             "COMPLETED",
+            "SETUP_DISQUALIFIED",
         )
         if new_stage not in valid_stages and not hasattr(self, "_custom_stages"):
             return False
@@ -2165,7 +2166,7 @@ class AutoAlert:
         sl = getattr(self, "initial_stop_loss", None) or self.stop_loss
         if t2 and ep and sl and ep != sl:
             risk = abs(ep - sl)
-            is_expanding_up = t2 > ep
+            is_expanding_up = True if is_opt else (t2 > ep)
             if t3_num is not None:
                 if is_expanding_up and t3_num > t2:
                     return t3_num

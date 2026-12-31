@@ -221,15 +221,19 @@ def compute_orthogonal_score(
             score_sum += w * val
             avail += 1
 
-    if avail == 0 or w_sum <= 0.0:
+    if avail < 2 or w_sum <= 0.0:
+        # Never emit high conviction from a single pillar (missing-data renormalization inflation)
         composite: Optional[float] = None
         raw_conf: Optional[int] = None
         final_conf: Optional[int] = None
     else:
         composite = round(score_sum / w_sum, 4)
-        # Map directional alignment in [-1, +1] symmetrically to [0, 100]
-        aligned = (composite * sign) if sign != 0.0 else (1.0 - abs(composite))
-        raw_conf = int(round(max(0.0, min(100.0, 50.0 + 45.0 * aligned))))
+        # Map directional alignment in [-1, +1] symmetrically to [0, 100]; cap neutral at 80
+        if sign != 0.0:
+            aligned = composite * sign
+            raw_conf = int(round(max(0.0, min(100.0, 50.0 + 45.0 * aligned))))
+        else:
+            raw_conf = int(round(max(0.0, min(80.0, 50.0 + 30.0 * (1.0 - abs(composite))))))
         final_conf = apply_cb_discount_last(raw_conf, cb_multiplier)
 
     struct, reason = route_optimal_structure(

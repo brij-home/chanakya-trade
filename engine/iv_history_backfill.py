@@ -48,17 +48,20 @@ def black76_option_price(
     sigma: float,
     *,
     option_type: str = "CE",
-    risk_free_rate: float = 0.065,
+    risk_free_rate: Optional[float] = None,
 ) -> float:
     """Compute exact unrounded Black-76 European option price from decimal sigma."""
+    from config.constants import RISK_FREE_RATE
+
+    rf = RISK_FREE_RATE if risk_free_rate is None else float(risk_free_rate)
     if forward <= 0 or strike <= 0 or dte_days <= 0 or sigma <= 0:
         is_call = str(option_type).upper().strip() in ("CE", "CALL", "C")
         intrinsic = max(0.0, forward - strike) if is_call else max(0.0, strike - forward)
-        return intrinsic * math.exp(-risk_free_rate * max(0.0, dte_days) / 365.0)
+        return intrinsic * math.exp(-rf * max(0.0, dte_days) / 365.0)
 
     t_years = float(dte_days) / 365.0
     sqrt_t = math.sqrt(t_years)
-    df = math.exp(-risk_free_rate * t_years)
+    df = math.exp(-rf * t_years)
     d1 = (math.log(forward / strike) + 0.5 * sigma * sigma * t_years) / (sigma * sqrt_t)
     d2 = d1 - sigma * sqrt_t
     is_call = str(option_type).upper().strip() in ("CE", "CALL", "C")
@@ -778,14 +781,7 @@ def backfill_priority_iv_universe(
     target_min_sessions: int = 25,
 ) -> dict[str, Any]:
     """Bounded backfill across core index and top stock F&O symbols."""
-    targets = symbols or [
-        "NIFTY",
-        "BANKNIFTY",
-        "SENSEX",
-        "RELIANCE",
-        "HDFCBANK",
-        "ICICIBANK",
-    ]
+    targets = symbols or ["NIFTY", "BANKNIFTY", "SENSEX", "RELIANCE", "HDFCBANK", "ICICIBANK"]
     results: dict[str, Any] = {}
     total_persisted = 0
     for sym in targets:
