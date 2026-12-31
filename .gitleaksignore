@@ -1,0 +1,27 @@
+# Verified historical false-positive gitleaks fingerprints (audited 2026-12-31).
+# Every entry below was inspected in git history and confirmed to be a test fixture,
+# dummy idempotency/CSRF string, localStorage key, or empty .env.example template.
+# Do NOT add real credentials here. New commits remain fully scanned.
+
+74c144a0f46139a529027b5ccf1956a50b60cd24:tests/test_ram_first_cache_truth_invariants.py:generic-api-key:223
+c5d02babedbd5cea06ff0b4792656388f29b9537:tests/test_phase_d_wiring_and_chaos.py:generic-api-key:181
+fb3be325a4383e7aef2976b4cba6d51c9145e298:tests/test_dec2026_signal_desk_hardening.py:generic-api-key:1369
+133def7fc0e32f961f7906be699467a5397a2d18:tests/test_sessions_csrf_and_postbacks.py:generic-api-key:50
+932dd738d26fa7e377ebe1a3cbfdeba75cdafe55:tests/test_order_lifecycle.py:generic-api-key:562
+932dd738d26fa7e377ebe1a3cbfdeba75cdafe55:tests/test_order_lifecycle.py:generic-api-key:565
+143c68c21d009b9dd45ce634662647b3c4bb8712:macos-app/src/renderer/src/store/notificationStore.js:generic-api-key:3
+d5325fe5572fec613c572e9a012d3e74cbb690e5:.env.example:generic-api-key:197
+2352895fdfabf76269e7911b4fe563deced63f68:tests/test_broker_mstock.py:generic-api-key:32
+2352895fdfabf76269e7911b4fe563deced63f68:tests/test_broker_mstock.py:generic-api-key:39
+2352895fdfabf76269e7911b4fe563deced63f68:tests/test_broker_mstock.py:generic-api-key:41
+52e1105585cf640e61ef1ed657a57d7548a8715e:tests/conftest.py:generic-api-key:29
+52e1105585cf640e61ef1ed657a57d7548a8715e:tests/test_csrf_integration.py:generic-api-key:46
+52e1105585cf640e61ef1ed657a57d7548a8715e:tests/test_csrf_integration.py:generic-api-key:67
+52e1105585cf640e61ef1ed657a57d7548a8715e:tests/test_csrf_and_security.py:generic-api-key:38
+28bf21a1ad98dd78e091601ccaee620d4bc0bf2c:tests/test_order_lifecycle.py:generic-api-key:47
+28bf21a1ad98dd78e091601ccaee620d4bc0bf2c:tests/test_order_lifecycle.py:generic-api-key:63
+016e0373b0e38375f841d9380b6ccb390fd7263f:tests/test_order_lifecycle.py:generic-api-key:16
+016e0373b0e38375f841d9380b6ccb390fd7263f:tests/test_order_lifecycle.py:generic-api-key:20
+016e0373b0e38375f841d9380b6ccb390fd7263f:tests/test_order_lifecycle.py:generic-api-key:28
+2ea4d337f81d60990e95099a3e7f27f1a5332af8:tests/test_onboarding.py:generic-api-key:148
+2ea4d337f81d60990e95099a3e7f27f1a5332af8:tests/test_p0_fixes.py:generic-api-key:298
