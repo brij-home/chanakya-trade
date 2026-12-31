@@ -719,7 +719,30 @@ class FyersExpiredIngestor:
                     "include_oi": int(bool(include_oi)),
                     "include_greeks": int(effective_greeks),
                 }
-                raw_resp = raw_sdk.fno_historical_data(payload)
+                raw_resp = None
+                for _attempt in range(2):
+                    try:
+                        raw_resp = raw_sdk.fno_historical_data(payload)
+                        break
+                    except Exception as exc_sdk:
+                        if _attempt == 0:
+                            logger.warning(
+                                "[ExpiredIngestor] Transient error fetching %s (%s..%s): %s — retrying",
+                                fyers_sym,
+                                c_start.isoformat(),
+                                c_end.isoformat(),
+                                exc_sdk,
+                            )
+                            time.sleep(1.0)
+                        else:
+                            logger.warning(
+                                "[ExpiredIngestor] Expired F&O fetch failed %s (%s..%s): %s",
+                                fyers_sym,
+                                c_start.isoformat(),
+                                c_end.isoformat(),
+                                exc_sdk,
+                            )
+                            raw_resp = {"s": "error", "message": str(exc_sdk)}
                 st, chunk_df = parse_expired_fno_candles_response(
                     raw_resp,
                     request_greeks=effective_greeks,

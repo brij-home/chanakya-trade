@@ -374,7 +374,12 @@ class FyersHistoryMixin:
             if range_from > range_to:
                 range_from, range_to = range_to, range_from
 
-            max_chunk_days = 25 if resolution.endswith("S") else 90
+            if resolution.endswith("S"):
+                max_chunk_days = 25
+            elif resolution in ("1", "2", "3", "5", "10", "15") and (include_oi or request_greeks):
+                max_chunk_days = 30
+            else:
+                max_chunk_days = 90
             chunks: list[tuple[datetime, datetime]] = []
             cursor = range_from
             while cursor <= range_to:

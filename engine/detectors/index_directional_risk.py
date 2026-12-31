@@ -34,6 +34,7 @@ def compute_coherent_option_risk(
     pct_risk: float,
     min_risk: float,
     now_dt: Optional[datetime] = None,
+    max_risk_pct: float = 0.30,
 ) -> dict[str, Any]:
     """Compute L2-ask entry anchor and VIX x |Delta| x ATR x Spot-Structure coherent scalp SL/targets."""
     from engine.detectors.index_option_common import calibrate_index_option_risk_and_targets
@@ -124,6 +125,7 @@ def compute_coherent_option_risk(
         ask=ask if ask > 0 else None,
         default_risk_pct=pct_risk,
         preserve_raw_risk=bool(atr_5m <= 0),
+        max_risk_pct=max_risk_pct,
     )
     return {
         "entry_anchor": entry_anchor,

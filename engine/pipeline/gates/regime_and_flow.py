@@ -755,52 +755,33 @@ def run_regime_and_flow_gates(ctx: Tier1Context) -> tuple[bool, str, dict[str, b
             alert.metrics["skew_wing_bias"] = compute_skew_aware_wing_bias(_m_d.get("iv_skew_25d"))
     except Exception as _exc_adapt:
         logger.debug("[regime_and_flow] Adaptive advisory skipped: %s", _exc_adapt)
-    if "act_plan" in locals():
-        ctx.act_plan = locals()["act_plan"]
-    if "alert_time" in locals():
-        ctx.alert_time = locals()["alert_time"]
-    if "atype" in locals():
-        ctx.atype = locals()["atype"]
-    if "clean_sym" in locals():
-        ctx.clean_sym = locals()["clean_sym"]
-    if "clean_ts" in locals():
-        ctx.clean_ts = locals()["clean_ts"]
-    if "direction" in locals():
-        ctx.direction = locals()["direction"]
-    if "flags" in locals():
-        ctx.flags = locals()["flags"]
-    if "is_breakout_type" in locals():
-        ctx.is_breakout_type = locals()["is_breakout_type"]
-    if "is_bull" in locals():
-        ctx.is_bull = locals()["is_bull"]
-    if "is_option_premium_levels" in locals():
-        ctx.is_option_premium_levels = locals()["is_option_premium_levels"]
-    if "is_pullback" in locals():
-        ctx.is_pullback = locals()["is_pullback"]
-    if "is_pullback_attr" in locals():
-        ctx.is_pullback_attr = locals()["is_pullback_attr"]
-    if "is_spread" in locals():
-        ctx.is_spread = locals()["is_spread"]
-    if "is_test_runner" in locals():
-        ctx.is_test_runner = locals()["is_test_runner"]
-    if "is_thrust" in locals():
-        ctx.is_thrust = locals()["is_thrust"]
-    if "ltp" in locals():
-        ctx.ltp = locals()["ltp"]
-    if "metrics" in locals():
-        ctx.metrics = locals()["metrics"]
-    if "metrics_d" in locals():
-        ctx.metrics_d = locals()["metrics_d"]
-    if "rvol_val" in locals():
-        ctx.rvol_val = locals()["rvol_val"]
-    if "s" in locals():
-        ctx.s = locals()["s"]
-    if "sig" in locals():
-        ctx.sig = locals()["sig"]
-    if "u_spot" in locals():
-        ctx.u_spot = locals()["u_spot"]
-    if "u_vwap" in locals():
-        ctx.u_vwap = locals()["u_vwap"]
-    if "underlying_idx" in locals():
-        ctx.underlying_idx = locals()["underlying_idx"]
+    _loc = locals()
+    for _k in (
+        "act_plan",
+        "alert_time",
+        "atype",
+        "clean_sym",
+        "clean_ts",
+        "direction",
+        "flags",
+        "is_breakout_type",
+        "is_bull",
+        "is_option_premium_levels",
+        "is_pullback",
+        "is_pullback_attr",
+        "is_spread",
+        "is_test_runner",
+        "is_thrust",
+        "ltp",
+        "metrics",
+        "metrics_d",
+        "rvol_val",
+        "s",
+        "sig",
+        "u_spot",
+        "u_vwap",
+        "underlying_idx",
+    ):
+        if _k in _loc:
+            setattr(ctx, _k, _loc[_k])
     return True, "", flags

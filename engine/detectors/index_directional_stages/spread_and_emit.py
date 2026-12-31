@@ -680,6 +680,9 @@ def run_spread_and_emit(spec: DirectionSpec, st: DirectionalEvalState) -> bool:
         )
         if stage == "PRIMED" and p_sl_trig > 0:
             eff_trig_opt = p_sl_trig
+    # Ensure breakout triggers never sit strictly above the no-chase ceiling (prevents guaranteed self-veto on ignition)
+    if opt_ltp > 0 and eff_trig_opt > 0 and not is_limit_pb and eff_trig_opt > opt_ltp:
+        no_chase_lvl = round(max(opt_ltp, eff_trig_opt) * 1.035, 1)
 
     pb_sigs = (
         ("PDL_DEMAND_REJECTION", "CPR_DEMAND_BOUNCE", "TREND_PULLBACK_RECLAIM", "DEMAND_ZONE_SWEEP")
@@ -1098,6 +1101,7 @@ def run_spread_and_emit(spec: DirectionSpec, st: DirectionalEvalState) -> bool:
             "target_1": f"₹{t1_prem:,.2f}",
             "target": f"₹{t1_prem:,.2f} (+{t1_pct:.0f}%)",
             "target_2": f"₹{t2_prem:,.2f}",
+            "target_3": f"₹{t3_prem:,.2f}",
             "target_moonshot": f"₹{t3_prem:,.2f}",
             "stop_loss": f"₹{sl_prem:,.2f}",
             "risk_reward": rr_str,
@@ -1147,6 +1151,7 @@ def run_spread_and_emit(spec: DirectionSpec, st: DirectionalEvalState) -> bool:
                 "sl_premium": sl_prem,
                 "t1_premium": t1_prem,
                 "t2_premium": t2_prem,
+                "t3_premium": t3_prem,
                 "lot_size": st.lot_sz,
             },
             "regime_verdict": regime_verdict,

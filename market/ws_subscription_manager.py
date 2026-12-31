@@ -1270,6 +1270,13 @@ class WsSubscriptionManager:
         except Exception as e_fno:
             logger.debug(f"[WsSubManager] FNO_EQUITY_SYMBOLS lookup skipped: {e_fno}")
             fno_set = set()
+        try:
+            from market.rule_schedule import FNO_SCHEDULED_ADDITIONS
+
+            scheduled_fno_set = {str(s).upper().strip() for s in FNO_SCHEDULED_ADDITIONS}
+        except Exception as e_sched:
+            logger.debug(f"[WsSubManager] FNO_SCHEDULED_ADDITIONS lookup skipped: {e_sched}")
+            scheduled_fno_set = set()
 
         with self._lock:
             all_syms = self._core_symbols | set(self._dynamic_symbols.keys())
@@ -1300,7 +1307,7 @@ class WsSubscriptionManager:
                     bare = su.split(":", 1)[1].rsplit("-", 1)[0]
                     if bare in fno_set:
                         self._purposes[su] = "FNO_STOCK"
-                    elif allows_context_symbol(su):
+                    elif bare in scheduled_fno_set or allows_context_symbol(su):
                         self._purposes[su] = "CONTEXT_CASH"
                     else:
                         self._purposes[su] = "UNKNOWN_LEGACY"

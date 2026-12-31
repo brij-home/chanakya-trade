@@ -130,9 +130,11 @@ def _from_yfinance(nifty_spot: Optional[float]) -> Optional[GiftNiftySnapshot]:
             t = yf.Ticker(ticker_sym)
             info = t.fast_info  # faster than full .info
 
-            # fast_info has: last_price, previous_close, day_high, day_low
+            from market.yfinance_provider import extract_fast_info_prev_close
+
+            # fast_info has: last_price, regular_market_previous_close, previous_close, day_high, day_low
             ltp = getattr(info, "last_price", None)
-            prev = getattr(info, "previous_close", None)
+            prev = extract_fast_info_prev_close(info) or None
 
             if ltp is None or ltp == 0:
                 continue

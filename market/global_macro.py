@@ -249,10 +249,12 @@ def fetch_global_macro_report(
             def _fetch_macro_tick(item):
                 k, (ticker, *_) = item
                 try:
+                    from market.yfinance_provider import extract_fast_info_prev_close
+
                     t = yf.Ticker(ticker)
                     info = t.fast_info
                     ltp = getattr(info, "last_price", None)
-                    prev = getattr(info, "previous_close", None)
+                    prev = extract_fast_info_prev_close(info) or None
                     if ltp is not None and prev is not None and prev > 0:
                         chg = ltp - prev
                         chg_pct = (chg / prev) * 100.0

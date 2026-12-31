@@ -145,7 +145,7 @@ def get_macro_snapshot() -> MacroSnapshot:
         logger.debug(f"[market.macro] Non-fatal exception suppressed: {e_suppressed}")
 
     try:
-        from market.yfinance_provider import _get_yf
+        from market.yfinance_provider import _get_yf, extract_fast_info_prev_close
 
         snap = MacroSnapshot()
 
@@ -155,7 +155,7 @@ def get_macro_snapshot() -> MacroSnapshot:
             t = yf.Ticker("INR=X")
             info = t.fast_info
             snap.usdinr = float(info.get("lastPrice", 0) or info.get("last_price", 0) or 0)
-            prev = float(info.get("previousClose", 0) or info.get("previous_close", 0) or 0)
+            prev = extract_fast_info_prev_close(info)
             if snap.usdinr and prev:
                 snap.usdinr_change = round((snap.usdinr - prev) / prev * 100, 2)
         except Exception as e_suppressed:
@@ -166,7 +166,7 @@ def get_macro_snapshot() -> MacroSnapshot:
             t = yf.Ticker("BZ=F")
             info = t.fast_info
             snap.crude_oil = float(info.get("lastPrice", 0) or info.get("last_price", 0) or 0)
-            prev = float(info.get("previousClose", 0) or info.get("previous_close", 0) or 0)
+            prev = extract_fast_info_prev_close(info)
             if snap.crude_oil and prev:
                 snap.crude_change = round((snap.crude_oil - prev) / prev * 100, 2)
         except Exception as e_suppressed:
@@ -177,7 +177,7 @@ def get_macro_snapshot() -> MacroSnapshot:
             t = yf.Ticker("GC=F")
             info = t.fast_info
             snap.gold = float(info.get("lastPrice", 0) or info.get("last_price", 0) or 0)
-            prev = float(info.get("previousClose", 0) or info.get("previous_close", 0) or 0)
+            prev = extract_fast_info_prev_close(info)
             if snap.gold and prev:
                 snap.gold_change = round((snap.gold - prev) / prev * 100, 2)
         except Exception as e_suppressed:
@@ -188,7 +188,7 @@ def get_macro_snapshot() -> MacroSnapshot:
             t = yf.Ticker("^TNX")
             info = t.fast_info
             snap.us_10y = float(info.get("lastPrice", 0) or info.get("last_price", 0) or 0)
-            prev = float(info.get("previousClose", 0) or info.get("previous_close", 0) or 0)
+            prev = extract_fast_info_prev_close(info)
             if snap.us_10y and prev:
                 snap.us_10y_change = round((snap.us_10y - prev) * 100, 1)  # bps
         except Exception as e_suppressed:
@@ -199,7 +199,7 @@ def get_macro_snapshot() -> MacroSnapshot:
             t = yf.Ticker("DX-Y.NYB")
             info = t.fast_info
             snap.dxy = float(info.get("lastPrice", 0) or info.get("last_price", 0) or 0)
-            prev = float(info.get("previousClose", 0) or info.get("previous_close", 0) or 0)
+            prev = extract_fast_info_prev_close(info)
             if snap.dxy and prev:
                 snap.dxy_change = round((snap.dxy - prev) / prev * 100, 2)
         except Exception as e_suppressed:
@@ -210,7 +210,7 @@ def get_macro_snapshot() -> MacroSnapshot:
             t = yf.Ticker("NG=F")
             info = t.fast_info
             snap.natural_gas = float(info.get("lastPrice", 0) or info.get("last_price", 0) or 0)
-            prev = float(info.get("previousClose", 0) or info.get("previous_close", 0) or 0)
+            prev = extract_fast_info_prev_close(info)
             if snap.natural_gas and prev:
                 snap.natural_gas_change = round((snap.natural_gas - prev) / prev * 100, 2)
         except Exception as e_suppressed:

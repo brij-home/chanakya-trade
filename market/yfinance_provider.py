@@ -38,7 +38,7 @@ from __future__ import annotations
 from config.constants import IST_ZONE
 
 from datetime import datetime
-from typing import Optional
+from typing import Any, Optional
 
 from brokers.base import Quote
 
@@ -516,6 +516,41 @@ def _get_usdinr_rate() -> float:
     return rate
 
 
+def extract_fast_info_prev_close(info: Any) -> float:
+    """Read previous close from yfinance fast_info without triggering failing history(5d) fallbacks.
+
+    Commodity futures (GC=F, BZ=F, CL=F, SI=F, etc.) often return None for ``previous_close``
+    while internally firing a failing ``history(period='5d')`` call that logs an ERROR, even
+    though ``regular_market_previous_close`` already holds the valid prior close.
+    """
+    import math
+    from numbers import Real
+
+    if info is None:
+        return 0.0
+    keys = (
+        "regularMarketPreviousClose",
+        "regular_market_previous_close",
+        "previousClose",
+        "previous_close",
+    )
+    for k in keys:
+        try:
+            val = info.get(k) if hasattr(info, "get") else None
+        except Exception:
+            val = None
+        if not (isinstance(val, Real) and not isinstance(val, bool)):
+            try:
+                val = getattr(info, k, None)
+            except Exception:
+                val = None
+        if isinstance(val, Real) and not isinstance(val, bool):
+            fval = float(val)
+            if math.isfinite(fval) and fval > 0.0:
+                return fval
+    return 0.0
+
+
 def yf_get_quote(symbol: str, exchange: str = "NSE") -> Quote:
     """
     Get a live quote for a single stock/index with in-memory caching.
@@ -556,7 +591,7 @@ def yf_get_quote(symbol: str, exchange: str = "NSE") -> Quote:
         info = t.fast_info
 
         last_price = float(info.get("lastPrice", 0) or info.get("last_price", 0) or 0)
-        prev_close = float(info.get("previousClose", 0) or info.get("previous_close", 0) or 0)
+        prev_close = extract_fast_info_prev_close(info)
         open_price = float(info.get("open", 0) or 0)
         day_high = float(info.get("dayHigh", 0) or info.get("day_high", 0) or 0)
         day_low = float(info.get("dayLow", 0) or info.get("day_low", 0) or 0)

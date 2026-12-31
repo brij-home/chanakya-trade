@@ -170,6 +170,18 @@ async def api_fyers_budget():
         cached_vwap_count = get_vwap_session_cache().get_cached_count()
         ws_diag = ws_mgr.get_diagnostics()
         compute_worker_meta = None
+        ws_subs = {
+            "total_count": len(all_subs),
+            "max_limit": ws_mgr._max_subscriptions,
+            "core_count": ws_diag.get("core_count", 0),
+            "dynamic_count": ws_diag.get("dynamic_count", 0),
+            "utilization_pct": ws_diag.get("utilization_pct", 0.0),
+            "anchored_spots": ws_diag.get("anchored_spots", {}),
+            "by_purpose": ws_diag.get("by_purpose", {}),
+            "retained_out_of_scope_symbols": ws_diag.get("retained_out_of_scope_symbols", []),
+            "telemetry_source": "LOCAL",
+            "symbols": all_subs,
+        }
         if get_process_role() == "control":
             try:
                 from engine.compute_telemetry import (
@@ -187,6 +199,22 @@ async def api_fyers_budget():
                     cached_vwap_count = max(
                         int(cached_vwap_count or 0), int(comp.get("vwap_cached_count") or 0)
                     )
+                    comp_ws = comp.get("ws_diagnostics")
+                    if isinstance(comp_ws, dict) and int(comp_ws.get("total_subscribed") or 0) > 0:
+                        ws_subs.update(
+                            total_count=int(comp_ws["total_subscribed"]),
+                            max_limit=int(comp_ws.get("max_capacity", ws_mgr._max_subscriptions)),
+                            core_count=comp_ws.get("core_count", 0),
+                            dynamic_count=comp_ws.get("dynamic_count", 0),
+                            utilization_pct=comp_ws.get("utilization_pct", 0.0),
+                            anchored_spots=comp_ws.get("anchored_spots", {}),
+                            by_purpose=comp_ws.get("by_purpose", {}),
+                            retained_out_of_scope_symbols=comp_ws.get(
+                                "retained_out_of_scope_symbols", []
+                            ),
+                            telemetry_source="SPLIT_COMPUTE",
+                            symbols=list(comp_ws.get("recent_symbols") or []),
+                        )
                     compute_worker_meta = {
                         "active": True,
                         "pid": comp.get("pid"),
@@ -194,24 +222,13 @@ async def api_fyers_budget():
                     }
             except Exception as e_ct:
                 logger.debug(f"[FyersBudget] Compute telemetry merge skipped: {e_ct}")
-
         out = {
             "status": "HEALTHY" if not cb_diag["is_tripped"] else "DEGRADED",
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "rate_gate": rate_diag,
             "circuit_breaker": cb_diag,
-            "websocket_subscriptions": {
-                "total_count": len(all_subs),
-                "max_limit": ws_mgr._max_subscriptions,
-                "core_count": ws_diag.get("core_count", 0),
-                "dynamic_count": ws_diag.get("dynamic_count", 0),
-                "utilization_pct": ws_diag.get("utilization_pct", 0.0),
-                "anchored_spots": ws_diag.get("anchored_spots", {}),
-                "symbols": all_subs,
-            },
-            "vwap_session_cache": {
-                "cached_symbols_count": cached_vwap_count,
-            },
+            "websocket_subscriptions": ws_subs,
+            "vwap_session_cache": {"cached_symbols_count": cached_vwap_count},
         }
         if compute_worker_meta is not None:
             out["compute_worker"] = compute_worker_meta
@@ -718,16 +735,9 @@ async def get_system_regime():
                 elif q_obj is None:
                     q_obj = q_map
             if q_obj is not None:
-                raw_chg = (
-                    q_obj.get("change_pct")
-                    if isinstance(q_obj, dict)
-                    else getattr(q_obj, "change_pct", None)
-                )
-                raw_spot = (
-                    q_obj.get("last_price")
-                    if isinstance(q_obj, dict)
-                    else getattr(q_obj, "last_price", None)
-                )
+                is_q_dict = isinstance(q_obj, dict)
+                _qg = (lambda k: q_obj.get(k)) if is_q_dict else (lambda k: getattr(q_obj, k, None))
+                raw_chg, raw_spot = _qg("change_pct"), _qg("last_price")
                 if raw_chg is not None:
                     nifty_chg_pct = float(raw_chg)
                 if raw_spot is not None and float(raw_spot) > 0:
@@ -744,10 +754,8 @@ async def get_system_regime():
             if df_5m is not None and len(df_5m) >= 20:
                 feats = compute_shared_features("NIFTY", df_5m, timeframe="5m")
                 if isinstance(feats, dict) and feats.get("status") == "AVAILABLE":
-                    adx_14 = feats.get("adx_14")
-                    chop_14 = feats.get("chop_14")
-                    ema_slope_atr = feats.get("ema20_slope_atr")
-                    rsi_14 = feats.get("rsi_14")
+                    adx_14, chop_14 = feats.get("adx_14"), feats.get("chop_14")
+                    ema_slope_atr, rsi_14 = feats.get("ema20_slope_atr"), feats.get("rsi_14")
                     obi_cvd_div = feats.get("obi_cvd_divergence")
         except Exception as exc_fb:
             logger.debug("[API] NIFTY 5m regime feature hydration skipped: %s", exc_fb)

@@ -422,12 +422,21 @@ class DataSyncScheduler:
                 except Exception as exc_pit:
                     logger.debug("[DataSync] PIT F&O membership refresh note: %s", exc_pit)
             total_rows = sum(int(getattr(v, "rows_written", 0) or 0) for v in (res or {}).values())
+            seg_failures = []
+            for seg_key, seg_res in (res or {}).items():
+                seg_status = getattr(seg_res, "status", "UNKNOWN")
+                if seg_status != "OK":
+                    seg_errs = getattr(seg_res, "errors", None) or []
+                    err_txt = str(seg_errs[0])[:100] if seg_errs else seg_status
+                    seg_failures.append(f"{seg_key}:{seg_status}({err_txt})")
+            err_summary = "; ".join(seg_failures)[:360] if seg_failures else ""
             self._record_run(
                 "sync_daily_udiff_bhavcopy",
                 today_str,
                 out_status,
                 rows_ok=total_rows,
                 rows_failed=max(0, len(res or {}) - ok_count),
+                error_summary=err_summary,
             )
             return {
                 "status": out_status,
