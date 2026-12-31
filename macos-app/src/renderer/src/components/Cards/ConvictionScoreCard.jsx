@@ -240,7 +240,7 @@ export default function ConvictionScoreCard({
                verdict === 'MODERATE' ? '⚠️ MODERATE' : '🛑 WAIT / STAND DOWN'}
             </span>
             <span className={`text-[11px] font-bold px-1.5 py-0.5 rounded border ${posSizeBadge[posSize] ?? posSizeBadge.FLAT}`}>
-              {posSize === '2X' ? '⚡ 2× Sizing' :
+              {posSize === '2X' ? '✓ Normal Cap (Uncalibrated)' :
                posSize === 'NORMAL' ? '✓ Normal Sizing' :
                posSize === 'HALF' ? '½ Sizing' : 'Flat / No Trade'}
             </span>

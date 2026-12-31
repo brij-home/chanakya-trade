@@ -20,6 +20,7 @@
       "preset": "none",
       "correctness": {
         "useHookAtTopLevel": "error",
+        "noUndeclaredVariables": "error",
         "noUnusedVariables": "warn",
         "noUnusedImports": "warn"
       }

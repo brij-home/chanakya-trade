@@ -2,6 +2,7 @@ import React from 'react'
 import { describe, it, expect, vi, beforeEach, beforeAll } from 'vitest'
 import { render, screen, fireEvent, act } from '@testing-library/react'
 import Tooltip, { HelpHint, InfoBadge } from '../renderer/src/components/UI/Tooltip'
+import MetricExplainerModal from '../renderer/src/components/Modals/MetricExplainerModal'
 import { METRIC_ENCYCLOPEDIA } from '../renderer/src/data/metricEncyclopedia'
 import { loadMetricEncyclopedia } from '../renderer/src/data/dataLoaders'
 import { useInspectorStore } from '../renderer/src/store/inspectorStore'
@@ -180,6 +181,20 @@ describe('Plain-English Financial & Technical Term Tooltips & Decision Guidance'
       const state = useInspectorStore.getState()
       expect(state.isOpen).toBe(true)
       expect(state.activeMetric.key).toBe('sharpe_ratio')
+    })
+  })
+
+  describe('MetricExplainerModal Component', () => {
+    it('renders active metric details from useInspectorStore without ReferenceError and closes cleanly', () => {
+      useInspectorStore.getState().openInspector('gex', { symbol: 'NIFTY', price: 25100 })
+      render(<MetricExplainerModal />)
+
+      expect(screen.getByText(METRIC_ENCYCLOPEDIA.gex.title)).toBeTruthy()
+      expect(screen.getByText(METRIC_ENCYCLOPEDIA.gex.explanation)).toBeTruthy()
+      expect(screen.getAllByText('NIFTY', { exact: true }).length).toBeGreaterThanOrEqual(1)
+
+      fireEvent.click(screen.getByTitle('Close (Esc)'))
+      expect(useInspectorStore.getState().isOpen).toBe(false)
     })
   })
 })

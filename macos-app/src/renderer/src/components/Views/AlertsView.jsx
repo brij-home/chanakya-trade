@@ -774,8 +774,8 @@ function AlertsViewInner({ onOpenOrderTicket, defaultDensity = 'expanded' }) {
       }
       // Do NOT call loadAutoAlerts() here — SSE stream will deliver new alerts in-place.
       // If the scan returned nothing, the empty state is correct; no REST re-fetch needed.
-      setHorizonFilter('SWING_ALL')
-      setViewMode('ACTIVE')
+      setSelectedHorizon('SWING_ALL')
+      setAutoViewMode('ACTIVE')
     } catch (_) {
     } finally {
       setScanningSwing(false)
@@ -794,8 +794,8 @@ function AlertsViewInner({ onOpenOrderTicket, defaultDensity = 'expanded' }) {
       if (Array.isArray(fresh) && fresh.length > 0) {
         setAutoAlerts((prev) => mergeAlertsInPlace(prev, fresh))
       }
-      setHorizonFilter('SWING_ALL')
-      setViewMode('ACTIVE')
+      setSelectedHorizon('SWING_ALL')
+      setAutoViewMode('ACTIVE')
     } catch (_) {
     } finally {
       setScanningSwing(false)
