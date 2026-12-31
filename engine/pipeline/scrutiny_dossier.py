@@ -51,8 +51,9 @@ def compile_predatory_pipeline_dossier(alert: Any, flags: dict[str, Any]) -> dic
         or 0.0
     )
 
-    risk_pts = abs(ltp - sl) if sl > 0 else 1.0
-    reward_pts = abs(t1 - ltp) if t1 > 0 else 2.5
+    # Never fabricate reward_pts=2.5 / risk_pts=1.0 when SL or T1 is absent
+    risk_pts = abs(ltp - sl) if (ltp > 0 and sl > 0) else 0.0
+    reward_pts = abs(t1 - ltp) if (ltp > 0 and t1 > 0) else 0.0
 
     # Coordinate Consistency: When an executable spread or option plan is attached,
     # compute Sniper R:R and Expected Value (EV) in that exact ticket's payoff space
@@ -177,21 +178,32 @@ def compile_predatory_pipeline_dossier(alert: Any, flags: dict[str, Any]) -> dic
     tiger_status = "KILL_ZONE_LOCKED" if in_kill_zone else "STALKING_COIL"
     squeeze_phase = metrics.get("squeeze_state") or flags.get("squeeze_state") or "SQUEEZE_ON"
 
-    # 3. 🧠 CHANAKYA
-    wick_ratio = float(
-        metrics.get("upper_wick_ratio", 0.0) or metrics.get("upper_wick_pct", 0.0) or 0.0
-    )
+    # 3. 🧠 CHANAKYA (direction-symmetric wick rejection: upper wick for longs, lower wick for shorts)
+    if is_bearish_dir:
+        wick_ratio = float(
+            metrics.get("lower_wick_ratio", 0.0) or metrics.get("lower_wick_pct", 0.0) or 0.0
+        )
+    else:
+        wick_ratio = float(
+            metrics.get("upper_wick_ratio", 0.0) or metrics.get("upper_wick_pct", 0.0) or 0.0
+        )
     oi_clear = flags.get("obstacle_runway_clear", True) and not flags.get(
         "trap_immediate_resistance", False
     )
     theta_safe = not flags.get("trap_afternoon_0dte", False)
     chanakya_de_trapped = (wick_ratio < 0.40) and oi_clear and theta_safe
 
-    # 4. 🎯 SNIPER & Mathematical Expected Value (EV >= +0.85R)
+    # 4. 🎯 SNIPER & Mathematical Expected Value (EV >= +0.85R) — direction-symmetric chase %
     no_chase_ok = flags.get("no_chase", True)
-    chase_pct = (
-        round(((ltp / trigger) - 1.0) * 100.0, 2) if (trigger > 0 and ltp >= trigger) else 0.0
-    )
+    if trigger > 0:
+        if is_bearish_dir and ltp <= trigger:
+            chase_pct = round((1.0 - (ltp / trigger)) * 100.0, 2)
+        elif not is_bearish_dir and ltp >= trigger:
+            chase_pct = round(((ltp / trigger) - 1.0) * 100.0, 2)
+        else:
+            chase_pct = 0.0
+    else:
+        chase_pct = 0.0
     sniper_confirmed = (
         rr_val is not None and (rr_val >= 2.0 or flags.get("staged_rr_scaleout", False))
     ) and no_chase_ok
@@ -430,8 +442,13 @@ def compile_predatory_pipeline_dossier(alert: Any, flags: dict[str, Any]) -> dic
         cd_status = "STANDARD_CROSS_DESK_CALIBRATED"
         cd_summary = "Cross-desk inter-market parameters calibrated and approved."
 
+    dossier_status = (
+        "APPROVED_PREDATORY_SANCTIONED"
+        if (is_eagle_aligned and chanakya_de_trapped and sniper_confirmed)
+        else "CAUTION_OR_VETOED"
+    )
     return {
-        "status": "APPROVED_PREDATORY_SANCTIONED",
+        "status": dossier_status,
         "expected_value_r": ev_r,
         "circuit_breaker": cb_summary,
         "session_regime": regime_shift,

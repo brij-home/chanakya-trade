@@ -926,10 +926,8 @@ def evaluate_telegram_apex_gate(
 
         if isinstance(m_d_apex, dict) and m_d_apex.get("composite_confluence_score") is not None:
             try:
-                _comp_val = float(m_d_apex.get("composite_confluence_score"))
-                _conf_score_val = (
-                    max(_conf_score_val, _comp_val) if _conf_score_val is not None else _comp_val
-                )
+                # Never take optimistic max() over competing confluence metrics; use authoritative composite
+                _conf_score_val = float(m_d_apex.get("composite_confluence_score"))
             except (TypeError, ValueError) as e_comp:
                 logger.debug(f"[AutoAlertEngine] Confluence score parse skipped: {e_comp}")
 
@@ -1013,20 +1011,8 @@ def evaluate_telegram_apex_gate(
         reward_pts = (entry_ref - t_ref) if is_short else (t_ref - entry_ref)
 
         if risk_pts > 0 and reward_pts > 0:
+            # Always use actual computed reward/risk geometry — never let a formatted string inflate R:R upward
             rr_ratio = reward_pts / risk_pts
-
-            plan_rr_str = str((getattr(alert, "actionable_plan", {}) or {}).get("risk_reward", ""))
-
-            if "1:" in plan_rr_str:
-                try:
-                    p_rr = float(plan_rr_str.split("1:")[1].split()[0])
-
-                    rr_ratio = max(rr_ratio, p_rr)
-
-                except Exception as e_suppressed:
-                    logger.debug(
-                        f"[AutoAlertEngine] Non-fatal exception suppressed: {e_suppressed}"
-                    )
 
             from engine.drift import get_persisted_min_rr_override
 

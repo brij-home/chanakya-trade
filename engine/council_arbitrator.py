@@ -118,9 +118,12 @@ def _score_alert(alert: object, nifty_posture: str = "NEUTRAL") -> float:
             cb_st = str(getattr(cb_m, "status", "") or "").upper()
             if cb_st == "HALTED":
                 return -1.0
-            cb_mult = float(getattr(cb_m, "confidence_multiplier", 1.0) or 1.0)
+            _raw_cb_m = getattr(cb_m, "confidence_multiplier", 1.0)
+            cb_mult = float(_raw_cb_m) if _raw_cb_m is not None else 1.0
+            if cb_mult <= 0.0:
+                return -1.0
         except Exception:
-            cb_mult = 1.0
+            return -1.0  # Fail closed when breaker status cannot be verified
 
         from config.quant_policy import MWPL_BAN_ENTRY_PCT, VPIN_TOXIC_VETO
 
@@ -143,8 +146,8 @@ def _score_alert(alert: object, nifty_posture: str = "NEUTRAL") -> float:
             + regime_penalty
             + rr_bonus
             + entry_bonus
-        ) * min(1.0, max(0.5, cb_mult))
-        return round(max(10.0, min(100.0, score)), 2)
+        ) * min(1.0, max(0.0, cb_mult))
+        return round(max(0.0, min(100.0, score)), 2)
     except Exception:
         return 50.0
 

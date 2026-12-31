@@ -159,9 +159,16 @@ def _sync_recalibrated_targets(
         alert.metrics["target_3"] = final_tgt
 
 
-def cap_apex_confluence_confidence(alert: Any, candidate_confidence: float) -> int:
-    """Enforce confidence_calibrator caps (HALTED/PROBATION/UNCALIBRATED <3 pillars) on APEX boosts."""
+def cap_apex_confluence_confidence(
+    alert: Any,
+    candidate_confidence: float,
+    *,
+    cb_multiplier: Optional[float] = None,
+    apply_cb: bool = True,
+) -> int:
+    """Enforce confidence_calibrator caps (HALTED/PROBATION/UNCALIBRATED <3 pillars) and apply CB strictly ONCE."""
     max_cap = 98
+    eff_cb_m = cb_multiplier
     try:
         from engine.detector_circuit_breaker import detector_circuit_breaker
 
@@ -174,6 +181,8 @@ def cap_apex_confluence_confidence(alert: Any, candidate_confidence: float) -> i
         if atype:
             dm = detector_circuit_breaker.get_metrics(atype)
             status = str(dm.status)
+            if eff_cb_m is None:
+                eff_cb_m = float(getattr(dm, "confidence_multiplier", 1.0))
             if status == "HALTED":
                 max_cap = min(max_cap, 40)
             elif status == "PROBATION":
@@ -182,8 +191,14 @@ def cap_apex_confluence_confidence(alert: Any, candidate_confidence: float) -> i
                 max_cap = min(max_cap, 84)
     except Exception as exc_cap:
         logger.debug(f"[AutoAlertEngine] APEX confidence cap check skipped: {exc_cap}")
-    base_floor = int(round(float(getattr(alert, "confidence", 0) or 0)))
-    return int(max(min(base_floor, max_cap), min(max_cap, int(round(candidate_confidence)))))
+    cand = int(round(float(candidate_confidence)))
+    if apply_cb and eff_cb_m is not None:
+        m = max(0.0, float(eff_cb_m))
+        if m <= 0.0:
+            return 0
+        if m < 1.0:
+            cand = max(1, int(round(cand * m)))
+    return int(max(0, min(max_cap, cand)))
 
 
 def check_session_runway_gate(alert: Any, *, clean_target: str, is_sim: bool) -> bool:
@@ -1247,9 +1262,25 @@ def evaluate_post_stop_and_quarantine_gates(
                     )
                     active_same_dir.metrics["is_apex_confluence"] = True
                     active_same_dir.metrics["conviction_tier"] = "APEX_CONFLUENCE"
+                    prev_conf = float(active_same_dir.confidence or 0.0)
+                    _details_a = getattr(active_same_dir, "details", None)
+                    _base_a = (
+                        int(_details_a["_raw_base_confidence"])
+                        if isinstance(_details_a, dict)
+                        and _details_a.get("_raw_base_confidence") is not None
+                        else int(active_same_dir.confidence or 0)
+                    )
+                    _details_in = getattr(alert, "details", None)
+                    _base_in = (
+                        int(_details_in["_raw_base_confidence"])
+                        if isinstance(_details_in, dict)
+                        and _details_in.get("_raw_base_confidence") is not None
+                        else int(alert.confidence or 0)
+                    )
                     boosted_conf = cap_apex_confluence_confidence(
                         active_same_dir,
-                        max(active_same_dir.confidence, alert.confidence) + 10,
+                        max(_base_a, _base_in) + 5,
+                        apply_cb=True,
                     )
                     active_same_dir.confidence = boosted_conf
                     existing_signals = set((active_same_dir.metrics or {}).get("signals") or [])
@@ -1285,6 +1316,13 @@ def evaluate_post_stop_and_quarantine_gates(
                             f"[AutoAlertEngine] SSE confluence upgrade broadcast error: {_e_sse}"
                         )
                     engine_owner._save()
+                    from engine.pipeline.engine_parts.admission_dedup_consolidation import (
+                        maybe_dispatch_upgraded_alert_to_telegram,
+                    )
+
+                    maybe_dispatch_upgraded_alert_to_telegram(
+                        engine_owner, active_same_dir, prev_conf, float(boosted_conf)
+                    )
                     return False, is_idx_target
 
                 strike_diff = (

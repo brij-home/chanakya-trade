@@ -535,6 +535,20 @@ class PersonaTrackerEngine:
                     exit_price - entry_price if is_long else entry_price - exit_price, 2
                 )
                 pnl_pct = round((pnl_pts / entry_price) * 100.0, 2) if entry_price > 0 else 0.0
+                # Derive non-zero implied risk distance from realized_r when SL wasn't passed,
+                # and store non-negative mae_r (abs adverse excursion) so episodic_memory accepts it.
+                risk_dist = (
+                    abs(float(exit_price) - float(entry_price)) / abs(float(realized_r))
+                    if abs(float(realized_r)) > 1e-6
+                    and abs(float(exit_price) - float(entry_price)) > 1e-6
+                    else 0.0
+                )
+                if risk_dist <= 0.0:
+                    pm_record["persisted_to_memory"] = False
+                    return pm_record
+                derived_sl = round(
+                    float(entry_price) - risk_dist if is_long else float(entry_price) + risk_dist, 2
+                )
                 ep = TradeEpisode(
                     episode_id=ep_id,
                     session_date=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
@@ -542,13 +556,13 @@ class PersonaTrackerEngine:
                     direction="LONG" if is_long else "SHORT",
                     entry_price=float(entry_price),
                     exit_price=float(exit_price),
-                    stop_loss=float(entry_price),
+                    stop_loss=derived_sl,
                     target_1=float(exit_price),
                     pnl_pts=pnl_pts,
                     pnl_pct=pnl_pct,
                     r_multiple=float(realized_r),
                     mfe_r=max(0.0, float(realized_r)),
-                    mae_r=min(0.0, float(realized_r)),
+                    mae_r=max(0.0, -float(realized_r)),
                     execution_efficiency=1.0 if is_win else 0.0,
                     vix_regime="UNAVAILABLE",
                     day_archetype="UNAVAILABLE",

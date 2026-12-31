@@ -188,7 +188,9 @@ def validate_l2_l3_resting_wall_gate(
                     flags,
                 )
 
-        obi_val = l3_data.get("obi_50") or l3_data.get("obi")
+        obi_val = l3_data.get("obi_50")
+        if obi_val is None:
+            obi_val = l3_data.get("obi")
         if obi_val is not None:
             try:
                 obi_f = float(obi_val)
@@ -218,12 +220,13 @@ def validate_l2_l3_resting_wall_gate(
 
                 vix_mult = 1.0
                 try:
+                    from config.quant_policy import VIX_COMPRESSED_MAX
                     from market.indices import get_vix
 
                     vix_val = get_vix()
                     if vix_val and vix_val >= 20.0:
                         vix_mult = 1.20
-                    elif vix_val and vix_val <= 12.0:
+                    elif vix_val and vix_val <= VIX_COMPRESSED_MAX:
                         vix_mult = 0.85
                 except Exception as e_vix:
                     logger.debug(f"[AlertScrutiny] OBI VIX multiplier fallback: {e_vix}")
@@ -305,12 +308,14 @@ def validate_option_spread_friction_gate(
                 if isinstance(opt_p, dict):
                     bid_p = float(opt_p.get("bid") or 0.0)
                     ask_p = float(opt_p.get("ask") or 0.0)
-                    raw_spr = opt_p.get("bid_ask_spread_pct") or opt_p.get("spread_pct")
+                    raw_spr = opt_p.get("bid_ask_spread_pct")
+                    if raw_spr is None:
+                        raw_spr = opt_p.get("spread_pct")
                     if raw_spr is not None:
                         try:
+                            # Field is explicitly percentage units (*_pct): never multiply 0.8% by 100 into 80%!
                             raw_spr_f = float(raw_spr)
-                            spr_pct_cand = raw_spr_f * 100.0 if raw_spr_f <= 1.0 else raw_spr_f
-                            flags["option_spread_pct"] = round(spr_pct_cand, 2)
+                            flags["option_spread_pct"] = round(raw_spr_f, 2)
                         except (ValueError, TypeError) as e_spr:
                             logger.debug(f"[alert_scrutiny] Raw spread conversion error: {e_spr}")
 
