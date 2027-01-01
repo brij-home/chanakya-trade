@@ -87,10 +87,11 @@ class _BenignWebSocketCloseFilter(logging.Filter):
 logging.getLogger("websocket").addFilter(_BenignWebSocketCloseFilter())
 
 from config.encoding import fix_windows_console
+from config.env_flags import is_testing_env
 
 fix_windows_console()
 
-if os.environ.get("CHANAKYA_TESTING") != "1" and "PYTEST_CURRENT_TEST" not in os.environ:
+if not is_testing_env():
     _root_logger = logging.getLogger()
     if not any(
         isinstance(h, logging.StreamHandler) and type(h).__name__ != "TelemetryLogHandler"
@@ -107,8 +108,7 @@ if os.environ.get("CHANAKYA_TESTING") != "1" and "PYTEST_CURRENT_TEST" not in os
 
 if (
     sys.platform == "win32"
-    and os.environ.get("CHANAKYA_TESTING") != "1"
-    and "PYTEST_CURRENT_TEST" not in os.environ
+    and not is_testing_env()
     and os.environ.get("CHANAKYA_DISABLE_WINLOOP") != "1"
 ):
     try:
@@ -129,7 +129,7 @@ from dotenv import load_dotenv
 from config.credentials import load_all as _load_keychain
 from config.paths import app_data_path
 
-if os.environ.get("CHANAKYA_TESTING") != "1" and "PYTEST_CURRENT_TEST" not in os.environ:
+if not is_testing_env():
     load_dotenv(Path(__file__).parent.parent / ".env")
     load_dotenv(app_data_path(".env"), override=False)
     _load_keychain()
@@ -176,8 +176,10 @@ def _cors_origins() -> list[str]:
 
 # ── GZip compression (50-80% bandwidth reduction on JSON payloads) ────────────
 from fastapi.middleware.gzip import GZipMiddleware
+from web.error_handlers import build_error_payload, register_error_handlers
 from web.response_contract import ApiContractHeadersMiddleware
 
+register_error_handlers(app)
 app.add_middleware(GZipMiddleware, minimum_size=1024)
 app.add_middleware(ApiContractHeadersMiddleware)
 
@@ -268,19 +270,19 @@ async def global_exception_middleware(request: _Request, call_next):
         except Exception:
             incident_id = "ERR-UNKNOWN"
 
-        from datetime import datetime, timezone
         from starlette.responses import JSONResponse
 
         is_hosted = os.environ.get("DEPLOY_MODE", "") not in ("", "desktop", "local", "test")
         msg = "An internal server error occurred" if is_hosted else str(exc)
         return JSONResponse(
             status_code=500,
-            content={
-                "error": "Internal server error",
-                "incident_id": incident_id,
-                "message": msg,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            },
+            content=build_error_payload(
+                error_code="INTERNAL_SERVER_ERROR",
+                message=msg,
+                correlation_id=getattr(request.state, "correlation_id", None),
+                incident_id=incident_id,
+                legacy_error="Internal server error",
+            ),
         )
 
 
@@ -296,9 +298,11 @@ async def request_body_size_limit_middleware(request: _Request, call_next):
                 from starlette.responses import JSONResponse
 
                 return JSONResponse(
-                    {
-                        "detail": f"Payload too large. Maximum allowed size is {MAX_REQUEST_BODY_SIZE} bytes."
-                    },
+                    build_error_payload(
+                        error_code="PAYLOAD_TOO_LARGE",
+                        message=f"Payload too large. Maximum allowed size is {MAX_REQUEST_BODY_SIZE} bytes.",
+                        correlation_id=getattr(request.state, "correlation_id", None),
+                    ),
                     status_code=413,
                 )
         except ValueError as e_len:
@@ -333,7 +337,7 @@ async def auth_middleware(request: _Request, call_next):
     )
     is_public = (
         path.startswith("/auth/")
-        or path in ("/health", "/health/live", "/health/ready")
+        or path in ("/health", "/api/health", "/health/live", "/health/ready")
         or (path == "/api/mode" and method == "GET")
         or (path == "/api/csrf-token" and method == "GET")
         or (path == "/api/onboarding/status" and method == "GET")
@@ -449,7 +453,15 @@ app.add_middleware(
         "X-Sidecar-Token",
         "X-Correlation-ID",
     ],
-    expose_headers=["ETag", "X-Correlation-ID"],
+    expose_headers=[
+        "ETag",
+        "X-Correlation-ID",
+        "X-Chanakya-Schema-Version",
+        "X-Chanakya-As-Of",
+        "X-Chanakya-Mode",
+        "Deprecation",
+        "Link",
+    ],
 )
 
 
@@ -601,7 +613,10 @@ app.include_router(stream_router)
 app.include_router(mcp_router)
 
 
-@app.get("/api/analytics/expectancy")
+from web.schemas import ExpectancyReportResponse as _ExpectancyReportResponse
+
+
+@app.get("/api/analytics/expectancy", response_model=_ExpectancyReportResponse)
 async def api_signal_expectancy(include_test: bool = False):
     """Read-only post-cost walk-forward signal expectancy report by detector/session/RVOL."""
     from engine.signal_expectancy import compute_signal_expectancy_report

@@ -13,84 +13,39 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field
 from web.fast_json import FastJSONResponse as JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from web.schemas import (
+    BehavioralStatusResponse,
+    GttCancelResponse,
+    GttListResponse,
+    OrderIntentResponse,
+    ReconciliationBaselineResponse,
+    ReconciliationResponse,
+    SpreadOrderResponse,
+    SpreadOrdersListResponse,
+)
+from web.schemas.orders import (
+    FlattenAllRequest,
+    OrderBatchExecuteRequest,
+    OrderCancelRequest,
+    OrderConfirmRequest,
+    OrderExecuteRequest,
+    OrderPreviewRequest,
+)
 
 logger = logging.getLogger("web.routers.orders_api")
 router = APIRouter(tags=["Orders & Reconciliation"])
 
-
-class OrderPreviewRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    symbol: str = Field(min_length=1, max_length=64)
-    side: str
-    quantity: int = Field(ge=1)
-    price: float = Field(gt=0)
-    order_type: str = "LIMIT"
-    product: str = "MIS"
-    trigger_price: Optional[float] = None
-    idempotency_key: Optional[str] = None
-    no_chase_boundary: Optional[float] = None
-    stop_loss: Optional[float] = None
-    target: Optional[float] = None
-    auto_gtt_oco: bool = True
-    allow_override: bool = False
-    double_confirmed: bool = False
-
-    @field_validator("symbol")
-    @classmethod
-    def normalize_symbol(cls, value: str) -> str:
-        normalized = value.strip().upper()
-        if not normalized:
-            raise ValueError("symbol must not be blank")
-        return normalized
-
-    @field_validator("side", "order_type", "product")
-    @classmethod
-    def normalize_order_choices(cls, value: str, info):
-        if not isinstance(value, str):
-            raise ValueError(f"{info.field_name} must be a string")
-        normalized = value.strip().upper()
-        allowed = {
-            "side": {"BUY", "SELL"},
-            "order_type": {"MARKET", "LIMIT", "SL_LIMIT", "SL_MARKET"},
-            "product": {"CNC", "MIS", "NRML"},
-        }[info.field_name]
-        if normalized not in allowed:
-            raise ValueError(f"Unsupported {info.field_name}: {value!r}")
-        return normalized
-
-
-class FlattenAllRequest(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-
-    reason: str = "MANUAL_EMERGENCY"
-    segment: Optional[str] = None
-
-
-class OrderExecuteRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    order_id: str
-    allow_override: bool = False
-    double_confirmed: bool = False
-
-
-class OrderCancelRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    order_id: str = Field(min_length=1, max_length=128)
-
-
-class OrderConfirmRequest(OrderExecuteRequest):
-    preview_hash: str
-
-
-class OrderBatchExecuteRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    order_ids: list[str] = Field(min_length=1)
+__all__ = [
+    "router",
+    "OrderPreviewRequest",
+    "FlattenAllRequest",
+    "OrderExecuteRequest",
+    "OrderCancelRequest",
+    "OrderConfirmRequest",
+    "OrderBatchExecuteRequest",
+]
 
 
 class OrderModifyRequest(BaseModel):
@@ -130,7 +85,7 @@ class WingLockExecuteRequest(BaseModel):
 # ── Route Handlers ────────────────────────────────────────────────────────────
 
 
-@router.post("/api/orders/preview")
+@router.post("/api/orders/preview", response_model=OrderIntentResponse)
 async def api_order_preview(req: OrderPreviewRequest, request: Request):
     """Generate order preview with statutory Indian charges and idempotency key."""
     from engine.order_lifecycle import preview_order_intent
@@ -180,7 +135,7 @@ async def api_order_preview(req: OrderPreviewRequest, request: Request):
         raise HTTPException(500, str(e))
 
 
-@router.post("/api/orders/confirm")
+@router.post("/api/orders/confirm", response_model=OrderIntentResponse)
 async def api_order_confirm(req: OrderConfirmRequest, request: Request):
     """Record the user's final confirmation before an intent can execute."""
     from engine.order_lifecycle import confirm_order_intent
@@ -210,7 +165,7 @@ async def api_order_confirm(req: OrderConfirmRequest, request: Request):
     return JSONResponse(order.to_dict())
 
 
-@router.post("/api/orders/execute")
+@router.post("/api/orders/execute", response_model=OrderIntentResponse)
 async def api_order_execute(req: OrderExecuteRequest, request: Request):
     """Execute order intent with mode gate and double-confirmation validation."""
     from engine.order_lifecycle import execute_order_intent
@@ -316,7 +271,7 @@ async def api_order_batch_execute(req: OrderBatchExecuteRequest, request: Reques
         raise HTTPException(502, str(exc)) from exc
 
 
-@router.post("/api/orders/modify")
+@router.post("/api/orders/modify", response_model=OrderIntentResponse)
 async def api_order_modify(req: OrderModifyRequest, request: Request):
     """Modify resting or in-flight order intent with broker sync and audit trail."""
     from engine.order_lifecycle import modify_order_intent
@@ -375,19 +330,21 @@ async def api_risk_preflight(req: RiskPreflightRequest):
     return JSONResponse(res.to_dict())
 
 
-@router.get("/api/risk/behavioral_status")
+@router.get("/api/risk/behavioral-status", response_model=BehavioralStatusResponse)
+@router.get(
+    "/api/risk/behavioral_status",
+    response_model=BehavioralStatusResponse,
+    deprecated=True,
+    operation_id="api_risk_behavioral_status_legacy",
+)
 async def api_risk_behavioral_status():
-    """
-    Returns current behavioral anti-tilt metrics, loss streak, drawdown %,
-    and mindful co-pilot coaching directives for active trading session.
-    """
+    """Return behavioral anti-tilt metrics, loss streak, drawdown %, and coaching directives."""
     from engine.risk_limits import risk_limits
 
-    status = await asyncio.to_thread(risk_limits.get_behavioral_anti_tilt_status)
-    return JSONResponse(status)
+    return JSONResponse(await asyncio.to_thread(risk_limits.get_behavioral_anti_tilt_status))
 
 
-@router.get("/api/reconciliation")
+@router.get("/api/reconciliation", response_model=ReconciliationResponse)
 async def api_reconciliation(broker: Optional[str] = None):
     """
     Ledger vs broker reconciliation.
@@ -585,7 +542,7 @@ async def api_reconciliation(broker: Optional[str] = None):
     return JSONResponse(result)
 
 
-@router.post("/api/reconciliation/baseline")
+@router.post("/api/reconciliation/baseline", response_model=ReconciliationBaselineResponse)
 async def api_reconciliation_baseline(req: ReconciliationBaselineRequest):
     """Establish or deliberately reset the local reconciliation baseline."""
     from engine.order_lifecycle import establish_reconciliation_baseline
@@ -622,7 +579,7 @@ async def api_reconciliation_baseline(req: ReconciliationBaselineRequest):
     }
 
 
-@router.get("/api/orders/gtt")
+@router.get("/api/orders/gtt", response_model=GttListResponse)
 async def api_get_gtts():
     """Fetch active server-side GTT orders from the active broker or paper engine."""
     from engine.modes import get_trading_mode
@@ -652,7 +609,7 @@ async def api_get_gtts():
         return {"status": "ok", "mode": "PAPER", "gtts": gtts}
 
 
-@router.delete("/api/orders/gtt/{gtt_id}")
+@router.delete("/api/orders/gtt/{gtt_id}", response_model=GttCancelResponse)
 async def api_cancel_gtt(gtt_id: str):
     """Cancel an active server-side GTT order."""
     from engine.modes import get_trading_mode
@@ -753,7 +710,7 @@ async def api_orders_flatten_all(request: Request, req: Optional[FlattenAllReque
         raise HTTPException(500, str(exc)) from exc
 
 
-@router.get("/api/orders/spreads")
+@router.get("/api/orders/spreads", response_model=SpreadOrdersListResponse)
 async def api_list_spread_orders(limit: int = 50):
     """List durable multi-leg spread executions and their child leg intents."""
     from engine.order_lifecycle import get_spread_orders
@@ -762,7 +719,7 @@ async def api_list_spread_orders(limit: int = 50):
     return JSONResponse({"spreads": spreads, "count": len(spreads)})
 
 
-@router.get("/api/orders/spreads/{spread_id}")
+@router.get("/api/orders/spreads/{spread_id}", response_model=SpreadOrderResponse)
 async def api_get_spread_order(spread_id: str):
     """Retrieve a single durable multi-leg spread envelope with child legs."""
     from engine.order_lifecycle import get_spread_order
@@ -773,7 +730,7 @@ async def api_get_spread_order(spread_id: str):
     return JSONResponse(spread)
 
 
-@router.get("/api/orders/{order_id}")
+@router.get("/api/orders/{order_id}", response_model=OrderIntentResponse)
 async def api_get_order(order_id: str):
     """Retrieve an order intent by its order_id from the ledger."""
     from engine.order_lifecycle import get_order_intent

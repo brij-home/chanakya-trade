@@ -540,11 +540,9 @@ async def lifespan(app: Any):
         except Exception as e_suppressed:
             logger.debug(f"[web.api] Non-fatal exception suppressed: {e_suppressed}")
 
-        if (
-            os.environ.get("CHANAKYA_TESTING") != "1"
-            and os.environ.get("DEPLOY_MODE", "") != "test"
-            and not os.environ.get("PYTEST_CURRENT_TEST")
-        ):
+        from config.env_flags import is_testing_env
+
+        if not is_testing_env():
             try:
                 from engine.host_sentinel import host_sentinel
 

@@ -3,20 +3,19 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
 from typing import Any
 
 from config.constants import get_alert_broker_tariff, get_alert_reference_capital_inr
 from config.discovery_policy import get_discovery_policy
 from config.runtime_profile import check_host_readiness, get_memory_pressure_snapshot
 from engine.modes import get_trading_mode
+from web.response_contract import CANONICAL_MODE_MAP, iso_ist_now
 
 logger = logging.getLogger("chanakya.health_summary")
 
 
 def build_health_summary_payload() -> dict[str, Any]:
     """Build a lean (<2 KB) status payload without dumping 48 cache dicts or full incident logs."""
-    ui_mode_map = {"OBSERVE": "DEMO", "SIMULATE": "PAPER", "EXECUTE": "LIVE"}
     mode_info = get_trading_mode()
     policy = get_discovery_policy()
     mem = get_memory_pressure_snapshot()
@@ -159,8 +158,8 @@ def build_health_summary_payload() -> dict[str, Any]:
     return {
         "status": overall,
         "degraded_reasons": degraded_reasons,
-        "as_of": datetime.now(timezone.utc).isoformat(),
-        "mode": ui_mode_map[mode_info.mode.value],
+        "as_of": iso_ist_now(),
+        "mode": CANONICAL_MODE_MAP[mode_info.mode.value],
         "backend_mode": mode_info.mode.value,
         "discovery_profile": policy.profile,
         "reference_capital_inr": get_alert_reference_capital_inr(),
@@ -193,7 +192,9 @@ def build_health_summary_payload() -> dict[str, Any]:
 _FOUNDATION_CACHE = None
 
 
-async def get_cached_foundation_integrity(*, refresh: bool = False) -> dict[str, Any]:
+async def get_cached_foundation_integrity(
+    *, refresh: bool = False, force_quick_check: bool = False
+) -> dict[str, Any]:
     """Single-flight + SWR wrapper around `run_foundation_integrity_audit`."""
     import asyncio
     from engine.foundation_integrity import run_foundation_integrity_audit
@@ -210,6 +211,69 @@ async def get_cached_foundation_integrity(*, refresh: bool = False) -> dict[str,
         )
     return await _FOUNDATION_CACHE.get_or_fetch_async(
         "latest",
-        lambda: asyncio.to_thread(run_foundation_integrity_audit),
-        force_refresh=refresh,
+        lambda: asyncio.to_thread(
+            run_foundation_integrity_audit, force_quick_check=force_quick_check
+        ),
+        force_refresh=(refresh or force_quick_check),
     )
+
+
+def compute_system_regime_payload() -> dict[str, Any]:
+    """Compute live 3-state & 6-state directional market regime posteriors and adaptive sizing policy."""
+    from datetime import datetime
+
+    from analysis.regime_governor import classify_market_regime
+    from config.constants import IST_ZONE
+
+    nifty_spot = None
+    nifty_chg_pct = None
+    try:
+        from market.quotes import get_quote
+
+        q_map = get_quote("NSE:NIFTY50-INDEX")
+        q_obj = None
+        if isinstance(q_map, dict):
+            q_obj = q_map.get("NSE:NIFTY50-INDEX")
+            if q_obj is None and "change_pct" not in q_map and q_map:
+                q_obj = next(iter(q_map.values()), None)
+            elif q_obj is None:
+                q_obj = q_map
+        if q_obj is not None:
+            is_q_dict = isinstance(q_obj, dict)
+            _qg = (lambda k: q_obj.get(k)) if is_q_dict else (lambda k: getattr(q_obj, k, None))
+            raw_chg, raw_spot = _qg("change_pct"), _qg("last_price")
+            if raw_chg is not None:
+                nifty_chg_pct = float(raw_chg)
+            if raw_spot is not None and float(raw_spot) > 0:
+                nifty_spot = float(raw_spot)
+    except Exception:
+        nifty_chg_pct = None
+
+    adx_14 = chop_14 = ema_slope_atr = rsi_14 = obi_cvd_div = None
+    try:
+        from engine.feature_bus import compute_shared_features
+        from engine.market_matrix import get_market_matrix
+
+        df_5m = get_market_matrix().get_candles_df("NIFTY", timeframe="5m", limit=40)
+        if df_5m is not None and len(df_5m) >= 20:
+            feats = compute_shared_features("NIFTY", df_5m, timeframe="5m")
+            if isinstance(feats, dict) and feats.get("status") == "AVAILABLE":
+                adx_14, chop_14 = feats.get("adx_14"), feats.get("chop_14")
+                ema_slope_atr, rsi_14 = feats.get("ema20_slope_atr"), feats.get("rsi_14")
+                obi_cvd_div = feats.get("obi_cvd_divergence")
+    except Exception as exc_fb:
+        logger.debug("[health_summary] NIFTY 5m regime feature hydration skipped: %s", exc_fb)
+
+    cls_res = classify_market_regime(
+        nifty_spot=nifty_spot,
+        nifty_chg_pct=nifty_chg_pct,
+        adx_14=adx_14,
+        chop_14=chop_14,
+        ema_slope_atr=ema_slope_atr,
+        rsi_14=rsi_14,
+        obi_cvd_divergence=obi_cvd_div,
+    )
+    payload = cls_res.to_dict()
+    payload["status"] = getattr(cls_res, "data_status", "UNAVAILABLE")
+    payload["as_of"] = datetime.now(IST_ZONE).isoformat()
+    return payload

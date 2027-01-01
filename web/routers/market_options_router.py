@@ -17,7 +17,12 @@ logger = logging.getLogger("chanakya.web.routers.market_data")
 router = APIRouter(tags=["Market Intelligence", "Market Data"])
 
 
-@router.get("/api/options/gex/{symbol}", tags=["Options & Derivatives"])
+from web.schemas import DataDictEnvelopeResponse, OptionsGexResponse
+
+
+@router.get(
+    "/api/options/gex/{symbol}", tags=["Options & Derivatives"], response_model=OptionsGexResponse
+)
 async def get_options_gex_endpoint(symbol: str, expiry: Optional[str] = None):
     """
     Returns total Net Market Gamma, Dealer Zero-Gamma Level, Call Wall,
@@ -108,7 +113,13 @@ async def post_options_payoff_endpoint(req: dict[str, Any]):
     }
 
 
-@router.post("/api/options/optimize_spreads", tags=["Options & Derivatives", "Analytics"])
+@router.post("/api/options/optimize-spreads", tags=["Options & Derivatives", "Analytics"])
+@router.post(
+    "/api/options/optimize_spreads",
+    tags=["Options & Derivatives", "Analytics"],
+    deprecated=True,
+    operation_id="post_options_optimize_spreads_legacy",
+)
 async def post_options_optimize_spreads_endpoint(req: dict[str, Any]):
     """
     Evaluates and ranks institutional defined-risk options strategies:
@@ -221,8 +232,33 @@ async def post_options_optimize_spreads_endpoint(req: dict[str, Any]):
     return {"status": "ok", **res}
 
 
-@router.get("/api/scanner/smt_divergences", tags=["Market Intelligence", "Smart Money Concepts"])
-@router.post("/api/scanner/smt_divergences", tags=["Market Intelligence", "Smart Money Concepts"])
+from web.schemas import SmtDivergencesResponse
+
+
+@router.get(
+    "/api/scanner/smt-divergences",
+    tags=["Market Intelligence", "Smart Money Concepts"],
+    response_model=SmtDivergencesResponse,
+)
+@router.post(
+    "/api/scanner/smt-divergences",
+    tags=["Market Intelligence", "Smart Money Concepts"],
+    response_model=SmtDivergencesResponse,
+)
+@router.get(
+    "/api/scanner/smt_divergences",
+    tags=["Market Intelligence", "Smart Money Concepts"],
+    response_model=SmtDivergencesResponse,
+    deprecated=True,
+    operation_id="get_smt_divergences_legacy",
+)
+@router.post(
+    "/api/scanner/smt_divergences",
+    tags=["Market Intelligence", "Smart Money Concepts"],
+    response_model=SmtDivergencesResponse,
+    deprecated=True,
+    operation_id="post_smt_divergences_legacy",
+)
 async def get_smt_divergences_endpoint():
     """
     Cross-Market Smart Money Technique (SMT) Divergence Scanner:
@@ -236,7 +272,11 @@ async def get_smt_divergences_endpoint():
     return res
 
 
-@router.get("/api/options/surface/{symbol}", tags=["Options & Derivatives", "Analytics"])
+@router.get(
+    "/api/options/surface/{symbol}",
+    tags=["Options & Derivatives", "Analytics"],
+    response_model=DataDictEnvelopeResponse,
+)
 async def get_options_surface_endpoint(symbol: str):
     """
     Returns authentic constant-tenor 30-day IV surface snapshot, 25-delta Risk Reversal Skew,
@@ -253,7 +293,11 @@ async def get_options_surface_endpoint(symbol: str):
 
 
 # ── 2b. Microstructure Order Flow Toxicity (VPIN) ───────────────────────────
-@router.get("/api/order-flow/vpin/{symbol}", tags=["Order Flow & Depth", "Market Microstructure"])
+@router.get(
+    "/api/order-flow/vpin/{symbol}",
+    tags=["Order Flow & Depth", "Market Microstructure"],
+    response_model=DataDictEnvelopeResponse,
+)
 async def get_order_flow_vpin_endpoint(symbol: str, num_buckets: int = 20):
     """
     Computes Volume-Synchronized Probability of Toxicity (VPIN) using Bulk Volume Classification.

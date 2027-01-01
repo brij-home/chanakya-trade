@@ -14,7 +14,7 @@ import logging
 import os
 import sys
 import time
-from datetime import datetime, timezone
+from web.response_contract import iso_ist_now
 from typing import Any, Optional
 
 from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
@@ -56,7 +56,7 @@ async def _price_poll_loop() -> None:
             from market import quotes as _quotes
 
             result = await asyncio.to_thread(_quotes.get_quote, symbols)
-            ts = datetime.now(timezone.utc).isoformat()
+            ts = iso_ist_now()
             for sym, q in result.items():
                 _event_bus.publish_sync(
                     "price",

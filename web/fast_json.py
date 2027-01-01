@@ -8,10 +8,13 @@ from fastapi.responses import JSONResponse
 
 try:
     import orjson as _orjson_mod
-    from starlette.responses import Response as _StarletteResponse
 
-    class FastJSONResponse(_StarletteResponse):
-        """High-throughput ORJSON response avoiding stdlib json.dumps overhead."""
+    class FastJSONResponse(JSONResponse):
+        """High-throughput ORJSON response avoiding stdlib json.dumps overhead.
+
+        Inherits from fastapi.responses.JSONResponse so FastAPI emits typed
+        OpenAPI response_model schemas instead of falling back to string.
+        """
 
         media_type = "application/json"
 

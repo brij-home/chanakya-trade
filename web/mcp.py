@@ -89,11 +89,11 @@ class MCPServer:
         if uri == "chanakya://system/mode":
             from config.discovery_policy import get_discovery_policy
             from engine.modes import get_trading_mode
+            from web.response_contract import CANONICAL_MODE_MAP
 
             mode_info = get_trading_mode()
-            ui_map = {"OBSERVE": "DEMO", "SIMULATE": "PAPER", "EXECUTE": "LIVE"}
             return {
-                "mode": ui_map[mode_info.mode.value],
+                "mode": CANONICAL_MODE_MAP[mode_info.mode.value],
                 "backend_mode": mode_info.mode.value,
                 "discovery_policy": get_discovery_policy().to_dict(),
             }

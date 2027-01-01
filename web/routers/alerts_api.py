@@ -11,12 +11,29 @@ import asyncio
 import concurrent.futures
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Response
 
 from config.constants import IST
+from web.response_contract import iso_ist_now
+from web.schemas import (
+    AlertInvalidateRequest,
+    AlertPreferencesResponse,
+    AlertPreferencesUpdateRequest,
+    AlertRescrutinizeRequest,
+    AutoAlertArchiveRequest,
+    AutoAlertCleanupRequest,
+    AutoAlertsListResponse,
+    CircuitBreakerResetRequest,
+    CircuitBreakersStatusResponse,
+    DataDictEnvelopeResponse,
+    DataListEnvelopeResponse,
+    EodSessionScorecardResponse,
+    HierarchicalMarketContextResponse,
+    TelegramDestinationsResponse,
+)
 
 logger = logging.getLogger("chanakya.web.routers.alerts")
 router = APIRouter(tags=["Alerts"])
@@ -26,7 +43,7 @@ _alerts_router_serializer_pool = concurrent.futures.ThreadPoolExecutor(
 )
 
 
-@router.get("/api/alerts/auto")
+@router.get("/api/alerts/auto", response_model=AutoAlertsListResponse)
 async def get_auto_alerts(
     limit: int = 300,
     alert_type: Optional[str] = None,
@@ -80,14 +97,14 @@ async def get_auto_alerts(
     return Response(content=raw_bytes, media_type="application/json")
 
 
-@router.post("/api/alerts/auto/archive")
-async def archive_auto_alert(payload: dict):
+@router.post("/api/alerts/auto/archive", response_model=DataDictEnvelopeResponse)
+async def archive_auto_alert(payload: AutoAlertArchiveRequest):
     """Archive or restore an alert by ID."""
     from engine.auto_alert_engine import auto_alert_engine
 
-    alert_id = payload.get("alert_id")
-    archive = payload.get("archive", True)
-    reason = payload.get("reason")
+    alert_id = payload.alert_id
+    archive = payload.archive
+    reason = payload.reason
     if not alert_id:
         raise HTTPException(status_code=400, detail="Missing alert_id")
 
@@ -107,7 +124,7 @@ async def archive_auto_alert(payload: dict):
                 "alert_id": alert_id,
                 "is_archived": archive,
                 "reason": reason,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "timestamp": iso_ist_now(),
             },
         )
     except Exception as e_suppressed:
@@ -115,15 +132,12 @@ async def archive_auto_alert(payload: dict):
     return {"status": "ok", "data": alert.to_dict()}
 
 
-@router.post("/api/alerts/auto/cleanup")
-async def cleanup_auto_alerts(payload: Optional[dict] = None):
+@router.post("/api/alerts/auto/cleanup", response_model=DataDictEnvelopeResponse)
+async def cleanup_auto_alerts(payload: Optional[AutoAlertCleanupRequest] = None):
     """Cleanup archived alerts older than max_age_days (default 3 days)."""
     from engine.auto_alert_engine import auto_alert_engine
 
-    try:
-        days = int(payload.get("max_age_days", 3)) if payload else 3
-    except (TypeError, ValueError):
-        raise HTTPException(status_code=400, detail="max_age_days must be an integer")
+    days = int(payload.max_age_days) if payload else 3
     if days < 0 or days > 3650:
         raise HTTPException(status_code=400, detail="max_age_days must be between 0 and 3650")
     purged = await asyncio.to_thread(auto_alert_engine.cleanup_archived_records, max_age_days=days)
@@ -138,13 +152,13 @@ async def cleanup_auto_alerts(payload: Optional[dict] = None):
     }
 
 
-@router.post("/api/alerts/auto/invalidate")
-async def invalidate_auto_alert_endpoint(payload: dict):
+@router.post("/api/alerts/auto/invalidate", response_model=DataDictEnvelopeResponse)
+async def invalidate_auto_alert_endpoint(payload: AlertInvalidateRequest):
     """Explicitly invalidate an auto alert with a specific rationale."""
     from engine.auto_alert_engine import auto_alert_engine
 
-    alert_id = payload.get("alert_id")
-    reason = payload.get("reason", "Manually invalidated by user")
+    alert_id = payload.alert_id
+    reason = payload.reason or "Manually invalidated by user"
     if not alert_id:
         raise HTTPException(status_code=400, detail="Missing alert_id")
 
@@ -158,13 +172,13 @@ async def invalidate_auto_alert_endpoint(payload: dict):
     return {"status": "ok", "data": alert.to_dict()}
 
 
-@router.post("/api/alerts/manual/invalidate")
-async def invalidate_manual_alert_endpoint(payload: dict):
+@router.post("/api/alerts/manual/invalidate", response_model=DataDictEnvelopeResponse)
+async def invalidate_manual_alert_endpoint(payload: AlertInvalidateRequest):
     """Explicitly invalidate a manual alert with a specific rationale."""
     from engine.alerts import alert_manager
 
-    alert_id = payload.get("alert_id")
-    reason = payload.get("reason", "Manually invalidated by user")
+    alert_id = payload.alert_id
+    reason = payload.reason or "Manually invalidated by user"
     if not alert_id:
         raise HTTPException(status_code=400, detail="Missing alert_id")
 
@@ -176,13 +190,13 @@ async def invalidate_manual_alert_endpoint(payload: dict):
     return {"status": "ok", "data": alert_manager.public_dict(alert)}
 
 
-@router.post("/api/alerts/auto/rescrutinize")
-async def rescrutinize_auto_alert(payload: dict):
+@router.post("/api/alerts/auto/rescrutinize", response_model=DataDictEnvelopeResponse)
+async def rescrutinize_auto_alert(payload: AlertRescrutinizeRequest):
     """Re-scrutinize an active alert on demand with AI Chief Risk Officer Devil's Advocate."""
     from engine.auto_alert_engine import auto_alert_engine
     from engine.alert_scrutiny import alert_scrutiny_auditor
 
-    alert_id = payload.get("alert_id")
+    alert_id = payload.alert_id
     if not alert_id:
         raise HTTPException(status_code=400, detail="Missing alert_id")
 
@@ -221,7 +235,7 @@ async def trigger_multibagger_scan_api(top_n: int = 10, min_conviction: int = 65
     }
 
 
-@router.get("/api/alerts/auto/audit-trail")
+@router.get("/api/alerts/auto/audit-trail", response_model=DataListEnvelopeResponse)
 async def get_alerts_audit_trail_api(
     alert_id: Optional[str] = None,
     symbol: Optional[str] = None,
@@ -244,7 +258,7 @@ async def get_alerts_audit_trail_api(
     return {"status": "ok", "count": len(events), "data": events}
 
 
-@router.get("/api/alerts/auto/{alert_id}/audit")
+@router.get("/api/alerts/auto/{alert_id}/audit", response_model=DataDictEnvelopeResponse)
 async def get_alert_audit_detail_api(alert_id: str):
     """
     Get complete audit lifecycle trail and delivery diagnostics for a specific alert.
@@ -278,7 +292,7 @@ async def get_alert_audit_detail_api(alert_id: str):
     }
 
 
-@router.get("/api/alerts/auto/{alert_id}/hierarchical")
+@router.get("/api/alerts/auto/{alert_id}/hierarchical", response_model=DataDictEnvelopeResponse)
 async def get_alert_hierarchical_breakdown_api(alert_id: str):
     """
     Get full 3-Tier Hierarchical breakdown (Level 1: 3Cs Context -> Level 2: 5Ws Setup -> Level 3: Execution How)
@@ -311,7 +325,9 @@ async def get_alert_hierarchical_breakdown_api(alert_id: str):
     }
 
 
-@router.get("/api/pipeline/hierarchical-market-context")
+@router.get(
+    "/api/pipeline/hierarchical-market-context", response_model=HierarchicalMarketContextResponse
+)
 async def get_hierarchical_market_context_api(symbol: str = "NIFTY", exchange: str = "NSE"):
     """
     Get real-time Level 1 Market Context (Modernized 3Cs) snapshot:
@@ -334,7 +350,7 @@ async def get_hierarchical_market_context_api(symbol: str = "NIFTY", exchange: s
     }
 
 
-@router.get("/api/alerts/auto/telegram-destinations")
+@router.get("/api/alerts/auto/telegram-destinations", response_model=TelegramDestinationsResponse)
 async def get_telegram_destinations_api():
     """
     Get available Telegram destinations (default private chat ID, channel ID if configured).
@@ -345,7 +361,7 @@ async def get_telegram_destinations_api():
     return {"status": "ok", "data": dests}
 
 
-@router.get("/api/alerts/preferences")
+@router.get("/api/alerts/preferences", response_model=AlertPreferencesResponse)
 async def get_alert_preferences_api():
     """
     Get active alert routing and segment subscription matrix.
@@ -356,14 +372,16 @@ async def get_alert_preferences_api():
     return {"status": "ok", "data": prefs}
 
 
-@router.post("/api/alerts/preferences")
-async def update_alert_preferences_api(payload: dict):
+@router.post("/api/alerts/preferences", response_model=AlertPreferencesResponse)
+async def update_alert_preferences_api(payload: AlertPreferencesUpdateRequest):
     """
     Update alert routing and segment subscription matrix. Emits SSE broadcast.
     """
     from engine.alert_preferences import alert_preferences
 
-    updated = await asyncio.to_thread(alert_preferences.update_preferences, payload)
+    updated = await asyncio.to_thread(
+        alert_preferences.update_preferences, payload.model_dump(exclude_none=True)
+    )
 
     # Emit SSE broadcast
     try:
@@ -509,7 +527,7 @@ async def scan_swing_trades(
                 {
                     "type": "auto_alert_new",
                     "alert": a.to_dict(),
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "timestamp": iso_ist_now(),
                 },
             )
     except Exception as e_suppressed:
@@ -557,7 +575,7 @@ async def scan_fno_stock_swings(
                 {
                     "type": "auto_alert_new",
                     "alert": a.to_dict(),
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "timestamp": iso_ist_now(),
                 },
             )
     except Exception as e_suppressed:
@@ -587,7 +605,7 @@ async def trigger_eod_session_review(force: bool = True, broadcast: bool = True)
     return report
 
 
-@router.get("/api/alerts/auto/eod-scorecard")
+@router.get("/api/alerts/auto/eod-scorecard", response_model=EodSessionScorecardResponse)
 async def get_eod_session_scorecard():
     """
     Retrieve current session quantitative scorecard (wins, losses, win rate, profit factor, net R).
@@ -608,7 +626,9 @@ async def get_eod_session_scorecard():
     return scorecard
 
 
-@router.get("/api/alerts/auto/circuit-breakers/status")
+@router.get(
+    "/api/alerts/auto/circuit-breakers/status", response_model=CircuitBreakersStatusResponse
+)
 async def get_circuit_breakers_status():
     """Retrieve current status, metrics, and health of all detector circuit breakers."""
     from engine.detector_circuit_breaker import detector_circuit_breaker
@@ -621,15 +641,15 @@ async def get_circuit_breakers_status():
 
 
 @router.post("/api/alerts/auto/circuit-breakers/reset")
-async def reset_circuit_breakers(payload: Optional[dict] = None):
+async def reset_circuit_breakers(payload: Optional[CircuitBreakerResetRequest] = None):
     """
     Requalify a degraded detector into audited PROBATION while preserving full outcome history.
     """
     from engine.detector_circuit_breaker import detector_circuit_breaker
 
-    atype = (payload or {}).get("alert_type")
-    reviewer = str((payload or {}).get("reviewer") or "operator")
-    reason = str((payload or {}).get("reason") or "Audited API requalification")
+    atype = payload.alert_type if payload else None
+    reviewer = str((payload.reviewer if payload else None) or "operator")
+    reason = str((payload.reason if payload else None) or "Audited API requalification")
     if atype:
         await asyncio.to_thread(
             detector_circuit_breaker.requalify_detector,

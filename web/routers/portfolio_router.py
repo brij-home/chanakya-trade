@@ -166,13 +166,24 @@ async def status_page():
     return HTMLResponse(_page("Status", body))
 
 
-@router.get("/api/status")
+from web.schemas import (
+    BrokerStatusSummaryResponse,
+    CacheStatsResponse,
+    DataDictEnvelopeResponse,
+    EodReportResponse,
+    PortfolioGreeksResponse,
+    PortfolioSnapshotResponse,
+    WarehouseStatsResponse,
+)
+
+
+@router.get("/api/status", response_model=BrokerStatusSummaryResponse)
 async def api_status(request: Request):
     _call_require_localhost(request)
     return await asyncio.to_thread(compute_status_sync)
 
 
-@router.get("/api/reports/eod")
+@router.get("/api/reports/eod", response_model=EodReportResponse)
 async def api_get_eod_report(date: Optional[str] = None, refresh: bool = False):
     """Fetch structured EOD report for specified date."""
     try:
@@ -226,7 +237,7 @@ async def api_generate_eod_report(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.get("/api/cache/stats")
+@router.get("/api/cache/stats", response_model=CacheStatsResponse)
 async def api_cache_stats(request: Request):
     _call_require_localhost(request)
     from engine.analysis_cache import analysis_cache
@@ -343,7 +354,7 @@ async def broker_disconnect(broker_key: str, request: Request):
     return {"ok": True, "broker": broker_key}
 
 
-@router.get("/api/risk/status")
+@router.get("/api/risk/status", response_model=DataDictEnvelopeResponse)
 async def api_risk_status(request: Request):
     """Return current daily risk usage and configured limits."""
     _call_require_localhost(request)
@@ -359,7 +370,7 @@ async def api_risk_status(request: Request):
         raise HTTPException(500, str(e))
 
 
-@router.get("/api/portfolio")
+@router.get("/api/portfolio", response_model=PortfolioSnapshotResponse)
 async def api_portfolio(request: Request, source: str = "auto"):
     _call_require_localhost(request)
     result = await asyncio.to_thread(_call_compute_portfolio, source)
@@ -371,7 +382,7 @@ async def api_portfolio(request: Request, source: str = "auto"):
     return result
 
 
-@router.get("/api/portfolio/greeks")
+@router.get("/api/portfolio/greeks", response_model=PortfolioGreeksResponse)
 async def api_portfolio_greeks(request: Request, source: str = "auto"):
     """Return consolidated portfolio Greek risk surface, stress tests, and hedging advice."""
     _call_require_localhost(request)
@@ -487,7 +498,7 @@ async def api_get_volatility_surface(
     }
 
 
-@router.get("/api/warehouse/stats")
+@router.get("/api/warehouse/stats", response_model=WarehouseStatsResponse)
 async def api_get_warehouse_stats(request: Request):
     """Return local Columnar Parquet Tick Warehouse storage statistics."""
     _call_require_localhost(request)

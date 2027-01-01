@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import concurrent.futures as _cf
 import logging
-import os
 from typing import Optional
 
 from config.paths import app_data_path
@@ -149,9 +148,9 @@ def compute_portfolio_sync(
 ) -> Optional[dict]:
     """Aggregate holdings, positions, and funds across connected brokers or paper simulator."""
     src = (source or "auto").strip().lower()
-    is_test_env = bool(
-        os.environ.get("CHANAKYA_TESTING") == "1" or "PYTEST_CURRENT_TEST" in os.environ
-    )
+    from config.env_flags import is_testing_env
+
+    is_test_env = is_testing_env()
     should_cache = (not is_test_env) if use_cache is None else bool(use_cache)
     if not should_cache:
         return _compute_portfolio_uncached(src)

@@ -178,6 +178,7 @@ def test_subscription_bootstrap_omits_commodity_discovery_but_retains_legacy_tra
     assert manager.seed_active_derivatives() == []
     # Persisted symbols have unknown exposure purpose, so retain them honestly
     # rather than dropping potentially necessary risk data during a scope change.
+    monkeypatch.setattr(module, "is_contract_expired", lambda *a, **kw: False)
     path.write_text(json.dumps({"dynamic": ["MCX:GOLD26DECFUT"]}), encoding="utf-8")
     restored = module.WsSubscriptionManager()
     assert "MCX:GOLD26DECFUT" in restored.get_all_desired_subscriptions()

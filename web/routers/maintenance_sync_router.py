@@ -14,7 +14,8 @@ import hmac
 import logging
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import datetime
+from web.response_contract import iso_ist_now
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Request
@@ -204,7 +205,7 @@ async def get_historical_error_logs(
         {
             "total": len(incidents),
             "incidents": incidents,
-            "as_of": datetime.now(timezone.utc).isoformat(),
+            "as_of": iso_ist_now(),
         }
     )
 
@@ -387,7 +388,23 @@ async def trigger_full_system_resync(universe: str = "NIFTY500"):
     return JSONResponse(result)
 
 
-@router.get("/api/provider_health", tags=["Observability"])
+from web.schemas import (
+    CorrelationIdsResponse,
+    EodQualityResponse,
+    PreflightResponse,
+    ProviderHealthResponse,
+    SyncRunsResponse,
+)
+
+
+@router.get("/api/provider-health", tags=["Observability"], response_model=ProviderHealthResponse)
+@router.get(
+    "/api/provider_health",
+    tags=["Observability"],
+    response_model=ProviderHealthResponse,
+    deprecated=True,
+    operation_id="get_provider_health_legacy",
+)
 async def get_provider_health():
     """P3-A Provider Health: Unified Control + Compute data source freshness & stale-rate monitoring."""
     from engine.compute_telemetry import merge_provider_health, read_fresh_compute_telemetry
@@ -403,7 +420,14 @@ async def get_provider_health():
     return local_health
 
 
-@router.get("/api/correlation_ids", tags=["Observability"])
+@router.get("/api/correlation-ids", tags=["Observability"], response_model=CorrelationIdsResponse)
+@router.get(
+    "/api/correlation_ids",
+    tags=["Observability"],
+    response_model=CorrelationIdsResponse,
+    deprecated=True,
+    operation_id="get_correlation_ids_legacy",
+)
 async def get_correlation_ids(limit: int = 20):
     """P3-A Correlation IDs: Recent request correlation IDs for tracing."""
     from engine.observability import get_registry
@@ -419,7 +443,7 @@ async def openclaw_manifest(request: Request):
     return manifest
 
 
-@router.get("/api/preflight", tags=["System"])
+@router.get("/api/preflight", tags=["System"], response_model=PreflightResponse)
 async def get_preflight_diagnostics(force_db_check: bool = False):
     """Return system readiness, port status, and masked environment report."""
     from engine.preflight import run_preflight
@@ -584,7 +608,9 @@ async def get_system_data_health_endpoint():
     return JSONResponse(manifest)
 
 
-@router.get("/api/eod/quality", tags=["Observability", "Maintenance"])
+@router.get(
+    "/api/eod/quality", tags=["Observability", "Maintenance"], response_model=EodQualityResponse
+)
 async def get_eod_quality_endpoint(since_date: str = "2026-01-01"):
     """Read-only EOD data quality scorecard (NIFTY500 freshness, jumps, provenance, quarantine)."""
     from engine.eod_quality import audit_eod_quality
@@ -593,12 +619,21 @@ async def get_eod_quality_endpoint(since_date: str = "2026-01-01"):
     return JSONResponse(report)
 
 
-@router.get("/api/foundation/integrity", tags=["Observability", "Maintenance"])
-async def get_foundation_integrity_endpoint():
-    """Read-only L1-L6 Foundation Integrity Sentinel report (includes eod_bars.db)."""
-    from engine.foundation_integrity import run_foundation_integrity_audit
+from web.schemas import FoundationIntegrityResponse
 
-    report = await asyncio.to_thread(run_foundation_integrity_audit)
+
+@router.get(
+    "/api/foundation/integrity",
+    tags=["Observability", "Maintenance"],
+    response_model=FoundationIntegrityResponse,
+)
+async def get_foundation_integrity_endpoint(force: bool = False, refresh: bool = False):
+    """Read-only L1-L6 Foundation Integrity Sentinel (single-flight + SWR SSOT)."""
+    from web.services.health_summary_service import get_cached_foundation_integrity
+
+    report = await get_cached_foundation_integrity(
+        refresh=(refresh or force), force_quick_check=force
+    )
     return JSONResponse(report)
 
 
@@ -612,7 +647,11 @@ async def trigger_eod_udiff_reconcile(trade_date: Optional[str] = None):
     return JSONResponse(result)
 
 
-@router.get("/api/maintenance/sync-runs", tags=["Observability", "Maintenance"])
+@router.get(
+    "/api/maintenance/sync-runs",
+    tags=["Observability", "Maintenance"],
+    response_model=SyncRunsResponse,
+)
 async def get_sync_runs_endpoint(limit: int = 50):
     """Durable data_sync_runs audit history persisted in platform.db."""
     from engine.eod_quality import get_recent_sync_runs

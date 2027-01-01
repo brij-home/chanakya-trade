@@ -10,18 +10,30 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from datetime import datetime, timezone
+from web.response_contract import iso_ist_now
 from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException as _HTTPException, Request as _Request
+from web.schemas import (
+    CalibrationMetricsResponse,
+    CalibrationRunResponse,
+    CalibrationStatusResponse,
+    CoilingSqueezesResponse,
+    DataDictEnvelopeResponse,
+    DataListEnvelopeResponse,
+    EdgePlaybookResponse,
+    IndexInternalsResponse,
+    MarketRrgResponse,
+    SymbolConfluenceResponse,
+)
 
 logger = logging.getLogger("web.api.v1_analytics")
 
 router = APIRouter()
 
 
-@router.get("/api/v1/market/rrg", tags=["Analysis"])
+@router.get("/api/v1/market/rrg", tags=["Analysis"], response_model=MarketRrgResponse)
 async def get_market_rrg():
     """
     Get Relative Rotation Graph (RRG) sector momentum matrix for all NSE sectors
@@ -51,7 +63,11 @@ async def get_market_rrg():
         raise _HTTPException(status_code=500, detail=str(exc))
 
 
-@router.get("/api/v1/market/rs-rw-radar", tags=["Analysis", "Market"])
+@router.get(
+    "/api/v1/market/rs-rw-radar",
+    tags=["Analysis", "Market"],
+    response_model=DataDictEnvelopeResponse,
+)
 async def get_rs_rw_radar(
     universe: Optional[str] = None,
     benchmark: str = "NSE:NIFTY50-INDEX",
@@ -181,7 +197,11 @@ def _evaluate_confluence_radar_sync(min_score: float, top_n: int, universe: str)
     return results[:top_n]
 
 
-@router.get("/api/v1/market/confluence-radar", tags=["Analysis", "Market"])
+@router.get(
+    "/api/v1/market/confluence-radar",
+    tags=["Analysis", "Market"],
+    response_model=DataListEnvelopeResponse,
+)
 async def get_confluence_radar(
     min_score: float = 65.0,
     top_n: int = 20,
@@ -201,7 +221,11 @@ async def get_confluence_radar(
         raise _HTTPException(status_code=500, detail=str(exc))
 
 
-@router.get("/api/v1/market/confluence/{symbol}", tags=["Analysis", "Market"])
+@router.get(
+    "/api/v1/market/confluence/{symbol}",
+    tags=["Analysis", "Market"],
+    response_model=SymbolConfluenceResponse,
+)
 async def get_symbol_confluence(symbol: str, direction: Optional[str] = None):
     """
     Get detailed 0-100 Multi-Factor Confluence evaluation & Pullback Limit Entry plan for a specific symbol.
@@ -276,7 +300,11 @@ async def get_symbol_confluence(symbol: str, direction: Optional[str] = None):
         raise _HTTPException(status_code=500, detail=str(exc))
 
 
-@router.get("/api/v1/options/optimize-strike", tags=["Analysis", "Options"])
+@router.get(
+    "/api/v1/options/optimize-strike",
+    tags=["Analysis", "Options"],
+    response_model=DataDictEnvelopeResponse,
+)
 async def get_options_optimization(
     symbol: str,
     direction: str = "BULLISH",
@@ -324,7 +352,11 @@ async def get_options_optimization(
         raise _HTTPException(status_code=500, detail=str(exc))
 
 
-@router.get("/api/v1/market/cvd/{symbol}", tags=["Market", "Microstructure"])
+@router.get(
+    "/api/v1/market/cvd/{symbol}",
+    tags=["Market", "Microstructure"],
+    response_model=DataDictEnvelopeResponse,
+)
 async def get_symbol_cvd(symbol: str):
     """
     Get real-time Cumulative Volume Delta (CVD) footprint metrics, slope, and institutional absorption traps.
@@ -339,7 +371,11 @@ async def get_symbol_cvd(symbol: str):
         raise _HTTPException(status_code=500, detail=str(exc))
 
 
-@router.get("/api/v1/market/index-internals", tags=["Market", "Analysis"])
+@router.get(
+    "/api/v1/market/index-internals",
+    tags=["Market", "Analysis"],
+    response_model=IndexInternalsResponse,
+)
 async def get_index_market_internals(index: str = "NIFTY"):
     """
     Get real-time index market internals: Advance/Decline (A/D) ratio, % > VWAP breadth,
@@ -355,7 +391,11 @@ async def get_index_market_internals(index: str = "NIFTY"):
         raise _HTTPException(status_code=500, detail=str(exc))
 
 
-@router.get("/api/v1/analysis/forensics/{symbol}", tags=["Analysis"])
+@router.get(
+    "/api/v1/analysis/forensics/{symbol}",
+    tags=["Analysis"],
+    response_model=DataDictEnvelopeResponse,
+)
 async def get_forensic_audit(symbol: str):
     """
     Get forensic accounting quality, Beneish M-Score, Altman Z''-Score, and governance audit.
@@ -369,7 +409,11 @@ async def get_forensic_audit(symbol: str):
         raise _HTTPException(status_code=500, detail=str(exc))
 
 
-@router.get("/api/v1/market/stock-profile/{symbol}", tags=["Market"])
+@router.get(
+    "/api/v1/market/stock-profile/{symbol}",
+    tags=["Market"],
+    response_model=DataDictEnvelopeResponse,
+)
 async def get_stock_profile(symbol: str):
     """
     Get canonical multi-dimensional segment profile, sector mapping, cap tier, and F&O status
@@ -408,7 +452,11 @@ def _load_calibration_json_sync() -> Optional[dict]:
         return json.load(f)
 
 
-@router.get("/api/scanners/coiling-squeezes", tags=["Scanners", "Quant"])
+@router.get(
+    "/api/scanners/coiling-squeezes",
+    tags=["Scanners", "Quant"],
+    response_model=CoilingSqueezesResponse,
+)
 async def get_coiling_squeezes():
     """
     Get top compressed F&O setups coiled in Bollinger-Keltner TTM Squeeze,
@@ -429,7 +477,11 @@ async def get_coiling_squeezes():
         raise _HTTPException(status_code=500, detail=str(exc))
 
 
-@router.get("/api/calibration/metrics", tags=["Observability", "Quant"])
+@router.get(
+    "/api/calibration/metrics",
+    tags=["Observability", "Quant"],
+    response_model=CalibrationMetricsResponse,
+)
 async def get_calibration_metrics():
     """
     Get empirical 95-day historical calibration metrics including
@@ -453,7 +505,9 @@ async def get_calibration_metrics():
         raise _HTTPException(status_code=500, detail=str(exc))
 
 
-@router.post("/api/calibration/run", tags=["Maintenance", "Quant"])
+@router.post(
+    "/api/calibration/run", tags=["Maintenance", "Quant"], response_model=CalibrationRunResponse
+)
 async def trigger_calibration(force: bool = False):
     """
     Trigger 95-day Fyers walk-forward historical model calibration in background.
@@ -468,14 +522,18 @@ async def trigger_calibration(force: bool = False):
         return {
             "status": "RUNNING" if started else "BUSY",
             "message": msg,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": iso_ist_now(),
         }
     except Exception as exc:
         logger.error(f"[API] Failed to trigger calibration: {exc}", exc_info=True)
         raise _HTTPException(status_code=500, detail=str(exc))
 
 
-@router.get("/api/calibration/status", tags=["Observability", "Quant"])
+@router.get(
+    "/api/calibration/status",
+    tags=["Observability", "Quant"],
+    response_model=CalibrationStatusResponse,
+)
 async def get_calibration_status():
     """
     Get live progress state and latest execution report for model calibration.
@@ -536,7 +594,11 @@ async def post_position_sizing(req: _Request):
         raise _HTTPException(status_code=400, detail=str(exc))
 
 
-@router.get("/api/v1/analytics/edge-playbook", tags=["Analysis", "Calibration"])
+@router.get(
+    "/api/v1/analytics/edge-playbook",
+    tags=["Analysis", "Calibration"],
+    response_model=EdgePlaybookResponse,
+)
 async def get_edge_playbook():
     """
     Empirical Trader Edge Playbook derived strictly from workspace walk-forward

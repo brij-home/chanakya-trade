@@ -32,7 +32,18 @@ def _reject_unmanaged_broker_mutation(operation: str) -> None:
     )
 
 
-@router.get("/api/market/participant-oi")
+from web.schemas import (
+    AsymmetricScanRequest,
+    BatchQuotesRequest,
+    DataDictEnvelopeResponse,
+    DataListEnvelopeResponse,
+    MarketRegimeGateResponse,
+    MoverAutopsyRunRequest,
+    TickerSnapshotResponse,
+)
+
+
+@router.get("/api/market/participant-oi", response_model=DataDictEnvelopeResponse)
 async def get_participant_oi_endpoint():
     """Returns the latest official NSE Participant-wise Open Interest metrics."""
     from market.participant_oi import get_latest_participant_oi
@@ -41,7 +52,7 @@ async def get_participant_oi_endpoint():
     return {"status": "ok", "data": data.to_dict()}
 
 
-@router.get("/api/market/order-book/{symbol}")
+@router.get("/api/market/order-book/{symbol}", response_model=DataDictEnvelopeResponse)
 async def get_order_book_endpoint(symbol: str):
     """Returns real-time Order Book Imbalance (OBI) and depth analytics."""
     from market.order_book import analyze_symbol_order_book
@@ -175,7 +186,7 @@ async def stream_order_book_endpoint(symbol: str):
     )
 
 
-@router.get("/api/market/whale-deals")
+@router.get("/api/market/whale-deals", response_model=DataDictEnvelopeResponse)
 async def get_whale_deals_endpoint(min_deal_cr: float = 0.0, investor: Optional[str] = None):
     """Returns marquee superstar investor and institutional bulk/block deals."""
     from analysis.whale_tracker import get_whale_flows
@@ -186,7 +197,7 @@ async def get_whale_deals_endpoint(min_deal_cr: float = 0.0, investor: Optional[
     return {"status": "ok", "data": flows}
 
 
-@router.get("/api/market/regime")
+@router.get("/api/market/regime", response_model=MarketRegimeGateResponse)
 async def get_market_regime():
     """
     Institutional Market Regime Gate.
@@ -199,8 +210,41 @@ async def get_market_regime():
         gov_dict = None
         try:
             from analysis.regime_governor import classify_market_regime
+            from market.quotes import get_quote
 
-            gov = await asyncio.to_thread(classify_market_regime)
+            def _classify_live_gov():
+                n_spot = None
+                n_chg = None
+                try:
+                    q_keys = ("NSE:NIFTY 50", "NSE:NIFTY50-INDEX", "NIFTY")
+                    q_map = get_quote(list(q_keys), ws_only=True) or {}
+                    nq = next((q_map[k] for k in q_keys if q_map.get(k) is not None), None)
+                    if nq is None:
+                        q_map = get_quote(["NSE:NIFTY 50"]) or {}
+                        nq = next((q_map[k] for k in q_keys if q_map.get(k) is not None), None)
+                    if nq is not None:
+                        ltp = float(
+                            getattr(nq, "last_price", 0.0) or getattr(nq, "ltp", 0.0) or 0.0
+                        )
+                        if ltp > 0:
+                            n_spot = ltp
+                        raw_chg = getattr(nq, "change_pct", None)
+                        if raw_chg is not None:
+                            n_chg = float(raw_chg)
+                except Exception as exc_nq:
+                    logger.debug(
+                        "[web.routers.market_data] Live NIFTY context for regime governor unavailable: %s",
+                        exc_nq,
+                    )
+                return classify_market_regime(
+                    vix=snap.vix
+                    if getattr(snap, "vix_status", "UNAVAILABLE") != "UNAVAILABLE"
+                    else None,
+                    nifty_spot=n_spot,
+                    nifty_chg_pct=n_chg,
+                )
+
+            gov = await asyncio.to_thread(_classify_live_gov)
             gov_dict = {
                 "regime": gov.regime,
                 "vix": gov.vix,
@@ -217,6 +261,10 @@ async def get_market_regime():
                 "unavailable_reasons": gov.unavailable_reasons,
                 "regime_posteriors": getattr(gov, "regime_posteriors", {}),
                 "regime_confidence": getattr(gov, "regime_confidence", None),
+                "directional_regime": getattr(gov, "directional_regime", "UNAVAILABLE"),
+                "directional_posteriors": getattr(gov, "directional_posteriors", {}),
+                "adaptive_size_multiplier": getattr(gov, "adaptive_size_multiplier", 1.0),
+                "recommended_vehicle": getattr(gov, "recommended_vehicle", "UNAVAILABLE"),
             }
         except Exception as e_suppressed:
             logger.debug(
@@ -249,7 +297,7 @@ async def get_market_regime():
         }
 
 
-@router.get("/api/market/council-sotd")
+@router.get("/api/market/council-sotd", response_model=DataListEnvelopeResponse)
 async def get_council_sotd():
     """
     Multi-Agent Council Setup of the Day (SOTD) winners.
@@ -274,7 +322,9 @@ async def get_council_sotd():
         return {"status": "UNAVAILABLE", "count": 0, "data": [], "error": str(exc)}
 
 
-@router.get("/api/movers/autopsy", tags=["Movers & Autopsy"])
+@router.get(
+    "/api/movers/autopsy", tags=["Movers & Autopsy"], response_model=DataDictEnvelopeResponse
+)
 async def get_mover_autopsy(date: Optional[str] = None, segment: Optional[str] = None):
     """
     Get daily top gainers & losers forensic autopsy dossier.
@@ -308,14 +358,16 @@ async def get_mover_autopsy(date: Optional[str] = None, segment: Optional[str] =
     return {"status": "ok", "data": autopsy.to_dict() if autopsy else None}
 
 
-@router.post("/api/movers/autopsy/run", tags=["Movers & Autopsy"])
-async def run_mover_autopsy(payload: Optional[dict] = None):
+@router.post(
+    "/api/movers/autopsy/run", tags=["Movers & Autopsy"], response_model=DataDictEnvelopeResponse
+)
+async def run_mover_autopsy(payload: Optional[MoverAutopsyRunRequest] = None):
     """Trigger an on-demand forensic autopsy across top movers and control cohort."""
     from engine.mover_autopsy import mover_autopsy_engine
 
-    top_n = payload.get("top_n", 10) if payload else 10
-    target_date = payload.get("date") if payload else None
-    segment = payload.get("segment") if payload else None
+    top_n = payload.top_n if payload else 10
+    target_date = payload.date if payload else None
+    segment = payload.segment if payload else None
 
     autopsy = await asyncio.to_thread(
         mover_autopsy_engine.run_daily_autopsy,
@@ -345,7 +397,9 @@ async def run_mover_autopsy(payload: Optional[dict] = None):
     return {"status": "ok", "data": autopsy.to_dict()}
 
 
-@router.get("/api/movers/precursors", tags=["Movers & Autopsy"])
+@router.get(
+    "/api/movers/precursors", tags=["Movers & Autopsy"], response_model=DataListEnvelopeResponse
+)
 async def get_mover_precursors(limit: int = 5, segment: Optional[str] = None):
     """Scan liquid universe and return high-conviction pre-ignition candidates."""
     from engine.precursor_radar import precursor_radar
@@ -356,7 +410,11 @@ async def get_mover_precursors(limit: int = 5, segment: Optional[str] = None):
     return {"status": "ok", "data": [c.to_dict() for c in candidates]}
 
 
-@router.get("/api/opportunities/asymmetric", tags=["Asymmetric Opportunities"])
+@router.get(
+    "/api/opportunities/asymmetric",
+    tags=["Asymmetric Opportunities"],
+    response_model=DataListEnvelopeResponse,
+)
 async def get_asymmetric_opportunities(
     limit: int = 8,
     segment: Optional[str] = None,
@@ -377,14 +435,18 @@ async def get_asymmetric_opportunities(
     return {"status": "ok", "data": [o.to_dict() for o in opps]}
 
 
-@router.post("/api/opportunities/asymmetric/scan", tags=["Asymmetric Opportunities"])
-async def run_asymmetric_opportunities_scan(payload: Optional[dict] = None):
+@router.post(
+    "/api/opportunities/asymmetric/scan",
+    tags=["Asymmetric Opportunities"],
+    response_model=DataListEnvelopeResponse,
+)
+async def run_asymmetric_opportunities_scan(payload: Optional[AsymmetricScanRequest] = None):
     """Trigger on-demand sweep across market universes for low-risk, high-reward setups."""
     from engine.asymmetric_radar import asymmetric_radar
 
-    top_n = payload.get("top_n", 8) if payload else 8
-    segment = payload.get("segment") if payload else None
-    setup_type = payload.get("setup_type") if payload else None
+    top_n = payload.top_n if payload else 8
+    segment = payload.segment if payload else None
+    setup_type = payload.setup_type if payload else None
 
     opps = await asyncio.to_thread(
         asymmetric_radar.scan_asymmetric_opportunities,
@@ -414,16 +476,14 @@ async def run_asymmetric_opportunities_scan(payload: Optional[dict] = None):
 
 
 @router.post("/api/quotes/batch", tags=["Market Data"])
-async def api_quotes_batch(req: dict):
+async def api_quotes_batch(req: BatchQuotesRequest):
     """Sidecar batch quote query endpoint."""
-    from web.skills import BatchQuotesRequest, skill_quotes_batch
+    from web.skills import skill_quotes_batch
 
-    symbols = req.get("symbols", []) if isinstance(req, dict) else []
-    exchange = req.get("exchange", "NSE") if isinstance(req, dict) else "NSE"
-    return await skill_quotes_batch(BatchQuotesRequest(symbols=symbols, exchange=exchange))
+    return await skill_quotes_batch(req)
 
 
-@router.get("/api/ticker/snapshot", tags=["Market Data"])
+@router.get("/api/ticker/snapshot", tags=["Market Data"], response_model=TickerSnapshotResponse)
 async def get_ticker_snapshot():
     """Get current snapshot of major Indian and Global indices."""
     from market.ticker_stream import ticker_stream, compute_ribbon_tickers
@@ -436,7 +496,9 @@ async def get_ticker_snapshot():
     return snap
 
 
-@router.get("/api/market/depth/{symbol}", tags=["Market Data"])
+@router.get(
+    "/api/market/depth/{symbol}", tags=["Market Data"], response_model=DataDictEnvelopeResponse
+)
 async def get_market_depth_endpoint(symbol: str):
     """
     Returns real-time Level 2 Market Depth (5 bids / 5 asks), ATP (VWAP),
@@ -470,7 +532,9 @@ async def get_market_depth_endpoint(symbol: str):
     return {"status": "ok", "data": snap.to_dict()}
 
 
-@router.get("/api/market/exchange-status", tags=["Market Data"])
+@router.get(
+    "/api/market/exchange-status", tags=["Market Data"], response_model=DataDictEnvelopeResponse
+)
 async def get_exchange_market_status_endpoint():
     """
     Returns live exchange market status across Equity, F&O, Commodity, and Currency.

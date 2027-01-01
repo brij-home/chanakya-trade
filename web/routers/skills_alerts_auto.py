@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from datetime import datetime, timezone
+from web.response_contract import iso_ist_now
 from typing import Any, Optional, Union
 
 from fastapi import APIRouter, HTTPException, Response
@@ -259,7 +259,7 @@ def skill_auto_alerts_cleanup(
                         "reason": "cleanup",
                         "reaped": reaped,
                         "purged": purged,
-                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "timestamp": iso_ist_now(),
                     },
                 )
             except Exception as e_suppressed:
@@ -301,7 +301,7 @@ def skill_auto_alerts_cleanup_expired(req: Optional[dict] = None):
                         "reason": "cleanup_expired",
                         "reaped": reaped,
                         "pruned": pruned,
-                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "timestamp": iso_ist_now(),
                     },
                 )
             except Exception as e_suppressed:
@@ -336,7 +336,7 @@ def skill_auto_alerts_purge_expired():
                         "type": "auto_alerts_sync",
                         "reason": "purge_expired",
                         "purged": purged,
-                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "timestamp": iso_ist_now(),
                     },
                 )
             except Exception as e_suppressed:
@@ -366,7 +366,7 @@ async def skill_auto_alerts_clear():
                 {
                     "type": "auto_alerts_cleared",
                     "mode": "ALL",
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "timestamp": iso_ist_now(),
                 }
             )
         except Exception as e_suppressed:
@@ -393,7 +393,7 @@ async def skill_auto_alerts_clear_test():
                     "type": "auto_alerts_cleared",
                     "mode": "TEST_ONLY",
                     "purged_count": purged_count,
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "timestamp": iso_ist_now(),
                 }
             )
         except Exception as e_suppressed:
@@ -525,7 +525,7 @@ async def skill_auto_alerts_archive(req: AutoAlertArchiveRequest):
                     "alert_id": req.alert_id,
                     "is_archived": req.archive,
                     "reason": req.reason,
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "timestamp": iso_ist_now(),
                 }
             )
         except Exception as e_suppressed:
@@ -551,7 +551,7 @@ async def skill_auto_alerts_archive_all_invalidated():
                 {
                     "type": "auto_alerts_bulk_archived",
                     "archived_count": count,
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "timestamp": iso_ist_now(),
                 }
             )
         except Exception as e_suppressed:

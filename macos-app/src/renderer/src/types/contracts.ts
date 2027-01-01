@@ -269,3 +269,13 @@ export interface BacktestResult {
   equity_curve?: number[]
   trades?: BacktestTrade[]
 }
+
+export type {
+  FoundationIntegrityResponse,
+  HealthProbeResponse,
+  ModeContractResponse,
+  ReconciliationResponse,
+  StandardErrorResponse,
+  TypedEndpointResponses,
+} from './openapi.generated'
+export { OPENAPI_API_SCHEMA_VERSION, OPENAPI_TYPED_OPS_COUNT } from './openapi.generated'

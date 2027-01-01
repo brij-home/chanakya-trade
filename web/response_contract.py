@@ -54,6 +54,16 @@ _STATUS_ALIASES: dict[str, str] = {
 
 _HEADER_SCOPED_PREFIXES: tuple[str, ...] = ("/api/", "/skills/", "/health")
 
+# Non-breaking RFC 8594 deprecation map for legacy snake_case literal /api/* paths
+DEPRECATED_PATH_SUCCESSORS: dict[str, str] = {
+    "/api/provider_health": "/api/provider-health",
+    "/api/correlation_ids": "/api/correlation-ids",
+    "/api/options/optimize_spreads": "/api/options/optimize-spreads",
+    "/api/scanner/smt_divergences": "/api/scanner/smt-divergences",
+    "/api/risk/behavioral_status": "/api/risk/behavioral-status",
+    "/api/crypto/volatility-surface": "/api/crypto/options",
+}
+
 
 def iso_ist_now() -> str:
     """Return current wall-clock timestamp in canonical ISO-8601 IST (+05:30)."""
@@ -154,12 +164,17 @@ class ApiContractHeadersMiddleware(BaseHTTPMiddleware):
             mode_label = resolve_canonical_mode_label()
             if mode_label is not None:
                 response.headers["X-Chanakya-Mode"] = mode_label
+            successor = DEPRECATED_PATH_SUCCESSORS.get(path)
+            if successor:
+                response.headers["Deprecation"] = "true"
+                response.headers["Link"] = f'<{successor}>; rel="successor-version"'
         return response
 
 
 __all__ = [
     "API_SCHEMA_VERSION",
     "CANONICAL_MODE_MAP",
+    "DEPRECATED_PATH_SUCCESSORS",
     "ApiContractHeadersMiddleware",
     "iso_ist_now",
     "normalize_api_status",

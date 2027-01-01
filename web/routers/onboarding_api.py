@@ -84,7 +84,10 @@ def _validate_safe_provider_url(url_str: str) -> str:
     return url_str
 
 
-@router.get("/api/onboarding/status")
+from web.schemas import OnboardingStatusResponse
+
+
+@router.get("/api/onboarding/status", response_model=OnboardingStatusResponse)
 async def onboarding_status(request: Request):
     from config.credentials import _kr_get
 

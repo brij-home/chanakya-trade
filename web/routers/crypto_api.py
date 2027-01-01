@@ -13,13 +13,22 @@ import logging
 
 from fastapi import APIRouter, HTTPException
 from starlette.responses import StreamingResponse
+from web.schemas import (
+    CryptoBasisResponse,
+    CryptoLiquidationsResponse,
+    CryptoOptionsResponse,
+    CryptoOrderflowResponse,
+    CryptoSmcResponse,
+    CryptoSnapshotResponse,
+    CryptoSqueezeResponse,
+)
 
 logger = logging.getLogger("chanakya.web.routers.crypto")
 
 router = APIRouter()
 
 
-@router.get("/api/crypto/snapshot", tags=["Crypto 24x7"])
+@router.get("/api/crypto/snapshot", tags=["Crypto 24x7"], response_model=CryptoSnapshotResponse)
 async def get_crypto_snapshot():
     """
     Current 24x7 snapshot of major crypto assets (BTC, ETH, SOL, BNB)
@@ -30,7 +39,7 @@ async def get_crypto_snapshot():
     return await asyncio.to_thread(crypto_stream.get_snapshot)
 
 
-@router.get("/api/crypto/smc", tags=["Crypto 24x7"])
+@router.get("/api/crypto/smc", tags=["Crypto 24x7"], response_model=CryptoSmcResponse)
 async def get_crypto_smc(
     symbol: str = "BTCUSDT",
     timeframe: str = "15m",
@@ -62,7 +71,7 @@ async def get_crypto_smc(
     return report.to_dict()
 
 
-@router.get("/api/crypto/options", tags=["Crypto 24x7"])
+@router.get("/api/crypto/options", tags=["Crypto 24x7"], response_model=CryptoOptionsResponse)
 async def get_crypto_options(currency: str = "BTC", force_refresh: bool = False):
     """
     24x7 Real-Time Crypto Options Chain & Volatility Surface via Deribit.
@@ -78,7 +87,7 @@ async def get_crypto_options(currency: str = "BTC", force_refresh: bool = False)
     )
 
 
-@router.get("/api/crypto/squeeze", tags=["Crypto 24x7"])
+@router.get("/api/crypto/squeeze", tags=["Crypto 24x7"], response_model=CryptoSqueezeResponse)
 async def get_crypto_squeeze(symbol: str = "BTCUSDT"):
     """
     Leading Indicator Squeeze & Leverage Positioning Analysis via Binance Futures.
@@ -93,7 +102,7 @@ async def get_crypto_squeeze(symbol: str = "BTCUSDT"):
     )
 
 
-@router.get("/api/crypto/orderflow", tags=["Crypto 24x7"])
+@router.get("/api/crypto/orderflow", tags=["Crypto 24x7"], response_model=CryptoOrderflowResponse)
 async def get_crypto_orderflow(
     symbol: str = "BTCUSDT",
     timeframe: str = "15m",
@@ -114,7 +123,9 @@ async def get_crypto_orderflow(
     )
 
 
-@router.get("/api/crypto/liquidations", tags=["Crypto 24x7"])
+@router.get(
+    "/api/crypto/liquidations", tags=["Crypto 24x7"], response_model=CryptoLiquidationsResponse
+)
 async def get_crypto_liquidations(symbol: str = "BTCUSDT"):
     """
     Institutional Liquidation Cascade & Flush Exhaustion Reversal Detector.
@@ -129,7 +140,7 @@ async def get_crypto_liquidations(symbol: str = "BTCUSDT"):
     )
 
 
-@router.get("/api/crypto/basis", tags=["Crypto 24x7"])
+@router.get("/api/crypto/basis", tags=["Crypto 24x7"], response_model=CryptoBasisResponse)
 async def get_crypto_basis():
     """
     Institutional Delta-Neutral Basis & Funding Rate Arbitrage Engine.
@@ -143,7 +154,13 @@ async def get_crypto_basis():
     )
 
 
-@router.get("/api/crypto/volatility-surface", tags=["Crypto 24x7"])
+@router.get(
+    "/api/crypto/volatility-surface",
+    tags=["Crypto 24x7"],
+    response_model=CryptoOptionsResponse,
+    deprecated=True,
+    operation_id="get_crypto_volatility_surface_legacy",
+)
 async def get_crypto_volatility_surface(currency: str = "BTC", force_refresh: bool = False):
     """
     Institutional 24x7 Deribit Options Surface, ATM IV vs 30d Realized Volatility Spread,

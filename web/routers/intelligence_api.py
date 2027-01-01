@@ -416,7 +416,6 @@ class ChainIntegrityRequest(BaseModel):
 async def skill_options_chain_integrity(req: ChainIntegrityRequest):
     """Validate an options chain snapshot against institutional data quality standards."""
     try:
-        from datetime import datetime, timezone
         from engine.options_chain_integrity import validate_options_chain
 
         def _evaluate_chain_integrity() -> dict:
@@ -445,7 +444,9 @@ async def skill_options_chain_integrity(req: ChainIntegrityRequest):
                     if not expiry:
                         expiry = str(getattr(live_contracts[0], "expiry", "") or "")
                     if chain_ts is None:
-                        chain_ts = datetime.now(timezone.utc).isoformat()
+                        from web.response_contract import iso_ist_now
+
+                        chain_ts = iso_ist_now()
                 else:
                     chain_rows = []
 

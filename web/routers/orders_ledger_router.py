@@ -8,6 +8,7 @@ from typing import Optional
 from fastapi import APIRouter, Query
 from fastapi.responses import Response
 from web.fast_json import FastJSONResponse as JSONResponse
+from web.schemas import OrdersLedgerResponse, OrdersLedgerSummaryResponse
 
 from web.services.orders_ledger_service import (
     MAX_EXPORT_ROWS,
@@ -20,7 +21,7 @@ from web.services.orders_ledger_service import (
 router = APIRouter(tags=["Orders & Reconciliation"])
 
 
-@router.get("/api/orders")
+@router.get("/api/orders", response_model=OrdersLedgerResponse)
 async def api_list_orders(
     status: Optional[str] = Query(default=None, description="Comma-separated statuses or ALL"),
     symbol: Optional[str] = Query(default=None, max_length=64),
@@ -63,7 +64,7 @@ async def api_list_orders(
     return JSONResponse(payload)
 
 
-@router.get("/api/orders/summary")
+@router.get("/api/orders/summary", response_model=OrdersLedgerSummaryResponse)
 async def api_orders_summary():
     """Lightweight read-only order status counts for status strip and execution drawer badges."""
     payload = await asyncio.to_thread(get_orders_ledger_summary)
