@@ -308,6 +308,15 @@ class DataSyncScheduler:
 
         snap = fetch_and_record_nse_fno_ban()
         mwpl_snap = fetch_and_record_nse_mwpl_limits(ref_date=now_ist)
+        ncl_margin_count = 0
+        try:
+            from market.ncl_exposure_margin import fetch_and_record_ncl_exposure_margin
+
+            em_snap = fetch_and_record_ncl_exposure_margin()
+            if em_snap is not None:
+                ncl_margin_count = len(em_snap.symbols)
+        except Exception as exc_em:
+            logger.debug("[DataSync] NCL exposure margin refresh skipped: %s", exc_em)
         active_snap = mwpl_snap or snap
         if active_snap is None:
             return {"status": "UNAVAILABLE", "session_date": today_str}
@@ -326,6 +335,7 @@ class DataSyncScheduler:
             "banned_count": len(active_snap.banned_symbols),
             "banned_symbols": list(active_snap.banned_symbols),
             "mwpl_limits_count": len(getattr(active_snap, "mwpl_limits", {}) or {}),
+            "ncl_exposure_margin_15pct_count": ncl_margin_count,
         }
 
     def sync_daily_participant_oi(self, force: bool = False) -> Dict[str, Any]:

@@ -215,8 +215,9 @@ INDEX_BENCHMARKS: frozenset[str] = frozenset(
 )
 
 # ── 6. Official Indian Derivatives (F&O) Universes (SSOT) ─────────────────────
-# Canonical active derivatives underlying list (reconciled with live Fyers NSE_FO/BSE_FO masters 2026-12-21).
-# Core invariant: 7 primary indices + 218 single-stock equities = 225 core liquid F&O underlyings.
+# Canonical active derivatives underlying list (reconciled with live Fyers NSE_FO/BSE_FO masters 2027-01-01).
+# Core invariant: 7 primary indices + 224 single-stock equities = 231 core (230 live NSE_FO incl. NIFTYFPI;
+# INOXWIND exited eff. 2026-12-30 per NSE/FAOP/77091; 7 stocks added eff. 2026-12-30 per NSE/FAOP/77862).
 # Extended exchange-listed index derivatives (`EXTENDED_FNO_INDEX_SYMBOLS`) add `NIFTYFPI` and BSE `FOCIT`.
 FNO_INDEX_SYMBOLS: frozenset[str] = frozenset(
     {
@@ -295,6 +296,7 @@ FNO_EQUITY_SYMBOLS: frozenset[str] = frozenset(
         "CROMPTON",
         "CUB",
         "CUMMINSIND",
+        "CUPID",
         "DABUR",
         "DATAPATTNS",
         "DELHIVERY",
@@ -316,9 +318,11 @@ FNO_EQUITY_SYMBOLS: frozenset[str] = frozenset(
         "GODREJCP",
         "GODREJPROP",
         "GRASIM",
+        "GROWW",
         "GVT&D",
         "HAL",
         "HAVELLS",
+        "HBLENGINE",
         "HCLTECH",
         "HDFCAMC",
         "HDFCBANK",
@@ -340,7 +344,6 @@ FNO_EQUITY_SYMBOLS: frozenset[str] = frozenset(
         "INDUSINDBK",
         "INDUSTOWER",
         "INFY",
-        "INOXWIND",
         "IOC",
         "IRFC",
         "ITC",
@@ -357,8 +360,10 @@ FNO_EQUITY_SYMBOLS: frozenset[str] = frozenset(
         "KOTAKBANK",
         "KPITTECH",
         "LAURUSLABS",
+        "LENSKART",
         "LICHSGFIN",
         "LICI",
+        "LLOYDSME",
         "LODHA",
         "LT",
         "LTF",
@@ -436,6 +441,7 @@ FNO_EQUITY_SYMBOLS: frozenset[str] = frozenset(
         "TATAPOWER",
         "TATASTEEL",
         "TCS",
+        "TDPOWERSYS",
         "TECHM",
         "TIINDIA",
         "TITAN",
@@ -455,6 +461,7 @@ FNO_EQUITY_SYMBOLS: frozenset[str] = frozenset(
         "VOLTAS",
         "WAAREEENER",
         "WIPRO",
+        "WOCKPHARMA",
         "YESBANK",
         "ZYDUSLIFE",
     }

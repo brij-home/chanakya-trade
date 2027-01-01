@@ -1944,6 +1944,23 @@ def validate_pretrade(
     if fno_ban_gate.blocked:
         blocking.append(fno_ban_gate.reason or "Security is in F&O Ban Period")
 
+    # Non-blocking NCL 15% Additional Exposure Margin advisory (NCL/CMPT/77998 eff. 2027-01-01)
+    if str(segment or "").upper() in ("FNO", "FUTURES", "OPTIONS", "NFO", "BFO"):
+        try:
+            from market.ncl_exposure_margin import get_ncl_exposure_margin_advisory
+
+            _ncl_adv = get_ncl_exposure_margin_advisory(symbol, as_of=now_ref.date())
+            if _ncl_adv.get("status") == "ACTIVE_15PCT":
+                all_warnings.append(
+                    f"NCL +{float(_ncl_adv.get('additional_margin_pct') or 15.0):.0f}% Additional "
+                    f"Exposure Margin applies to {_ncl_adv.get('symbol')} "
+                    f"({_ncl_adv.get('circular_ref')}; higher of ASM or 15%, non-cumulative)."
+                )
+        except Exception as _exc_ncl:
+            logger.debug(
+                "[pretrade] NCL exposure margin advisory skipped for %s: %s", symbol, _exc_ncl
+            )
+
     # Gate 3: Lot size
     lot_gate = _gate_lot_size(quantity, segment, lot_size)
     gate_results["lot_size"] = lot_gate

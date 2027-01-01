@@ -542,6 +542,34 @@ def _collect_extended_diagnostics(now_ist: datetime) -> dict[str, Any]:
         finally:
             con.close()
 
+    # 8. NCL 15% Additional Exposure Margin monthly snapshot freshness (NCL/CMPT/77998)
+    try:
+        from market.ncl_exposure_margin import get_ncl_exposure_margin_snapshot
+
+        ncl_snap = get_ncl_exposure_margin_snapshot()
+        eff_str = str(ncl_snap.effective_date or "")[:10]
+        if ncl_snap.provenance == "EMPTY_DEFAULT" or not ncl_snap.symbols:
+            ncl_state, age_days = "MISSING", None
+        else:
+            try:
+                age_days = (now_ist.date() - datetime.fromisoformat(eff_str).date()).days
+            except ValueError:
+                age_days = None
+            ncl_state = (
+                "STALE"
+                if (age_days is not None and age_days > 45)
+                else ("REFRESH_DUE" if (age_days is not None and age_days > 30) else "FRESH")
+            )
+        diag["ncl_exposure_margin"] = {
+            "status": ncl_state,
+            "effective_date": eff_str or None,
+            "age_days": age_days,
+            "symbols_count": len(ncl_snap.symbols),
+            "circular_ref": ncl_snap.circular_ref or None,
+        }
+    except Exception as exc:
+        diag["ncl_exposure_margin"] = {"status": "ERROR", "error": str(exc)[:100]}
+
     return diag
 
 
@@ -571,6 +599,18 @@ def format_data_health_alert_digest(manifest: dict[str, Any], *, max_days: int =
         lines.append(
             f"- [BROKER] FYERS_PLAN={pv.get('configured_plan')} vs profile.is_prime={pv.get('verified_is_prime')}"
         )
+    ncl_em = diag.get("ncl_exposure_margin") or {}
+    if ncl_em.get("status") in ("MISSING", "REFRESH_DUE", "STALE"):
+        lines.append(
+            f"- [NCL_MARGIN] Additional 15% exposure margin list is {ncl_em.get('status')} "
+            f"(effective={ncl_em.get('effective_date')}, age={ncl_em.get('age_days')}d); update NCL_EXPOSURE_MARGIN_URL."
+        )
+    for add_ev in fno.get("additions") or []:
+        days = add_ev.get("days_remaining")
+        if isinstance(days, int) and 0 <= days <= max_days:
+            lines.append(
+                f"- [{add_ev.get('effective_date')}] F&O ADD {add_ev.get('symbol')} ({days}d) - verify live lot size"
+            )
     if not lines:
         return None
     return "ChanakyaTrade Metadata & Deadline Digest:\n" + "\n".join(lines)

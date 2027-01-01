@@ -151,6 +151,7 @@ STANDARD_LOT_SIZES: dict[str, int] = {
     "CROMPTON": 2150,
     "CUB": 2325,
     "CUMMINSIND": 100,
+    "CUPID": 1200,  # NSE/FAOP/77862 eff. 2026-12-30
     "DABUR": 1250,
     "DATAPATTNS": 125,
     "DELHIVERY": 2075,
@@ -172,9 +173,11 @@ STANDARD_LOT_SIZES: dict[str, int] = {
     "GODREJCP": 500,
     "GODREJPROP": 325,
     "GRASIM": 250,
+    "GROWW": 2200,  # NSE/FAOP/77862 eff. 2026-12-30
     "GVT&D": 125,
     "HAL": 150,
     "HAVELLS": 500,
+    "HBLENGINE": 700,  # NSE/FAOP/77862 eff. 2026-12-30
     "HCLTECH": 400,
     "HDFCAMC": 300,
     "HDFCBANK": 650,
@@ -216,8 +219,10 @@ STANDARD_LOT_SIZES: dict[str, int] = {
     "KOTAKBANK": 2000,
     "KPITTECH": 775,
     "LAURUSLABS": 425,
+    "LENSKART": 725,  # NSE/FAOP/77862 eff. 2026-12-30
     "LICHSGFIN": 1000,
     "LICI": 1400,
+    "LLOYDSME": 350,  # NSE/FAOP/77862 eff. 2026-12-30
     "LODHA": 625,
     "LT": 175,
     "LTF": 2250,
@@ -296,6 +301,7 @@ STANDARD_LOT_SIZES: dict[str, int] = {
     "TATAPOWER": 1450,
     "TATASTEEL": 2750,
     "TCS": 225,
+    "TDPOWERSYS": 800,  # NSE/FAOP/77862 eff. 2026-12-30
     "TECHM": 1200,
     "TIINDIA": 200,
     "TITAN": 175,
@@ -315,6 +321,7 @@ STANDARD_LOT_SIZES: dict[str, int] = {
     "VOLTAS": 375,
     "WAAREEENER": 175,
     "WIPRO": 3000,
+    "WOCKPHARMA": 225,  # NSE/FAOP/77862 eff. 2026-12-30
     "YESBANK": 31100,
     "ZYDUSLIFE": 450,
 }
