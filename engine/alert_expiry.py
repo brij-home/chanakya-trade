@@ -60,11 +60,12 @@ def get_expiry_metadata(
     expiry_type: Optional[str] = None,
     symbol: Optional[str] = None,
     contract_symbol: Optional[str] = None,
+    ref_date: Optional[date] = None,
 ) -> dict[str, Any]:
     """
     Computes human-readable month name, weekly date indicator, DTE, and formatted badge string.
     """
-    now = datetime.now(IST).date()
+    now = ref_date if ref_date is not None else datetime.now(IST).date()
     dt = None
     if expiry_str:
         for fmt in ("%Y-%m-%d", "%d-%b-%Y", "%d-%m-%Y"):

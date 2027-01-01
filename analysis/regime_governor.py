@@ -431,48 +431,44 @@ def compute_causal_regime_posteriors(
     """Compute causal posterior probabilities across {TREND_EXPANSION, PINNED_RANGE, HIGH_VOL_SHOCK}.
 
     Returns {} when live VIX is missing (fail-closed UNAVAILABLE semantics). Uses a causal
-    GaussianMixture fit strictly on `feature_history` when >= 30 historical observations exist,
-    or a diagonal Mahalanobis Gaussian log-likelihood softmax over standardized continuous state.
+    GaussianMixture fit strictly on `feature_history` when >= 30 historical observations exist
+    and observed optional features are provided, or a diagonal Gaussian log-likelihood softmax
+    strictly over the observed (non-None, finite) dimensions so missing metrics are marginalized
+    out rather than replaced with fabricated trend defaults.
     """
     if vix is None or not math.isfinite(float(vix)) or float(vix) <= 0.0:
         return {}
     vix_f = float(vix)
-    adx_f = (
-        float(adx_14)
-        if adx_14 is not None and math.isfinite(float(adx_14))
-        else (16.0 if is_orb_trapped else 24.0)
-    )
-    chop_f = (
-        float(chop_14)
-        if chop_14 is not None and math.isfinite(float(chop_14))
-        else (58.0 if is_orb_trapped else 45.0)
-    )
+    adx_f = float(adx_14) if adx_14 is not None and math.isfinite(float(adx_14)) else None
+    chop_f = float(chop_14) if chop_14 is not None and math.isfinite(float(chop_14)) else None
     rv_f = (
         float(realized_vol_pct)
         if realized_vol_pct is not None and math.isfinite(float(realized_vol_pct))
-        else vix_f * 0.9
+        else None
     )
     chg_f = (
         abs(float(nifty_chg_pct))
         if nifty_chg_pct is not None and math.isfinite(float(nifty_chg_pct))
-        else (0.15 if is_orb_trapped else 0.45)
+        else None
     )
 
-    obs = [vix_f, adx_f, chop_f, rv_f, chg_f]
+    obs_opt: list[float | None] = [vix_f, adx_f, chop_f, rv_f, chg_f]
 
     # Causal rolling GMM when caller supplies strictly backward history >= 30 bars
-    if feature_history and len(feature_history) >= 30:
+    # AND full continuous feature vector (never fit on fabricated defaults).
+    if feature_history and len(feature_history) >= 30 and all(x is not None for x in obs_opt):
         try:
             import numpy as np
             from sklearn.mixture import GaussianMixture
 
+            obs = [float(x) for x in obs_opt]  # type: ignore[arg-type]
             rows = [
                 [
                     float(h.get("vix", vix_f)),
-                    float(h.get("adx_14", adx_f)),
-                    float(h.get("chop_14", chop_f)),
-                    float(h.get("realized_vol_pct", rv_f)),
-                    abs(float(h.get("nifty_chg_pct", chg_f))),
+                    float(h.get("adx_14", obs[1])),
+                    float(h.get("chop_14", obs[2])),
+                    float(h.get("realized_vol_pct", obs[3])),
+                    abs(float(h.get("nifty_chg_pct", obs[4]))),
                 ]
                 for h in feature_history
                 if h.get("vix") is not None
@@ -505,7 +501,7 @@ def compute_causal_regime_posteriors(
         except Exception as e_suppressed:
             logger.debug(f"[regime_governor] Non-fatal exception suppressed: {e_suppressed}")
 
-    # Fallback: continuous diagonal Gaussian log-likelihood softmax over empirical NSE anchors
+    # Fallback: continuous diagonal Gaussian log-likelihood softmax over observed dimensions only
     # Feature tuple: (vix, adx_14, chop_14, realized_vol_pct, abs_nifty_chg_pct)
     clusters = {
         "TREND_EXPANSION": ((15.0, 29.0, 40.0, 14.5, 0.75), (3.5, 7.0, 8.0, 4.0, 0.45)),
@@ -514,7 +510,11 @@ def compute_causal_regime_posteriors(
     }
     log_likes: dict[str, float] = {}
     for name, (means, sigmas) in clusters.items():
-        ll = -0.5 * sum(((x - m) / s) ** 2 + math.log(s) for x, m, s in zip(obs, means, sigmas))
+        ll = -0.5 * sum(
+            ((float(x) - m) / s) ** 2 + math.log(s)
+            for x, m, s in zip(obs_opt, means, sigmas)
+            if x is not None
+        )
         log_likes[name] = ll
     max_ll = max(log_likes.values())
     weights = {k: math.exp(v - max_ll) for k, v in log_likes.items()}

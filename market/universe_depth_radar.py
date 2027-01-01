@@ -674,6 +674,14 @@ def get_universe_depth_radar(
 
     else:
         # ── Daytime Session (09:15 - 15:30 IST): Full Indian Market Universe ───────────────
+        if norm_seg in ("BSE", "BFO"):
+            from engine.index_flow_proxy import resolve_front_month_index_future
+
+            for sym in ("SENSEX", "BANKEX"):
+                fut_sym = resolve_front_month_index_future(sym) or f"BSE:{sym}-INDEX"
+                if not any(c[0] == fut_sym for c in candidates):
+                    candidates.append((fut_sym, "BSE_BFO_L2"))
+
         if norm_seg in ("ALL", "FNO", "INDICES"):
             from market.fyers_tbt_manager import resolve_tradable_tbt_symbol
             from engine.index_flow_proxy import resolve_front_month_index_future
@@ -706,7 +714,17 @@ def get_universe_depth_radar(
                     candidates.append((sym, "CURRENCY_CDS"))
 
     # Also check active Fyers TBT slots during daytime to include live ATM strikes
-    if nse_open:
+    # (Never leak NSE TBT slots into explicit BSE/BFO, STOCKS, MCX, or CDS filters.)
+    if nse_open and norm_seg in (
+        "ALL",
+        "FNO",
+        "INDICES",
+        "ACTIVE_RADAR",
+        "ALERTS",
+        "TBT",
+        "BSE",
+        "BFO",
+    ):
         try:
             from config.runtime_profile import get_process_role
             from market.fyers_tbt_manager import fyers_tbt_manager
@@ -725,7 +743,11 @@ def get_universe_depth_radar(
             )
             for slot in slots_list:
                 sym = slot.get("symbol")
-                if sym and not any(c[0] == sym for c in candidates):
+                if not sym:
+                    continue
+                if norm_seg in ("BSE", "BFO") and not str(sym).upper().startswith(("BSE:", "BFO:")):
+                    continue
+                if not any(c[0] == sym for c in candidates):
                     role = slot.get("role", "TBT_STREAM")
                     tag = "ACTIVE_TBT" if role != "PRIMARY_CORE" else "INDEX_CORE"
                     candidates.append((sym, tag))
@@ -926,7 +948,7 @@ def get_universe_depth_radar(
 
             is_open = (
                 nse_open
-                if seg_tag in ("INDEX_FUT", "STOCK_FNO", "INDEX_CORE", "ACTIVE_TBT")
+                if seg_tag in ("INDEX_FUT", "STOCK_FNO", "INDEX_CORE", "ACTIVE_TBT", "BSE_BFO_L2")
                 else mcx_open
             )
             provenance_val = getattr(snap, "provenance", "BROKER_L2")

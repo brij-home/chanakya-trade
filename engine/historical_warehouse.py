@@ -88,7 +88,12 @@ class HistoricalWarehouse:
     def _interval_key(self, interval: str) -> str:
         from config.constants import normalize_bar_interval
 
-        return normalize_bar_interval(interval)
+        key = normalize_bar_interval(interval)
+        if key.isdigit():
+            raise ValueError(
+                f"Ambiguous numeric bar interval {interval!r}; use explicit unit (e.g. '3m', 'day')."
+            )
+        return key
 
     def _legacy_path(self, symbol: str, interval: str) -> Path:
         """Legacy single-file location (read-only base for pre-segment data)."""
@@ -543,8 +548,9 @@ class HistoricalWarehouse:
         if df.empty:
             return df
 
-        if df.index.tz is not None:
-            df.index = df.index.tz_convert("Asia/Kolkata").tz_localize(None)
+        from market.ohlcv_utils import ensure_tz_naive_index
+
+        df = ensure_tz_naive_index(df, tz_convert="Asia/Kolkata")
 
         norm_inv = str(interval).lower()
 
