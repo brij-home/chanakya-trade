@@ -54,9 +54,17 @@ def generate_quantitative_fallback(
         if t1 > ltp * 4.0 or (u_spot and abs(t1 - float(u_spot)) / float(u_spot) < 0.35):
             t1 = round(ltp + 2.0 * max(0.5, abs(ltp - sl)), 1)
 
-    risk_pts = abs(ltp - sl)
-    reward_pts = abs(t1 - ltp)
-    rr = reward_pts / risk_pts if risk_pts > 0 else 0.0
+    from engine.options_hedging import resolve_credit_spread_payoff
+
+    _cs_fb = resolve_credit_spread_payoff(alert)
+    if _cs_fb is not None:
+        risk_pts = _cs_fb["max_loss"]
+        reward_pts = _cs_fb["max_profit"]
+        rr = _cs_fb["rr_ratio"]
+    else:
+        risk_pts = abs(ltp - sl)
+        reward_pts = abs(t1 - ltp)
+        rr = reward_pts / risk_pts if risk_pts > 0 else 0.0
 
     # Base quant score anchored to actual setup confidence (capped at 80, never inflating <70 setups)
     raw_conf = getattr(alert, "confidence", None)

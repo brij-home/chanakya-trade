@@ -217,6 +217,26 @@ def compute_symbol_realized_vol_20d(
     return None
 
 
+MAX_ABS_SKEW_25D: float = 2.0
+MAX_ABS_TERM_SLOPE: float = 40.0
+
+
+def sanitize_skew_and_slope(
+    skew_25d: Optional[float],
+    term_structure_slope: Optional[float],
+) -> tuple[Optional[float], Optional[float]]:
+    """Null non-finite or extreme wing/term-structure anomalies beyond SSOT bounds."""
+    skew_out = float(skew_25d) if skew_25d is not None else None
+    if skew_out is not None and (not math.isfinite(skew_out) or abs(skew_out) > MAX_ABS_SKEW_25D):
+        skew_out = None
+    slope_out = float(term_structure_slope) if term_structure_slope is not None else None
+    if slope_out is not None and (
+        not math.isfinite(slope_out) or abs(slope_out) > MAX_ABS_TERM_SLOPE
+    ):
+        slope_out = None
+    return skew_out, slope_out
+
+
 def calculate_25delta_skew(
     iv_25d_put: float,
     iv_25d_call: float,
@@ -225,10 +245,14 @@ def calculate_25delta_skew(
     """
     Normalized 25-Delta Risk Reversal Skew: (IV_25P - IV_25C) / ATM_IV.
     Positive value indicates put demand / downside tail protection.
+    Returns None for non-finite or extreme wing anomalies (|skew| > MAX_ABS_SKEW_25D).
     """
     if atm_iv <= 0 or iv_25d_put <= 0 or iv_25d_call <= 0:
         return None
-    return round((iv_25d_put - iv_25d_call) / atm_iv, 4)
+    val = (iv_25d_put - iv_25d_call) / atm_iv
+    if not math.isfinite(val) or abs(val) > MAX_ABS_SKEW_25D:
+        return None
+    return round(val, 4)
 
 
 def compute_iv_rank_and_percentile(
@@ -428,9 +452,28 @@ def extract_surface_inputs_from_chain(
     if not by_exp:
         return {}
 
-    sorted_exps = sorted(by_exp.keys())
     clean_u = str(underlying or "").upper().strip()
     is_idx = clean_u in FNO_INDEX_ROOTS
+
+    def _is_expired_0dte(exp_d: dt_date, dte_int: int) -> bool:
+        if dte_int != 0:
+            return False
+        try:
+            from market.rule_schedule import derivative_close
+
+            close_t = derivative_close(exp_d, expiring_index=is_idx)
+            close_dt = datetime.combine(exp_d, close_t, tzinfo=IST)
+            return ref_dt > close_dt
+        except Exception:
+            return False
+
+    sorted_exps = [
+        exp_d
+        for exp_d in sorted(by_exp.keys())
+        if not _is_expired_0dte(exp_d, by_exp[exp_d][0]["dte"])
+    ]
+    if not sorted_exps:
+        return {}
 
     def _effective_dte_days(exp_d: dt_date, dte_int: int) -> float:
         if dte_int > 0:

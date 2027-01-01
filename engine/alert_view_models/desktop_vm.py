@@ -404,16 +404,23 @@ def build_alert_view_model(alert: Any, *, now_ist: Optional[datetime] = None) ->
         else:
             risk_sl = None
 
-    sl_risk_pct = (
-        round(abs(entry - risk_sl) / entry * 100.0, 2)
-        if (entry and risk_sl and entry > 0)
-        else None
-    )
-    t1_rr = (
-        round(abs(t1 - entry) / abs(entry - risk_sl), 2)
-        if (entry and risk_sl and t1 and abs(entry - risk_sl) > 0)
-        else None
-    )
+    from engine.options_hedging import resolve_credit_spread_payoff
+
+    _cs_vm = resolve_credit_spread_payoff(alert) if is_neutral_spread else None
+    if _cs_vm is not None:
+        sl_risk_pct = _cs_vm["wing_risk_pct"]
+        t1_rr = _cs_vm["rr_ratio"]
+    else:
+        sl_risk_pct = (
+            round(abs(entry - risk_sl) / entry * 100.0, 2)
+            if (entry and risk_sl and entry > 0)
+            else None
+        )
+        t1_rr = (
+            round(abs(t1 - entry) / abs(entry - risk_sl), 2)
+            if (entry and risk_sl and t1 and abs(entry - risk_sl) > 0)
+            else None
+        )
     locked_r = (
         round(
             ((sl - entry) if is_upward else (entry - sl)) / abs(entry - risk_sl),

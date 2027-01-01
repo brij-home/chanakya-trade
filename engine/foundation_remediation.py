@@ -56,6 +56,7 @@ def apply_foundation_remediation(
         "archived_trade_episodes": 0,
         "archived_pattern_outcomes": 0,
         "quarantined_iv_rows": 0,
+        "nulled_iv_extreme_rows": 0,
         "removed_orphan_sidecars": [],
     }
 
@@ -150,6 +151,45 @@ def apply_foundation_remediation(
                     if cur_q.rowcount and cur_q.rowcount > 0:
                         summary["quarantined_iv_rows"] += int(cur_q.rowcount)
                         conn.execute(f"DELETE FROM iv_daily_surface WHERE {where_sql}")
+                # Non-destructively archive original extreme skew/slope rows, then NULL only bad columns
+                from engine.iv_surface_core import MAX_ABS_SKEW_25D, MAX_ABS_TERM_SLOPE
+
+                ext_preds = []
+                ext_params: list[object] = [now_iso]
+                if "skew_25d" in cols:
+                    ext_preds.append("(skew_25d IS NOT NULL AND ABS(skew_25d) > ?)")
+                    ext_params.append(MAX_ABS_SKEW_25D)
+                if "term_structure_slope" in cols:
+                    ext_preds.append(
+                        "(term_structure_slope IS NOT NULL AND ABS(term_structure_slope) > ?)"
+                    )
+                    ext_params.append(MAX_ABS_TERM_SLOPE)
+                if ext_preds:
+                    ext_where = " OR ".join(ext_preds)
+                    cur_ext = conn.execute(
+                        f"INSERT OR IGNORE INTO iv_daily_surface_quarantine "
+                        f"SELECT *, 'EXTREME_SKEW_OR_SLOPE_NULLED', ? "
+                        f"FROM iv_daily_surface WHERE {ext_where}",
+                        tuple(ext_params),
+                    )
+                    nulled_cnt = 0
+                    if "skew_25d" in cols:
+                        c_sk = conn.execute(
+                            "UPDATE iv_daily_surface SET skew_25d = NULL "
+                            "WHERE skew_25d IS NOT NULL AND ABS(skew_25d) > ?",
+                            (MAX_ABS_SKEW_25D,),
+                        )
+                        nulled_cnt = max(nulled_cnt, int(c_sk.rowcount or 0))
+                    if "term_structure_slope" in cols:
+                        c_sl = conn.execute(
+                            "UPDATE iv_daily_surface SET term_structure_slope = NULL "
+                            "WHERE term_structure_slope IS NOT NULL AND ABS(term_structure_slope) > ?",
+                            (MAX_ABS_TERM_SLOPE,),
+                        )
+                        nulled_cnt = max(nulled_cnt, int(c_sl.rowcount or 0))
+                    summary["nulled_iv_extreme_rows"] = int(
+                        max(nulled_cnt, int(cur_ext.rowcount or 0))
+                    )
             conn.commit()
             chk = (conn.execute("PRAGMA quick_check").fetchone() or ["ERROR"])[0]
             if chk != "ok":

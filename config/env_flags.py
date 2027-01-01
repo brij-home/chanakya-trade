@@ -65,3 +65,35 @@ def safe_int(value: object, default: int = 0) -> int:
         return int(float(value))  # type: ignore[arg-type]
     except (TypeError, ValueError, OverflowError):
         return default
+
+
+TRANSIENT_NETWORK_ERROR_MARKERS: tuple[str, ...] = (
+    "11001",
+    "getaddrinfo",
+    "name resolution",
+    "nameresolutionerror",
+    "name or service not known",
+    "could not resolve",
+    "failed to perform",
+    "curl: (6)",
+    "curl: (7)",
+    "curl: (28)",
+    "max retries exceeded",
+    "connectionerror",
+    "connection refused",
+    "connection reset",
+    "winerror 10054",
+    "network is unreachable",
+    "no route to host",
+    "timed out",
+    "timeout",
+    "temporary failure",
+    "eof occurred",
+    "ssl:",
+)
+
+
+def is_transient_network_error(err: object) -> bool:
+    """Return True when an error string/exception indicates DNS/socket/transport outage."""
+    low = str(err or "").lower()
+    return any(tok in low for tok in TRANSIENT_NETWORK_ERROR_MARKERS)

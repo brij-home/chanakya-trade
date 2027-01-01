@@ -47,7 +47,12 @@ def _score_alert(alert: object, nifty_posture: str = "NEUTRAL") -> float:
         direction = str(getattr(alert, "direction", "") or "")
         alert_type = str(getattr(alert, "alert_type", "") or "").upper()
 
-        if ltp > 0 and target > 0 and sl > 0:
+        from engine.options_hedging import resolve_credit_spread_payoff
+
+        _cs_arb = resolve_credit_spread_payoff(alert)
+        if _cs_arb is not None:
+            rr = min(_cs_arb["rr_ratio"], 6.0)
+        elif ltp > 0 and target > 0 and sl > 0:
             risk = abs(ltp - sl)
             reward = abs(target - ltp)
             rr = min(reward / max(0.01, risk), 6.0)

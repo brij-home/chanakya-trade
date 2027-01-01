@@ -298,24 +298,23 @@ def run_geometry_and_sl_gates(ctx: Tier1Context) -> tuple[bool, str, dict[str, b
             or plan_d.get("sl_credit_frac")
             or 0.0
         )
-        has_credit_condor_units = bool(
-            atype == "DEFINED_RISK_NEUTRAL"
-            and isinstance(metrics_d, dict)
-            and float(metrics_d.get("max_loss", 0.0) or 0.0) > 0.0
-            and float(metrics_d.get("net_credit", 0.0) or 0.0) > 0.0
-            and entry_anchor > 0.0
-            and sl > 0.0
-            and sl < entry_anchor
+        from engine.options_hedging import resolve_credit_spread_payoff
+
+        _cs_payoff = (
+            resolve_credit_spread_payoff(alert)
+            if (entry_anchor > 0.0 and sl > 0.0 and sl < entry_anchor)
+            else None
         )
         max_risk = 55.0
         if net_debit_sp > 0.0 and sp_sl > 0.0 and sp_sl < net_debit_sp:
             risk_pct = ((net_debit_sp - sp_sl) / net_debit_sp) * 100.0
         elif sl_credit_frac > 0.0:
             risk_pct = sl_credit_frac * 100.0
-        elif has_credit_condor_units:
-            # Credit condors store trigger_level=spot and stop_loss=spread max loss/unit;
-            # never subtract option points from underlying spot (which yields ~99.99%).
-            risk_pct = (sl / entry_anchor) * 100.0
+        elif _cs_payoff is not None:
+            # Defined-risk credit spreads/condors collect ~20-35% of wing width,
+            # so max_loss/wing_width naturally sits at 65-80%; cap at 85% (reject <15% credit).
+            max_risk = 85.0
+            risk_pct = _cs_payoff["wing_risk_pct"]
         else:
             # Never reuse synthetic `risk_pts = 100.0` (R:R placeholder) as a point loss.
             actual_risk_pts = abs(entry_anchor - sl) if sl > 0 else 0.0

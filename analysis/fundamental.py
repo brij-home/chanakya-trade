@@ -44,11 +44,7 @@ _fund_cache_lock = _fund_ttl_cache.lock
 
 
 def _put_fund_cache(key: str, ts: float, snap: "FundamentalSnapshot") -> None:
-    _fund_cache[key] = (ts, snap)
-    if hasattr(_fund_cache, "move_to_end"):
-        _fund_cache.move_to_end(key)
-        while len(_fund_cache) > _MAX_FUND_CACHE:
-            _fund_cache.popitem(last=False)
+    _fund_ttl_cache.set(key, snap, timestamp=ts)
 
 
 # ── Result dataclass ─────────────────────────────────────────
@@ -601,11 +597,7 @@ _yf_data_lock = _yf_ttl_cache.lock
 
 
 def _put_yf_data_cache(sym_clean: str, ts: float, payload: dict) -> None:
-    _yf_data_cache[sym_clean] = (ts, payload)
-    if hasattr(_yf_data_cache, "move_to_end"):
-        _yf_data_cache.move_to_end(sym_clean)
-        while len(_yf_data_cache) > _MAX_FUND_CACHE:
-            _yf_data_cache.popitem(last=False)
+    _yf_ttl_cache.set(sym_clean, payload, timestamp=ts)
 
 
 def clear_fundamental_caches() -> int:
@@ -731,8 +723,7 @@ def _fetch_yfinance(symbol: str, fast: bool = False) -> dict:
     if cache:
         cached_sql = cache.get_macro(f"yf_fund_{sym_clean}")
         if cached_sql and isinstance(cached_sql, dict):
-            with _yf_data_lock:
-                _put_yf_data_cache(sym_clean, now, cached_sql)
+            _put_yf_data_cache(sym_clean, now, cached_sql)
             return cached_sql.copy()
 
     try:
@@ -854,8 +845,7 @@ def _fetch_yfinance(symbol: str, fast: bool = False) -> dict:
                 "sepa_qualified": _extract_eps_acceleration(info, None)[4],
                 "_data_source": "yfinance_fast",
             }
-            with _yf_data_lock:
-                _put_yf_data_cache(sym_clean, now, res)
+            _put_yf_data_cache(sym_clean, now, res)
             if cache:
                 cache.save_macro(f"yf_fund_{sym_clean}", res, ttl_minutes=1440)
             return res
@@ -1081,8 +1071,7 @@ def _fetch_yfinance(symbol: str, fast: bool = False) -> dict:
             "_data_source": "yfinance",
         }
 
-        with _yf_data_lock:
-            _put_yf_data_cache(sym_clean, now, res)
+        _put_yf_data_cache(sym_clean, now, res)
 
         return res
     except Exception:
@@ -1295,8 +1284,7 @@ def analyse(symbol: str, fast: bool = False, **_kwargs) -> FundamentalSnapshot:
             and (cached_eod.get("pe") is not None or cached_eod.get("roe") is not None)
         ):
             snap = _snapshot_from_dict(cached_eod)
-            with _fund_cache_lock:
-                _put_fund_cache(sym_upper, now_ts, snap)
+            _put_fund_cache(sym_upper, now_ts, snap)
             return snap
     except Exception as e_suppressed:
         logger.debug(f"[analysis.fundamental] Non-fatal exception suppressed: {e_suppressed}")
@@ -1308,8 +1296,7 @@ def analyse(symbol: str, fast: bool = False, **_kwargs) -> FundamentalSnapshot:
         if cached_sql and isinstance(cached_sql, dict):
             try:
                 snap = _snapshot_from_dict(cached_sql)
-                with _fund_cache_lock:
-                    _put_fund_cache(sym_upper, now_ts, snap)
+                _put_fund_cache(sym_upper, now_ts, snap)
                 return snap
             except Exception as e_suppressed:
                 logger.debug(
@@ -1526,8 +1513,7 @@ def analyse(symbol: str, fast: bool = False, **_kwargs) -> FundamentalSnapshot:
         summary=summary,
     )
 
-    with _fund_cache_lock:
-        _put_fund_cache(sym_upper, now_ts, snapshot)
+    _put_fund_cache(sym_upper, now_ts, snapshot)
 
     if cache:
         try:

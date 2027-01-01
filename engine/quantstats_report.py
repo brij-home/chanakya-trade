@@ -72,8 +72,9 @@ def daily_returns(data: Any, freq: str = "auto") -> pd.Series:
 
     # Ensure tz-naive or normalized DatetimeIndex
     if isinstance(s.index, pd.DatetimeIndex):
-        if s.index.tz is not None:
-            s.index = s.index.tz_localize(None)
+        from market.ohlcv_utils import ensure_tz_naive_index
+
+        s = ensure_tz_naive_index(s)
     else:
         # Stamp a synthetic daily index ending today if non-datetime
         s.index = pd.date_range(

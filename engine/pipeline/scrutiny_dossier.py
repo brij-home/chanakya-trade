@@ -114,6 +114,13 @@ def compile_predatory_pipeline_dossier(alert: Any, flags: dict[str, Any]) -> dic
     elif opt_e > 0 and opt_s > 0 and opt_t > opt_e > opt_s:
         risk_pts = abs(opt_e - opt_s)
         reward_pts = abs(opt_t - opt_e)
+    else:
+        from engine.options_hedging import resolve_credit_spread_payoff
+
+        _cs_d = resolve_credit_spread_payoff(alert)
+        if _cs_d is not None:
+            risk_pts = _cs_d["max_loss"]
+            reward_pts = _cs_d["max_profit"]
 
     rr_val: Optional[float] = round(reward_pts / risk_pts, 2) if risk_pts > 0 else None
 
@@ -587,8 +594,18 @@ def build_scrutiny_prompt(auditor: Any, alert: Any) -> str:
         risk_pts = sp_max_l if sp_max_l > 0 else max(0.01, abs(ltp - sl))
         reward_pts = sp_max_p if sp_max_p > 0 else abs(t1 - ltp)
     else:
-        risk_pts = abs(ltp - sl)
-        reward_pts = abs(t1 - ltp)
+        from engine.options_hedging import resolve_credit_spread_payoff
+
+        _cs_p = resolve_credit_spread_payoff(alert)
+        if _cs_p is not None:
+            ltp = _cs_p["per_share_credit"]
+            sl = _cs_p["per_share_sl"]
+            t1 = _cs_p["per_share_t1"]
+            risk_pts = _cs_p["max_loss"]
+            reward_pts = _cs_p["max_profit"]
+        else:
+            risk_pts = abs(ltp - sl)
+            reward_pts = abs(t1 - ltp)
     rr_str = f"1:{reward_pts / risk_pts:.2f}" if risk_pts > 0 else "N/A"
 
     # ── Macro-Aware Prompt for Commodity and Currency Alerts ──────────────

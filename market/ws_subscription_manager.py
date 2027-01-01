@@ -1278,6 +1278,7 @@ class WsSubscriptionManager:
             logger.debug(f"[WsSubManager] FNO_SCHEDULED_ADDITIONS lookup skipped: {e_sched}")
             scheduled_fno_set = set()
 
+        has_explicit_exposures = active_exposure_symbols is not None
         with self._lock:
             all_syms = self._core_symbols | set(self._dynamic_symbols.keys())
             for sym in all_syms:
@@ -1289,6 +1290,7 @@ class WsSubscriptionManager:
                     "FNO_STOCK",
                     "CONTEXT_CASH",
                     "COMMODITY",
+                    *(("EXPOSURE",) if has_explicit_exposures else ()),
                 ):
                     continue
                 elif su.endswith("-INDEX"):
@@ -1489,7 +1491,7 @@ class WsSubscriptionManager:
             all_syms = sorted(self._core_symbols | set(self._dynamic_symbols.keys()))
             for sym in all_syms:
                 su = sym.upper().strip()
-                if su in exposure_set or self._purposes.get(su) == "EXPOSURE":
+                if su in exposure_set:
                     self._purposes[su] = "EXPOSURE"
                     continue
                 if not allows_context_symbol(sym):

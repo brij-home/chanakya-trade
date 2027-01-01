@@ -292,34 +292,43 @@ def generate_session_scorecard(
         elif r_mult is not None:
             r_val = float(r_mult)
         else:
-            is_opt_sc = is_alert_option_premium_level(alert)
-            entry = float(
-                (
-                    getattr(alert, "initial_entry_premium", 0.0)
-                    or getattr(alert, "trigger_level", 0.0)
-                    or getattr(alert, "entry_price", 0.0)
-                    or getattr(alert, "option_premium", 0.0)
-                    if is_opt_sc
-                    else (
-                        getattr(alert, "entry_price", 0.0) or getattr(alert, "trigger_level", 0.0)
+            from engine.options_hedging import resolve_credit_spread_payoff
+
+            if resolve_credit_spread_payoff(alert) is not None:
+                # Never compute spot - option_max_loss on neutral credit spreads without explicit spread r_multiple
+                r_val = 0.0
+            else:
+                is_opt_sc = is_alert_option_premium_level(alert)
+                entry = float(
+                    (
+                        getattr(alert, "initial_entry_premium", 0.0)
+                        or getattr(alert, "trigger_level", 0.0)
+                        or getattr(alert, "entry_price", 0.0)
+                        or getattr(alert, "option_premium", 0.0)
+                        if is_opt_sc
+                        else (
+                            getattr(alert, "entry_price", 0.0)
+                            or getattr(alert, "trigger_level", 0.0)
+                        )
                     )
+                    or getattr(alert, "ltp", 0.0)
+                    or 0.0
                 )
-                or getattr(alert, "ltp", 0.0)
-                or 0.0
-            )
-            sl = float(
-                getattr(alert, "initial_stop_loss", None) or getattr(alert, "stop_loss", 0.0) or 0.0
-            )
-            cur = float(
-                (getattr(alert, "option_premium", 0.0) if is_opt_sc else 0.0)
-                or getattr(alert, "ltp", 0.0)
-                or entry
-            )
-            risk = abs(entry - sl) if sl > 0 and sl != entry else (entry * 0.015)
-            is_bull = _is_payoff_long(alert)
-            if is_inv and sl > 0 and not _is_non_sl_expiry_invalidation(alert):
-                cur = sl
-            r_val = round(((cur - entry) if is_bull else (entry - cur)) / max(0.01, risk), 2)
+                sl = float(
+                    getattr(alert, "initial_stop_loss", None)
+                    or getattr(alert, "stop_loss", 0.0)
+                    or 0.0
+                )
+                cur = float(
+                    (getattr(alert, "option_premium", 0.0) if is_opt_sc else 0.0)
+                    or getattr(alert, "ltp", 0.0)
+                    or entry
+                )
+                risk = abs(entry - sl) if sl > 0 and sl != entry else (entry * 0.015)
+                is_bull = _is_payoff_long(alert)
+                if is_inv and sl > 0 and not _is_non_sl_expiry_invalidation(alert):
+                    cur = sl
+                r_val = round(((cur - entry) if is_bull else (entry - cur)) / max(0.01, risk), 2)
 
         target_hit = is_target_or_profit_achieved(alert, r_val=r_val)
         t1_reached = target_hit

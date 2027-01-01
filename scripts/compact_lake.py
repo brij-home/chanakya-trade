@@ -84,6 +84,50 @@ def vacuum_market_data_db() -> dict[str, object]:
     }
 
 
+def _try_acquire_dir_lock(target_dir: Path) -> object | None:
+    """Acquire a non-blocking exclusive compact.lock file handle; return None if busy."""
+    import os
+
+    lock_path = target_dir / "compact.lock"
+    fh = lock_path.open("a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fh
+    except OSError:
+        fh.close()
+        return None
+
+
+def _release_dir_lock(fh: object | None, target_dir: Path) -> None:
+    import os
+
+    if fh is None:
+        return
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            fh.seek(0)  # type: ignore[union-attr]
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[union-attr]
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)  # type: ignore[union-attr]
+    except OSError:
+        pass
+    finally:
+        fh.close()  # type: ignore[union-attr]
+        # Never unlink on Windows while concurrent writers might open the path; leave 0-byte lock for reaper
+
+
 def compact_parquet_dir(
     target_dir: Path,
     *,
@@ -109,6 +153,9 @@ def compact_parquet_dir(
             "before_mb": round(before_mb, 2),
             "action": "would_compact_to_1_zstd_file",
         }
+    lock_fh = _try_acquire_dir_lock(target_dir)
+    if lock_fh is None:
+        return {"dir": str(target_dir), "files": len(files), "action": "skip_locked"}
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_file = target_dir / f"compacted-{stamp}-{len(files)}.parquet"
     tmp_file = target_dir / f".compacted-{stamp}-{len(files)}.tmp.parquet"
@@ -118,31 +165,36 @@ def compact_parquet_dir(
         + "]"
     )
     tmp_sql = str(tmp_file).replace("\\", "/").replace("'", "''")
-    con = duckdb.connect(":memory:")
     try:
-        apply_duckdb_runtime_pragmas(con)
-        src_cnt = int(
+        con = duckdb.connect(":memory:")
+        try:
+            apply_duckdb_runtime_pragmas(con)
+            src_cnt = int(
+                con.execute(
+                    f"SELECT COUNT(*) FROM read_parquet({file_list_sql}, union_by_name=true)"
+                ).fetchone()[0]
+            )
             con.execute(
-                f"SELECT COUNT(*) FROM read_parquet({file_list_sql}, union_by_name=true)"
-            ).fetchone()[0]
-        )
-        con.execute(
-            f"COPY (SELECT * FROM read_parquet({file_list_sql}, union_by_name=true)) "
-            f"TO '{tmp_sql}' (FORMAT PARQUET, COMPRESSION ZSTD)"
-        )
-        dst_cnt = int(con.execute(f"SELECT COUNT(*) FROM read_parquet('{tmp_sql}')").fetchone()[0])
-        if src_cnt != dst_cnt:
+                f"COPY (SELECT * FROM read_parquet({file_list_sql}, union_by_name=true)) "
+                f"TO '{tmp_sql}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+            )
+            dst_cnt = int(
+                con.execute(f"SELECT COUNT(*) FROM read_parquet('{tmp_sql}')").fetchone()[0]
+            )
+            if src_cnt != dst_cnt:
+                tmp_file.unlink(missing_ok=True)
+                raise RuntimeError(f"Row-count mismatch during compaction: {src_cnt} != {dst_cnt}")
+        except BaseException:
             tmp_file.unlink(missing_ok=True)
-            raise RuntimeError(f"Row-count mismatch during compaction: {src_cnt} != {dst_cnt}")
-    except BaseException:
-        tmp_file.unlink(missing_ok=True)
-        raise
+            raise
+        finally:
+            con.close()
+        tmp_file.replace(out_file)
+        for old in files:
+            if old.resolve() != out_file.resolve():
+                old.unlink(missing_ok=True)
     finally:
-        con.close()
-    tmp_file.replace(out_file)
-    for old in files:
-        if old.resolve() != out_file.resolve():
-            old.unlink(missing_ok=True)
+        _release_dir_lock(lock_fh, target_dir)
     after_mb = out_file.stat().st_size / (1024 * 1024)
     return {
         "dir": str(target_dir),
@@ -267,6 +319,7 @@ def main() -> None:
     parser.add_argument("--vacuum-market-db", action="store_true")
     parser.add_argument("--compact-dir", type=Path, default=None)
     parser.add_argument("--compact-all", action="store_true")
+    parser.add_argument("--compact-warehouse", action="store_true")
     parser.add_argument("--reap-locks", action="store_true")
     parser.add_argument("--min-files", type=int, default=2)
     parser.add_argument("--limit", type=int, default=0)
@@ -276,6 +329,18 @@ def main() -> None:
         print(json.dumps(vacuum_market_data_db(), indent=2))
     elif args.reap_locks:
         print(json.dumps(reap_stale_warehouse_locks(execute=args.execute), indent=2))
+    elif args.compact_warehouse:
+        print(
+            json.dumps(
+                compact_lake_recursive(
+                    lake_root=app_data_dir() / "warehouse",
+                    execute=args.execute,
+                    min_files=args.min_files,
+                    limit=args.limit,
+                ),
+                indent=2,
+            )
+        )
     elif args.compact_all:
         print(
             json.dumps(

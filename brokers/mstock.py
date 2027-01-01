@@ -1559,7 +1559,9 @@ class MStockAPI(BrokerAPI):
                         )
                         df["timestamp"] = pd.to_datetime(df["timestamp"])
                         df.set_index("timestamp", inplace=True)
-                        df.index = df.index.tz_localize(None)
+                        from market.ohlcv_utils import ensure_tz_naive_index
+
+                        df = ensure_tz_naive_index(df)
                         return df
             except Exception as e_suppressed:
                 logger.debug(f"[brokers.mstock] Non-fatal exception suppressed: {e_suppressed}")
@@ -2139,7 +2141,9 @@ class MStockAPI(BrokerAPI):
                         )
                         df["timestamp"] = pd.to_datetime(df["timestamp"])
                         df.set_index("timestamp", inplace=True)
-                        df.index = df.index.tz_localize(None)
+                        from market.ohlcv_utils import ensure_tz_naive_index
+
+                        df = ensure_tz_naive_index(df)
                         return df
             except Exception as e_suppressed:
                 logger.debug(f"[brokers.mstock] Non-fatal exception suppressed: {e_suppressed}")

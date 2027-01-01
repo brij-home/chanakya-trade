@@ -569,7 +569,9 @@ class LiveCandleWeaver:
         ):
             ts = idx if isinstance(idx, (datetime, pd.Timestamp)) else pd.to_datetime(idx)
             if hasattr(ts, "tzinfo") and ts.tzinfo is not None:
-                ts = ts.tz_convert(IST).tz_localize(None)
+                from market.ohlcv_utils import ensure_tz_naive_ts
+
+                ts = ensure_tz_naive_ts(ts, tz_convert="Asia/Kolkata")
             has_pre_delta = d != 0.0 or bv != 0.0 or sv != 0.0
             prepared.append(
                 {
@@ -1275,8 +1277,9 @@ class MarketMatrix:
             if ts_col is None:
                 return None
             work.index = pd.to_datetime(work[ts_col], errors="coerce")
-        if work.index.tz is not None:
-            work.index = work.index.tz_convert(IST).tz_localize(None)
+        from market.ohlcv_utils import ensure_tz_naive_index
+
+        work = ensure_tz_naive_index(work, tz_convert="Asia/Kolkata")
         agg: dict[str, str] = {"open": "first", "high": "max", "low": "min", "close": "last"}
         if "volume" in work.columns:
             agg["volume"] = "sum"

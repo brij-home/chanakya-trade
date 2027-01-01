@@ -1002,11 +1002,13 @@ def run_detector_tournament(
                         and _p25["iv"].notna().any()
                     ):
                         _sk = float(_p25["iv"].median() - _c25["iv"].median())
+                from market.ohlcv_utils import ensure_tz_naive_ts
+
                 _t_ns = int(
-                    pd.to_datetime(int(_tsv), unit="ms", utc=True)
-                    .tz_convert("Asia/Kolkata")
-                    .tz_localize(None)
-                    .value
+                    ensure_tz_naive_ts(
+                        pd.to_datetime(int(_tsv), unit="ms", utc=True),
+                        tz_convert="Asia/Kolkata",
+                    ).value
                 )
                 _rows.append((_t_ns, _sp, _iv_m, _gex_s, _pcr, _sk))
             if _rows:
@@ -1421,13 +1423,10 @@ def run_detector_tournament(
                         except Exception:
                             _dte_v = None
                         if _chain_ts_arr is not None and isinstance(df.index, pd.DatetimeIndex):
+                            from market.ohlcv_utils import ensure_tz_naive_ts as _naive_ts
+
                             _bar_ns = int(
-                                df.index[sig_i].tz_localize(None).value
-                                if df.index[sig_i].tzinfo is None
-                                else df.index[sig_i]
-                                .tz_convert("Asia/Kolkata")
-                                .tz_localize(None)
-                                .value
+                                _naive_ts(df.index[sig_i], tz_convert="Asia/Kolkata").value
                             )
                             _ci = int(np.searchsorted(_chain_ts_arr, _bar_ns, side="right")) - 1
                             if (

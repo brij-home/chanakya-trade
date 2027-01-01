@@ -25,9 +25,20 @@ from config.paths import app_data_dir
 from engine.db_pool import open_sqlite_connection
 from market.instruments import get_fno_lot_size
 from market.rule_schedule import cash_continuous_close, derivative_close, intraday_squareoff_cutoff
+from market.single_flight_cache import BoundedTTLCache
 from storage.consolidated_topology import CONSOLIDATED_STORES
 
 logger = logging.getLogger("engine.foundation_integrity")
+
+# Cache expensive PRAGMA quick_check results keyed by (abs_path, size, mtime_ns) for 5 minutes.
+# Any DB file modification invalidates the entry immediately; force_quick_check bypasses it.
+_QUICK_CHECK_CACHE = BoundedTTLCache(ttl_seconds=300.0, max_size=32, name="foundation_quick_check")
+
+
+def reset_all() -> None:
+    """Clear quick-check cache for hermetic test isolation."""
+    _QUICK_CHECK_CACHE.clear()
+
 
 SCHEMA_CHECK_TARGETS: tuple[tuple[str, str], ...] = (
     ("alerts.db", "alerts"),
@@ -75,7 +86,9 @@ def _table_ddl(conn: sqlite3.Connection, table: str) -> str:
     return str(row[0] or "") if row else ""
 
 
-def _check_db_health(root: Path, issues: list[IntegrityIssue]) -> dict[str, Any]:
+def _check_db_health(
+    root: Path, issues: list[IntegrityIssue], *, force_quick_check: bool = False
+) -> dict[str, Any]:
     checked: dict[str, Any] = {}
     targets = sorted(
         {
@@ -92,15 +105,23 @@ def _check_db_health(root: Path, issues: list[IntegrityIssue]) -> dict[str, Any]
         p = root / db_name
         if not p.exists():
             continue
+        st = p.stat()
+        qc_key = f"{p.resolve()}:{st.st_size}:{st.st_mtime_ns}"
+        cached_qc = None if force_quick_check else _QUICK_CHECK_CACHE.get(qc_key)
         conn = open_sqlite_connection(p, timeout_sec=5.0, read_only=True, row_factory=None)
         try:
-            qc = str((conn.execute("PRAGMA quick_check").fetchone() or ["ERROR"])[0])
+            if cached_qc is not None:
+                qc = str(cached_qc)
+            else:
+                qc = str((conn.execute("PRAGMA quick_check").fetchone() or ["ERROR"])[0])
+                _QUICK_CHECK_CACHE.set(qc_key, qc)
             jm = str((conn.execute("PRAGMA journal_mode").fetchone() or [""])[0]).lower()
             has_mig = _table_exists(conn, "_schema_migrations")
             checked[db_name] = {
-                "size_mb": round(p.stat().st_size / (1024 * 1024), 2),
+                "size_mb": round(st.st_size / (1024 * 1024), 2),
                 "journal_mode": jm,
                 "quick_check": qc,
+                "quick_check_cached": cached_qc is not None,
                 "has_migrations_table": has_mig,
             }
             if qc != "ok":
@@ -247,9 +268,44 @@ def _check_iv_surface(root: Path, issues: list[IntegrityIssue]) -> dict[str, Any
                 "OR (near_dte IS NOT NULL AND next_dte IS NOT NULL AND next_dte < near_dte)"
             ).fetchone()[0]
         )
+        from engine.iv_surface_core import MAX_ABS_SKEW_25D, MAX_ABS_TERM_SLOPE
+
+        _skew_preds = []
+        _skew_params: list[float] = []
+        if "skew_25d" in cols:
+            _skew_preds.append("(skew_25d IS NOT NULL AND ABS(skew_25d) > ?)")
+            _skew_params.append(MAX_ABS_SKEW_25D)
+        if "term_structure_slope" in cols:
+            _skew_preds.append(
+                "(term_structure_slope IS NOT NULL AND ABS(term_structure_slope) > ?)"
+            )
+            _skew_params.append(MAX_ABS_TERM_SLOPE)
+        bad_skew_or_slope = (
+            int(
+                conn.execute(
+                    f"SELECT COUNT(*) FROM iv_daily_surface WHERE {' OR '.join(_skew_preds)}",
+                    tuple(_skew_params),
+                ).fetchone()[0]
+            )
+            if _skew_preds
+            else 0
+        )
         distinct_days = int(
             conn.execute("SELECT COUNT(DISTINCT session_date) FROM iv_daily_surface").fetchone()[0]
         )
+        if bad_skew_or_slope > 0:
+            issues.append(
+                IntegrityIssue(
+                    code="IV_EXTREME_SKEW_OR_SLOPE",
+                    severity="P2",
+                    layer="L2_DATA_QUALITY",
+                    message=(
+                        f"{bad_skew_or_slope} iv_daily_surface rows exceed SSOT skew/slope bounds "
+                        f"(|skew|>{MAX_ABS_SKEW_25D}, |slope|>{MAX_ABS_TERM_SLOPE})."
+                    ),
+                    count=bad_skew_or_slope,
+                )
+            )
         if bad_iv > 0:
             issues.append(
                 IntegrityIssue(
@@ -287,6 +343,7 @@ def _check_iv_surface(root: Path, issues: list[IntegrityIssue]) -> dict[str, Any
             "null_provenance_rows": null_prov,
             "out_of_range_iv_rows": bad_iv,
             "invalid_dte_rows": bad_dte,
+            "extreme_skew_or_slope_rows": bad_skew_or_slope,
         }
     finally:
         conn.close()
@@ -478,31 +535,33 @@ def _check_oms_tco(root: Path, issues: list[IntegrityIssue]) -> dict[str, Any]:
                     count=bad_px,
                 )
             )
-        if penny_by_mode:
+        live_penny = {k: v for k, v in penny_by_mode.items() if k.upper() != "REPLAY"}
+        live_extreme = {k: v for k, v in extreme_by_mode.items() if k.upper() != "REPLAY"}
+        if live_penny:
             issues.append(
                 IntegrityIssue(
                     code="TCO_PENNY_OPTION_CONTAMINATION",
                     severity="P2",
                     layer="L5_PROVENANCE_METRICS",
                     message=(
-                        f"Sub-Rs {PENNY_OPTION_MIN_PX:.0f} option legs distort bps TCO averages: "
-                        f"{penny_by_mode}"
+                        f"Sub-Rs {PENNY_OPTION_MIN_PX:.0f} LIVE/PAPER option legs: {live_penny} "
+                        "(isolated by summarize_execution_tco; REPLAY excluded)"
                     ),
-                    count=sum(penny_by_mode.values()),
+                    count=sum(live_penny.values()),
                     details={"by_mode": penny_by_mode},
                 )
             )
-        if extreme_by_mode:
+        if live_extreme:
             issues.append(
                 IntegrityIssue(
                     code="TCO_EXTREME_BPS_OUTLIERS",
                     severity="P2",
                     layer="L5_PROVENANCE_METRICS",
                     message=(
-                        f"TCO rows above {EXTREME_TCO_BPS_THRESHOLD:.0f} bps detected: "
-                        f"{extreme_by_mode}"
+                        f"LIVE/PAPER TCO rows above {EXTREME_TCO_BPS_THRESHOLD:.0f} bps: "
+                        f"{live_extreme}"
                     ),
-                    count=sum(extreme_by_mode.values()),
+                    count=sum(live_extreme.values()),
                     details={"by_mode": extreme_by_mode},
                 )
             )
@@ -592,30 +651,53 @@ def _check_warehouse_footprint(root: Path, issues: list[IntegrityIssue]) -> dict
     all_files = [f for f in wh.rglob("*") if f.is_file()]
     files = [f for f in all_files if f.suffix.lower() == ".parquet"]
     lock_count = sum(1 for f in all_files if f.suffix.lower() == ".lock")
-    tot_mb = round(sum(f.stat().st_size for f in files) / (1024 * 1024), 1)
-    if len(files) >= WAREHOUSE_FILE_WARN_COUNT:
-        lock_note = f" (+{lock_count} persistent lock sidecars)" if lock_count else ""
+    total_bytes = 0
+    existing_parquet_count = 0
+    dir_counts: dict[Path, int] = {}
+    for f in files:
+        try:
+            total_bytes += f.stat().st_size
+            existing_parquet_count += 1
+            dir_counts[f.parent] = dir_counts.get(f.parent, 0) + 1
+        except OSError:
+            continue
+    tot_mb = round(total_bytes / (1024 * 1024), 1)
+    multi_file_dirs = sum(1 for c in dir_counts.values() if c > 1)
+    excess_files = sum(c - 1 for c in dir_counts.values() if c > 1)
+    if excess_files >= 500 or multi_file_dirs >= 200:
+        lock_note = f" (+{lock_count} lock sidecars)" if lock_count else ""
         issues.append(
             IntegrityIssue(
                 code="WAREHOUSE_SMALL_FILE_BLOAT",
                 severity="P2",
                 layer="L5_PROVENANCE_METRICS",
                 message=(
-                    f"warehouse/ contains {len(files)} parquet files{lock_note} ({tot_mb} MB); "
-                    "compact into partitioned Parquet via scripts/compact_lake.py."
+                    f"warehouse/ has {multi_file_dirs} fragmented dirs ({excess_files} excess files "
+                    f"across {existing_parquet_count} total{lock_note}, {tot_mb} MB); "
+                    "run scripts/compact_lake.py --compact-warehouse --execute offline."
                 ),
-                count=len(files),
+                count=excess_files,
             )
         )
-    return {"status": "AVAILABLE", "files": len(files), "size_mb": tot_mb}
+    return {
+        "status": "AVAILABLE",
+        "files": existing_parquet_count,
+        "multi_file_dirs": multi_file_dirs,
+        "excess_fragment_files": excess_files,
+        "size_mb": tot_mb,
+    }
 
 
-def run_foundation_integrity_audit(data_root: Optional[Path] = None) -> dict[str, Any]:
+def run_foundation_integrity_audit(
+    data_root: Optional[Path] = None,
+    *,
+    force_quick_check: bool = False,
+) -> dict[str, Any]:
     """Run read-only Foundation Integrity Sentinel across layers L1–L6."""
     root = Path(data_root) if data_root else app_data_dir()
     issues: list[IntegrityIssue] = []
     checks = {
-        "db_health": _check_db_health(root, issues),
+        "db_health": _check_db_health(root, issues, force_quick_check=force_quick_check),
         "split_brain_and_orphans": _check_split_brain_and_orphans(root, issues),
         "iv_surface": _check_iv_surface(root, issues),
         "alerts_and_learning": _check_alerts_and_learning(root, issues),
@@ -629,17 +711,30 @@ def run_foundation_integrity_audit(data_root: Optional[Path] = None) -> dict[str
     verdict = "CRITICAL" if has_p0 else ("DEGRADED" if has_p1 or issues else "HEALTHY")
     norm_status = "FAIL" if has_p0 else ("WARN" if has_p1 or issues else "OK")
     now_iso = datetime.now(IST).isoformat()
+
+    def _is_check_ok(key: str, val: Any) -> bool:
+        if not isinstance(val, dict):
+            return False
+        if key == "db_health":
+            dbs = val.get("databases") or {}
+            return (
+                bool(dbs)
+                and all(isinstance(d, dict) and d.get("quick_check") == "ok" for d in dbs.values())
+                and not val.get("tables_without_check_constraints")
+            )
+        if key == "split_brain_and_orphans":
+            return not (val.get("active_legacy_dbs") or val.get("orphan_sidecars"))
+        if key == "market_rule_boundaries":
+            return val.get("ok") is True
+        return val.get("status") in ("OK", "AVAILABLE")
+
     return {
         "status": norm_status,
         "verdict": verdict,
         "as_of_ist": now_iso,
         "timestamp": now_iso,
         "data_root": str(root),
-        "checks_ok": sum(
-            1
-            for v in checks.values()
-            if isinstance(v, dict) and v.get("status") in ("OK", "AVAILABLE")
-        ),
+        "checks_ok": sum(1 for k, v in checks.items() if _is_check_ok(k, v)),
         "checks_total": len(checks),
         "issue_counts": {
             "P0": sum(1 for i in issues if i.severity == "P0"),
@@ -669,6 +764,7 @@ def plan_foundation_remediation(data_root: Optional[Path] = None) -> dict[str, A
             "quarantine_iv_out_of_range_or_bad_dte": int(iv.get("out_of_range_iv_rows") or 0)
             + int(iv.get("invalid_dte_rows") or 0),
             "quarantine_iv_null_provenance": int(iv.get("null_provenance_rows") or 0),
+            "null_iv_extreme_skew_or_slope": int(iv.get("extreme_skew_or_slope_rows") or 0),
             "remove_orphan_db_sidecars": list(sb.get("orphan_sidecars") or []),
             "manual_cutover_legacy_dbs": [
                 x["legacy_file"] for x in (sb.get("active_legacy_dbs") or [])

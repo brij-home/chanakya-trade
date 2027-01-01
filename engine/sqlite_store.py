@@ -31,6 +31,37 @@ from config.constants import IST
 
 _PAYLOAD_COMPRESS_THRESHOLD = 512
 
+_ALERT_UPSERT_SQL = """
+                INSERT INTO alerts (
+                    alert_id, symbol, exchange, segment, alert_type, stage, direction,
+                    session_date, ltp, trigger_level, target_level, stop_loss, confidence,
+                    status, created_at, updated_at, payload_json, payload_z
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(alert_id) DO UPDATE SET
+                    stage = excluded.stage,
+                    ltp = excluded.ltp,
+                    trigger_level = excluded.trigger_level,
+                    target_level = excluded.target_level,
+                    stop_loss = excluded.stop_loss,
+                    confidence = excluded.confidence,
+                    direction = excluded.direction,
+                    status = excluded.status,
+                    updated_at = excluded.updated_at,
+                    payload_json = excluded.payload_json,
+                    payload_z = excluded.payload_z
+                WHERE
+                    alerts.stage IS NOT excluded.stage
+                    OR alerts.ltp IS NOT excluded.ltp
+                    OR alerts.trigger_level IS NOT excluded.trigger_level
+                    OR alerts.target_level IS NOT excluded.target_level
+                    OR alerts.stop_loss IS NOT excluded.stop_loss
+                    OR alerts.confidence IS NOT excluded.confidence
+                    OR alerts.direction IS NOT excluded.direction
+                    OR alerts.status IS NOT excluded.status
+                    OR alerts.payload_json IS NOT excluded.payload_json
+                    OR alerts.payload_z IS NOT excluded.payload_z;
+                """
+
 
 def _encode_payload(obj: Any, *, default: Any = str) -> tuple[str, Optional[bytes]]:
     """Encode JSON payload, storing zlib-compressed bytes in payload_z when >512B."""
@@ -319,25 +350,7 @@ class SQLiteAlertStore:
 
         with self._lock, self._pool.transaction() as conn:
             conn.execute(
-                """
-                INSERT INTO alerts (
-                    alert_id, symbol, exchange, segment, alert_type, stage, direction,
-                    session_date, ltp, trigger_level, target_level, stop_loss, confidence,
-                    status, created_at, updated_at, payload_json, payload_z
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(alert_id) DO UPDATE SET
-                    stage = excluded.stage,
-                    ltp = excluded.ltp,
-                    trigger_level = excluded.trigger_level,
-                    target_level = excluded.target_level,
-                    stop_loss = excluded.stop_loss,
-                    confidence = excluded.confidence,
-                    direction = excluded.direction,
-                    status = excluded.status,
-                    updated_at = excluded.updated_at,
-                    payload_json = excluded.payload_json,
-                    payload_z = excluded.payload_z;
-                """,
+                _ALERT_UPSERT_SQL,
                 (
                     alert_id,
                     symbol,
@@ -448,25 +461,7 @@ class SQLiteAlertStore:
 
         with self._lock, self._pool.transaction() as conn:
             conn.executemany(
-                """
-                INSERT INTO alerts (
-                    alert_id, symbol, exchange, segment, alert_type, stage, direction,
-                    session_date, ltp, trigger_level, target_level, stop_loss, confidence,
-                    status, created_at, updated_at, payload_json, payload_z
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(alert_id) DO UPDATE SET
-                    stage = excluded.stage,
-                    ltp = excluded.ltp,
-                    trigger_level = excluded.trigger_level,
-                    target_level = excluded.target_level,
-                    stop_loss = excluded.stop_loss,
-                    confidence = excluded.confidence,
-                    direction = excluded.direction,
-                    status = excluded.status,
-                    updated_at = excluded.updated_at,
-                    payload_json = excluded.payload_json,
-                    payload_z = excluded.payload_z;
-                """,
+                _ALERT_UPSERT_SQL,
                 rows_to_insert,
             )
             conn.commit()
@@ -544,25 +539,7 @@ class SQLiteAlertStore:
         with self._lock, self._pool.transaction() as conn:
             # 1. Upsert alert
             conn.execute(
-                """
-                INSERT INTO alerts (
-                    alert_id, symbol, exchange, segment, alert_type, stage, direction,
-                    session_date, ltp, trigger_level, target_level, stop_loss, confidence,
-                    status, created_at, updated_at, payload_json, payload_z
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(alert_id) DO UPDATE SET
-                    stage = excluded.stage,
-                    ltp = excluded.ltp,
-                    trigger_level = excluded.trigger_level,
-                    target_level = excluded.target_level,
-                    stop_loss = excluded.stop_loss,
-                    confidence = excluded.confidence,
-                    direction = excluded.direction,
-                    status = excluded.status,
-                    updated_at = excluded.updated_at,
-                    payload_json = excluded.payload_json,
-                    payload_z = excluded.payload_z;
-                """,
+                _ALERT_UPSERT_SQL,
                 (
                     alert_id,
                     symbol,

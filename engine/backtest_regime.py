@@ -231,16 +231,16 @@ def analyse_by_regime(
         hist = yf_get_ohlcv(result.symbol, period="5y", interval="1d")
         if hist is None or hist.empty:
             raise ValueError(f"Historical price series unavailable for {result.symbol}")
+        from market.ohlcv_utils import ensure_tz_naive_index
+
         col = "close" if "close" in hist.columns else "Close"
-        prices = hist[col]
-        if prices.index.tz is not None:
-            prices.index = prices.index.tz_localize(None)
+        prices = ensure_tz_naive_index(hist[col])
         prices.index = pd.to_datetime(prices.index)
 
     # Normalise price index to tz-naive datetime
-    if prices.index.tz is not None:
-        prices = prices.copy()
-        prices.index = prices.index.tz_localize(None)
+    from market.ohlcv_utils import ensure_tz_naive_index as _ensure_naive
+
+    prices = _ensure_naive(prices)
     prices.index = pd.to_datetime(prices.index)
 
     regime_labels = label_regimes(prices, sma_period=sma_period)
