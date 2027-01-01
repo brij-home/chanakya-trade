@@ -306,7 +306,10 @@ class CalibrationRunner:
                 )
                 if (not (is_market_open("NFO") or is_market_open("NSE"))) or allow_intraday_bf:
                     brk = get_data_broker()
-                    if brk is not None and getattr(brk, "has_token", lambda: False)():
+                    _auth_fn = getattr(brk, "is_authenticated", None) or getattr(
+                        brk, "has_token", None
+                    )
+                    if brk is not None and callable(_auth_fn) and bool(_auth_fn()):
                         if any(
                             len(load_historical_30d_ivs(s)) < 25
                             for s in ("NIFTY", "BANKNIFTY", "SENSEX")

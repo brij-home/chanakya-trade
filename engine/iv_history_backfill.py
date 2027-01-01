@@ -600,7 +600,12 @@ def backfill_symbol_iv_history(
 
         broker = get_data_broker()
 
-    if broker is None or not getattr(broker, "has_token", lambda: True)():
+    _auth_fn = (
+        getattr(broker, "is_authenticated", None) or getattr(broker, "has_token", None)
+        if broker is not None
+        else None
+    )
+    if broker is None or not callable(_auth_fn) or not bool(_auth_fn()):
         return {
             "symbol": clean,
             "status": "UNAVAILABLE_NO_BROKER",

@@ -103,3 +103,23 @@ def test_calibration_sidecar_endpoints():
         assert r_run.status_code == 200
         run_data = r_run.json()
         assert run_data["status"] == "RUNNING"
+
+
+def test_iv_backfill_broker_auth_supports_is_authenticated_and_fails_closed():
+    """Verify FyersAPI-style is_authenticated() works and missing auth fails closed."""
+    from engine.iv_history_backfill import backfill_symbol_iv_history
+
+    class _LoggedOutFyersStyle:
+        def is_authenticated(self) -> bool:
+            return False
+
+    class _NoAuthMethods:
+        pass
+
+    for stub in (_LoggedOutFyersStyle(), _NoAuthMethods()):
+        res = backfill_symbol_iv_history(
+            "NIFTY",
+            broker=stub,
+            target_min_sessions=99999,
+        )
+        assert res["status"] == "UNAVAILABLE_NO_BROKER"
