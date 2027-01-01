@@ -321,6 +321,9 @@ def _signals_level_state_machine_both(
     *,
     symbol: str = "NIFTY",
     max_eval_bars: int = 800,
+    segment: Optional[str] = None,
+    lot_size: Optional[int] = None,
+    log_label: Optional[str] = None,
 ) -> dict[str, list[int]]:
     """Evaluate causal WATCH -> ARMED -> TRIGGERED in one vectorized-feature pass for Bull & Bear."""
     if len(bars) < 25:
@@ -374,6 +377,9 @@ def _signals_level_state_machine_both(
             previous_state=prev_st,
             precomputed_features=feats,
             skip_normalization=True,
+            segment=segment,
+            lot_size=lot_size,
+            log_label=log_label,
         )
         prev_st = st
         if st is not None and st.stage == "TRIGGERED":
@@ -1688,7 +1694,13 @@ def _evaluate_option_atm_proxy_for_bars(
                 else:
                     for dir_label in ("BULLISH",):
                         raw_entries = (
-                            _signals_level_state_machine_both(opt_df, symbol=sym).get(dir_label, [])
+                            _signals_level_state_machine_both(
+                                opt_df,
+                                symbol=sym,
+                                segment="OPTIONS",
+                                lot_size=eval_qty,
+                                log_label=opt_contract_u or f"{sym}_OPT",
+                            ).get(dir_label, [])
                             if det_name == "LEVEL_ARMED_TRIGGER"
                             else gen_fn(opt_df, direction=dir_label)
                         )

@@ -1596,9 +1596,14 @@ class FlattradeAPI(BrokerAPI):
                     return []
             else:
                 fut_tsym = ""
+                search_ok = False
                 try:
                     search_res = self._post("SearchScrip", {"exch": exch, "stext": clean_sym})
-                    vals = search_res.get("values", [])
+                    search_ok = (
+                        isinstance(search_res, dict)
+                        and str(search_res.get("stat") or "").strip().lower() == "ok"
+                    )
+                    vals = search_res.get("values", []) if isinstance(search_res, dict) else []
                     pat = re.compile(rf"^{re.escape(clean_sym)}\d{{2}}[A-Z]{{3}}(?:\d{{2}}F|FUT)$")
                     matching_futures = [
                         v for v in vals if pat.match(str(v.get("tsym", "")).upper().strip())
@@ -1610,13 +1615,22 @@ class FlattradeAPI(BrokerAPI):
                 except Exception as e_suppressed:
                     logger.debug(f"[brokers.flattrade] Option future search error: {e_suppressed}")
                 if not fut_tsym:
-                    with _CACHE_LOCK:
-                        _FLATTRADE_FUT_TSYM_CACHE[cache_k] = ("", now_mono)
-                    log.warning(
-                        "[Flattrade] No exact-root future anchor found for %s on %s; skipping GetOptionChain to prevent wrong-underlying or 400 loop.",
-                        clean_sym,
-                        exch,
-                    )
+                    if search_ok:
+                        # Only negative-cache an authoritative Ok response with zero matches;
+                        # never poison the 1h cache on transient network/socket errors.
+                        with _CACHE_LOCK:
+                            _FLATTRADE_FUT_TSYM_CACHE[cache_k] = ("", now_mono)
+                        log.warning(
+                            "[Flattrade] No exact-root future anchor found for %s on %s; skipping GetOptionChain to prevent wrong-underlying or 400 loop.",
+                            clean_sym,
+                            exch,
+                        )
+                    else:
+                        log.warning(
+                            "[Flattrade] Transient SearchScrip failure for %s on %s; skipping negative cache so next call retries.",
+                            clean_sym,
+                            exch,
+                        )
                     return []
 
             spot_price = self._resolve_option_chain_spot(

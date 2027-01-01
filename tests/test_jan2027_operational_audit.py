@@ -435,3 +435,91 @@ def test_quarantine_zero_volume_spike_bars_archives_only_zero_vol(tmp_path) -> N
     assert ("BLSE", "2026-09-14") not in left
     assert ("REALCO", "2026-09-14") in left
     assert q_rows == [("BLSE", "2026-09-14", "ZERO_VOL_ISOLATED_SPIKE")]
+
+
+def test_flattrade_transient_searchscrip_error_does_not_poison_future_cache(monkeypatch) -> None:
+    from brokers.flattrade import _CACHE_LOCK, _FLATTRADE_FUT_TSYM_CACHE, FlattradeAPI
+
+    brk = FlattradeAPI.__new__(FlattradeAPI)
+    brk.user_id = "U1"
+    brk._token = "TOK"
+    calls = 0
+
+    def _fake_post(endpoint, payload, authenticated=True):
+        nonlocal calls
+        if endpoint == "SearchScrip":
+            calls += 1
+            if calls == 1:
+                raise ConnectionResetError("[WinError 10054] remote host closed")
+            return {"stat": "Ok", "values": [{"tsym": "NIFTY27JANFUT"}]}
+        if endpoint == "GetOptionChain":
+            return {"stat": "Ok", "values": []}
+        return {"stat": "Ok"}
+
+    monkeypatch.setattr(brk, "_post", _fake_post)
+    monkeypatch.setattr(brk, "get_quote", lambda syms: {})
+
+    with _CACHE_LOCK:
+        _FLATTRADE_FUT_TSYM_CACHE.clear()
+    try:
+        assert brk.get_options_chain("NIFTY") == []
+        # First transient failure must NOT poison the 1h cache
+        brk.get_options_chain("NIFTY")
+        assert calls == 2
+        with _CACHE_LOCK:
+            cached = [v[0] for k, v in _FLATTRADE_FUT_TSYM_CACHE.items() if k[1] == "NIFTY"]
+        assert cached == ["NIFTY27JANFUT"]
+    finally:
+        with _CACHE_LOCK:
+            _FLATTRADE_FUT_TSYM_CACHE.clear()
+
+
+def test_level_state_machine_option_tape_uses_options_segment_and_log_label(caplog) -> None:
+    import logging
+
+    import numpy as np
+    import pandas as pd
+
+    from engine.level_state_machine import (
+        evaluate_symbol_stage,
+        evaluate_unified_obstruction_gate,
+    )
+
+    idx = pd.date_range("2027-01-01 09:15", periods=40, freq="5min")
+    base = np.linspace(1400.0, 1445.0, 40)
+    df = pd.DataFrame(
+        {
+            "open": base - 1.0,
+            "high": base + 3.0,
+            "low": base - 3.0,
+            "close": base,
+            "volume": np.full(40, 2000.0),
+        },
+        index=idx,
+    )
+    st = evaluate_symbol_stage(
+        "MIDCPNIFTY",
+        df,
+        segment="OPTIONS",
+        lot_size=120,
+        log_label="MIDCPNIFTY27JAN14000CE",
+    )
+    assert st is not None
+    assert st.asset_class == "OPTION"
+
+    with caplog.at_level(logging.INFO, logger="engine.level_state_machine"):
+        gate = evaluate_unified_obstruction_gate(
+            symbol="MIDCPNIFTY",
+            direction="BULLISH",
+            entry_price=1440.9,
+            stop_loss=1420.0,
+            target_price=1490.0,
+            explicit_barriers=[1445.0],
+            lot_size=120,
+            segment="OPTIONS",
+            min_net_rr=1.8,
+            log_label="MIDCPNIFTY27JAN14000CE",
+        )
+    assert gate["vetoed"] is True
+    assert any("MIDCPNIFTY27JAN14000CE" in rec.message for rec in caplog.records)
+    assert not any("[LevelStateMachine] MIDCPNIFTY " in rec.message for rec in caplog.records)
