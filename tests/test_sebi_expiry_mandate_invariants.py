@@ -83,8 +83,10 @@ def test_base_system_prompt_enforces_sebi_mandate_and_canonical_lots():
     """Verify that build_system_prompt injects the SEBI mandate and current lot sizes."""
     prompt = build_system_prompt()
 
+    from market.instruments import get_fno_lot_size
+
     assert "SEBI Single-Weekly Index Mandate" in prompt
     assert "NIFTY=65" in prompt
     assert "BANKNIFTY=30" in prompt
-    assert "SENSEX=20" in prompt
+    assert f"SENSEX={get_fno_lot_size('SENSEX')}" in prompt
     assert "NEVER refer to, simulate, or recommend weekly or 0DTE options for BANKNIFTY" in prompt

@@ -808,7 +808,7 @@ def test_ws_subscription_manager_prunes_legacy_unpurposed_cash_core(tmp_path, mo
         json.dumps(
             {
                 "core": ["NSE:RELIANCE-EQ", "NSE:SMCGLOBAL-EQ", "NSE:EXPOSED_CASH-EQ"],
-                "dynamic": ["MCX:GOLD26DECFUT"],
+                "dynamic": ["MCX:GOLD27FEBFUT"],
                 "purposes": {"NSE:EXPOSED_CASH-EQ": "EXPOSURE"},
             }
         ),
@@ -820,7 +820,7 @@ def test_ws_subscription_manager_prunes_legacy_unpurposed_cash_core(tmp_path, mo
     desired = mgr.get_all_desired_subscriptions()
     assert "NSE:RELIANCE-EQ" in desired
     assert "NSE:EXPOSED_CASH-EQ" in desired
-    assert "MCX:GOLD26DECFUT" in desired
+    assert "MCX:GOLD27FEBFUT" in desired
     assert "NSE:SMCGLOBAL-EQ" not in desired
 
 

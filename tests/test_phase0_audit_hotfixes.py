@@ -170,7 +170,9 @@ def test_market_data_regime_endpoint_maps_governor_attributes(monkeypatch):
         active_detectors=["ORB", "SQUEEZE_BREAKOUT"],
     )
     monkeypatch.setattr("engine.market_regime_gate.evaluate_market_regime", lambda: snap)
-    monkeypatch.setattr("analysis.regime_governor.classify_market_regime", lambda: gov)
+    monkeypatch.setattr(
+        "analysis.regime_governor.classify_market_regime", lambda *args, **kwargs: gov
+    )
 
     client = TestClient(api.app)
     resp = client.get("/api/market/regime")

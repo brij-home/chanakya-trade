@@ -528,6 +528,9 @@ def test_vectorized_compute_gex_performance_and_parity():
 
     assert len(chain) == 100
 
+    # Warm up lazy imports/caches before measuring steady-state vectorized GEX latency
+    vectorized_compute_gex(chain, spot=spot, lot_size=25, underlying="NIFTY")
+
     # Measure execution speed
     t0 = time.perf_counter()
     res = vectorized_compute_gex(chain, spot=spot, lot_size=25, underlying="NIFTY")

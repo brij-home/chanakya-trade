@@ -105,9 +105,13 @@ def test_symbol_facade_fno_universes():
     assert facade.is_fno("NIFTY") is True
     assert facade.is_fno("NOT_A_REAL_SYMBOL_999") is False
 
-    # Lot sizes
+    # Lot sizes (effective-dated SENSEX 20 Dec 2026 -> 25 Jan 2027+ per BSE Notice 20260930-58)
+    from market.instruments import get_fno_lot_size
+
     assert facade.get_lot_size("NIFTY") == 65
     assert facade.get_lot_size("BANKNIFTY") == 30
-    assert facade.get_lot_size("SENSEX") == 20
+    assert facade.get_lot_size("SENSEX") == get_fno_lot_size("SENSEX")
+    assert get_fno_lot_size("SENSEX", expiry_date="2026-12-31") == 20
+    assert get_fno_lot_size("SENSEX", expiry_date="2027-01-07") == 25
     assert facade.get_lot_size("RELIANCE") == 500
     assert facade.get_lot_size("SBIN") == 750
