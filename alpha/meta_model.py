@@ -52,7 +52,17 @@ logger = logging.getLogger("alpha.meta_model")
 
 
 def default_calibration_artifact_path() -> Path:
+    """Canonical path for multi-sleeve (GG4) OOS replay calibration read by graduation_gate."""
     return app_data_path("calibration", "alpha_oos_calibration.json")
+
+
+def default_tournament_calibration_artifact_path() -> Path:
+    """Separate path for generic detector-tournament GLOBAL meta-model fits.
+
+    Prevents periodic CalibrationRunner tournament fits (sleeve_summary={}) from
+    overwriting the sleeve-level GG4 replay artifact in alpha_oos_calibration.json.
+    """
+    return app_data_path("calibration", "alpha_tournament_calibration.json")
 
 
 def save_calibration_artifact(
@@ -563,6 +573,7 @@ __all__ = [
     "_predict_stratified_raw",
     "_prob_to_logit",
     "default_calibration_artifact_path",
+    "default_tournament_calibration_artifact_path",
     "is_meta_artifact_skill_qualified",
     "load_persisted_meta_artifact",
     "save_calibration_artifact",

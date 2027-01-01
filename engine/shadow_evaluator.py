@@ -144,6 +144,72 @@ def _is_long_premium_candidate(cand: ShadowCandidate) -> bool:
     return False
 
 
+_NON_DIRECTIONAL_ALERT_TYPES: frozenset[str] = frozenset(
+    {
+        "DEFINED_RISK_NEUTRAL",
+        "IRON_CONDOR",
+        "IRON_FLY",
+        "CALENDAR_SPREAD",
+        "RATIO_BACKSPREAD",
+        "STRANGLE",
+        "STRADDLE",
+    }
+)
+
+_NON_DIRECTIONAL_PAYOFF_TYPES: frozenset[str] = frozenset(
+    {
+        "IRON_CONDOR",
+        "IRON_FLY",
+        "CALENDAR_SPREAD",
+        "RATIO_BACKSPREAD",
+        "STRANGLE",
+        "STRADDLE",
+        "CREDIT_SPREAD",
+        "DEBIT_SPREAD",
+        "BULL_PUT_SPREAD",
+        "BEAR_CALL_SPREAD",
+        "BULL_CALL_SPREAD",
+        "BEAR_PUT_SPREAD",
+        "MULTI_LEG",
+        "DEFINED_RISK_NEUTRAL",
+        "NEUTRAL_SPREAD",
+    }
+)
+
+
+def _is_non_directional_or_multi_leg_candidate(cand: ShadowCandidate) -> bool:
+    """True for neutral/multi-leg spread structures that cannot be scored as a single underlying path."""
+    dir_u = str(cand.direction or "").upper().strip()
+    atype_u = str(cand.alert_type or "").upper().strip()
+    pt_u = str((cand.feature_snapshot or {}).get("payoff_type") or "").upper().strip()
+    if dir_u in ("NEUTRAL", "UNKNOWN", ""):
+        return True
+    if atype_u in _NON_DIRECTIONAL_ALERT_TYPES:
+        return True
+    if pt_u in _NON_DIRECTIONAL_PAYOFF_TYPES:
+        return True
+    return False
+
+
+def _has_mismatched_barrier_scale(cand: ShadowCandidate) -> bool:
+    """Reject candidates where entry_level and stop/target sit on incompatible scales (e.g. spot 25,149 vs spread credit 67)."""
+    entry = float(cand.entry_level or 0.0)
+    sl = float(cand.stop_loss or 0.0)
+    tgt = float(cand.target_level or 0.0)
+    if entry <= 0.0 or sl <= 0.0 or tgt <= 0.0:
+        return False
+    if _is_long_premium_candidate(cand):
+        # Long option targets can legitimately be >4x entry premium; only reject impossible SL or spot-scale barriers
+        return sl >= entry or (
+            cand.underlying_spot > 0
+            and max(cand.underlying_spot / entry, entry / cand.underlying_spot) < 1.2
+            and tgt / entry < 0.05
+        )
+    ratio_sl = max(entry / sl, sl / entry)
+    ratio_tgt = max(entry / tgt, tgt / entry)
+    return ratio_sl >= 4.0 or ratio_tgt >= 4.0
+
+
 def _is_unit_mismatched_bars(cand: ShadowCandidate, first_hl: tuple[float, float]) -> bool:
     """Reject option-premium barriers compared against underlying-spot bars (e.g. 536 vs 62,170)."""
     entry = float(cand.entry_level or 0.0)
@@ -156,9 +222,11 @@ def _is_unit_mismatched_bars(cand: ShadowCandidate, first_hl: tuple[float, float
 
 
 def _is_legacy_corrupted_option_eval(cand: ShadowCandidate) -> bool:
-    """Identify pre-fix rows where option-premium levels were evaluated against spot-scale bars."""
+    """Identify pre-fix rows where option-premium or neutral-spread levels were evaluated against spot-scale bars."""
     if not cand.evaluated:
         return False
+    if _is_non_directional_or_multi_leg_candidate(cand) or _has_mismatched_barrier_scale(cand):
+        return True
     pt = (cand.feature_snapshot or {}).get("payoff_type")
     return bool(
         pt is None
@@ -439,6 +507,10 @@ class ShadowCandidateEvaluator:
         with self._lock:
             pending = [c for c in self._candidates if not c.evaluated]
         for cand in pending:
+            if _is_non_directional_or_multi_leg_candidate(cand) or _has_mismatched_barrier_scale(
+                cand
+            ):
+                continue
             if (
                 float(cand.entry_level or 0.0) <= 0.0
                 or float(cand.stop_loss or 0.0) <= 0.0
@@ -546,6 +618,28 @@ class ShadowCandidateEvaluator:
                     continue
                 bars = forward_price_paths[cand.candidate_id]
                 if not bars:
+                    continue
+
+                # Non-directional / multi-leg spreads and mismatched barrier scales cannot be scored as a single price path
+                if _is_non_directional_or_multi_leg_candidate(cand):
+                    cand.evaluated = False
+                    cand.avoided_adverse_move = None
+                    cand.missed_favorable_move = None
+                    cand.net_outcome_r = None
+                    cand.evaluation_notes = (
+                        "NON_DIRECTIONAL_MULTI_LEG_SKIPPED: neutral/multi-leg payoff cannot be "
+                        "evaluated as a single underlying price path."
+                    )
+                    continue
+                if _has_mismatched_barrier_scale(cand):
+                    cand.evaluated = False
+                    cand.avoided_adverse_move = None
+                    cand.missed_favorable_move = None
+                    cand.net_outcome_r = None
+                    cand.evaluation_notes = (
+                        "UNIT_MISMATCH_SKIPPED: entry_level and stop/target barriers sit on "
+                        "incompatible unit scales (e.g. spot index vs spread premium points)."
+                    )
                     continue
 
                 # Truncate bars to qualified evaluation horizon
@@ -840,6 +934,28 @@ def evaluate_shadow_outcomes(
     """Evaluates candidates functionally against forward price paths."""
     results = []
     for cand in candidates:
+        if _is_non_directional_or_multi_leg_candidate(cand):
+            cand.evaluated = False
+            cand.avoided_adverse_move = None
+            cand.missed_favorable_move = None
+            cand.net_outcome_r = None
+            cand.evaluation_notes = (
+                "NON_DIRECTIONAL_MULTI_LEG_SKIPPED: neutral/multi-leg payoff cannot be "
+                "evaluated as a single underlying price path."
+            )
+            results.append(cand.to_dict())
+            continue
+        if _has_mismatched_barrier_scale(cand):
+            cand.evaluated = False
+            cand.avoided_adverse_move = None
+            cand.missed_favorable_move = None
+            cand.net_outcome_r = None
+            cand.evaluation_notes = (
+                "UNIT_MISMATCH_SKIPPED: entry_level and stop/target barriers sit on "
+                "incompatible unit scales."
+            )
+            results.append(cand.to_dict())
+            continue
         bars = forward_price_paths.get(cand.candidate_id, [])
         horizon_bars = bars[:max_horizon_bars]
         if _is_unit_mismatched_bars(cand, horizon_bars[0]) if horizon_bars else False:
