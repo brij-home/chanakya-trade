@@ -3,7 +3,7 @@
 
 export const OPENAPI_API_SCHEMA_VERSION = "2026.12.1" as const
 export const OPENAPI_SCHEMAS_COUNT = 204 as const
-export const OPENAPI_TYPED_OPS_COUNT = 115 as const
+export const OPENAPI_TYPED_OPS_COUNT = 118 as const
 
 export interface AlertAddRequest {
   condition?: string | null
@@ -1725,6 +1725,9 @@ export interface TypedEndpointResponses {
   "GET /api/system/telemetry-red": TelemetryRedResponse
   "GET /api/telemetry/health": TelemetryHealthResponse
   "GET /api/ticker/snapshot": TickerSnapshotResponse
+  "GET /api/v1/alpha/delivery-panic": DataDictEnvelopeResponse
+  "GET /api/v1/alpha/uptrend-panic": DataDictEnvelopeResponse
+  "GET /api/v1/alpha/vol-core": DataDictEnvelopeResponse
   "GET /api/v1/analysis/forensics/{symbol}": DataDictEnvelopeResponse
   "GET /api/v1/analytics/edge-playbook": EdgePlaybookResponse
   "GET /api/v1/market/confluence-radar": DataListEnvelopeResponse

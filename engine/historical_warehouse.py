@@ -777,17 +777,21 @@ class HistoricalWarehouse:
                     recent_exps = sorted(parsed_exps, reverse=True)[:2]
 
                     und_spot_anchor = 0.0
-                    try:
-                        df_spot = self.load_bars(und, interval="5minute")
-                        if df_spot is not None and not getattr(df_spot, "empty", True):
-                            und_spot_anchor = float(df_spot["close"].iloc[-1])
-                    except Exception as exc_anchor:
-                        logger.debug(
-                            "[HistoricalWarehouse] Spot anchor load skipped (%s): %s",
-                            und,
-                            exc_anchor,
-                        )
-                        und_spot_anchor = 0.0
+                    for _anchor_iv in ("5minute", "day"):
+                        try:
+                            df_spot = self.load_bars(und, interval=_anchor_iv)
+                            if df_spot is not None and not getattr(df_spot, "empty", True):
+                                und_spot_anchor = float(df_spot["close"].iloc[-1])
+                                if und_spot_anchor > 0:
+                                    break
+                        except Exception as exc_anchor:
+                            logger.debug(
+                                "[HistoricalWarehouse] Spot anchor load skipped (%s/%s): %s",
+                                und,
+                                _anchor_iv,
+                                exc_anchor,
+                            )
+                            und_spot_anchor = 0.0
 
                     for exp_str in recent_exps:
                         if get_fyers_circuit_breaker().is_tripped(CircuitPlane.DATA_HISTORICAL):
@@ -914,17 +918,45 @@ class HistoricalWarehouse:
                                     try:
                                         from storage.market_lake import get_market_lake
 
-                                        get_market_lake().upsert_bars(
-                                            df_exp,
-                                            symbol=c_sym,
-                                            exchange="BFO"
-                                            if und.upper() in ("SENSEX", "BANKEX")
-                                            else "NFO",
-                                            instrument="FUT" if "FUT" in c_sym.upper() else "OPT",
-                                            interval="5m",
-                                            provider="fyers_expired",
-                                            dataset="fno_history",
+                                        _exch_exp = (
+                                            "BFO" if und.upper() in ("SENSEX", "BANKEX") else "NFO"
                                         )
+                                        _m_opt_exp = re.search(
+                                            r"(\d+(?:\.\d+)?)(CE|PE)$", c_sym.upper()
+                                        )
+                                        if _m_opt_exp:
+                                            get_market_lake().upsert_expired_fno_history(
+                                                df_exp,
+                                                symbol=c_sym,
+                                                underlying=und.upper(),
+                                                expiry_date=exp_str[:10],
+                                                strike=float(_m_opt_exp.group(1)),
+                                                option_type=_m_opt_exp.group(2),
+                                                exchange=_exch_exp,
+                                                instrument="OPT",
+                                                interval="5m",
+                                                provider="fyers_expired",
+                                            )
+                                        elif "FUT" in c_sym.upper():
+                                            get_market_lake().upsert_expired_fno_history(
+                                                df_exp,
+                                                symbol=c_sym,
+                                                underlying=und.upper(),
+                                                expiry_date=exp_str[:10],
+                                                strike=0.0,
+                                                option_type="FUT",
+                                                exchange=_exch_exp,
+                                                instrument="FUT",
+                                                interval="5m",
+                                                provider="fyers_expired",
+                                            )
+                                        else:
+                                            logger.warning(
+                                                "[HistoricalWarehouse] Skipping fno_history lake "
+                                                "replication for unparsed contract %s (expiry=%s)",
+                                                c_sym,
+                                                exp_str,
+                                            )
                                     except Exception as exc_lake:
                                         logger.debug(
                                             "[HistoricalWarehouse] Market lake replication skipped (%s): %s",

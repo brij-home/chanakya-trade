@@ -105,6 +105,24 @@ RESOURCES_REGISTRY: list[dict[str, Any]] = [
         "description": "Read-only detector tiers (CORE_EDGE/PROBATION/SHADOW_QUARANTINE), midday chop shield status, reverse-payoff warnings, and slippage tax audit.",
         "mimeType": "application/json",
     },
+    {
+        "uri": "chanakya://alpha/vol-core",
+        "name": "Post-Close Vol-Managed ETF Core Weights",
+        "description": "Read-only causal vol-managed core allocation snapshots (GLOBAL_4 and DOMESTIC_3).",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "chanakya://alpha/delivery-panic",
+        "name": "Official NSE UDiFF Delivery Panic & Churn Veto Scan",
+        "description": "Read-only post-close delivery z-score panic bounce candidates and low-delivery churn vetoes.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "chanakya://alpha/uptrend-panic",
+        "name": "Post-Close F&O Uptrend Panic Reversal Scan",
+        "description": "Read-only causal FLUSH_Z3 <= -2.5 above lagged SMA(200) F&O stock setups with compliance tags.",
+        "mimeType": "application/json",
+    },
 ]
 
 PROMPTS_REGISTRY: dict[str, dict[str, Any]] = {

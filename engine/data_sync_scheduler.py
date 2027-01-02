@@ -535,6 +535,14 @@ class DataSyncScheduler:
             # 4. Sanity envelope audit
             repair_res = repair_eod_store_anomalies()
 
+            # 4b. Refresh read-only post-close alpha snapshots (0 extra REST calls)
+            try:
+                from alpha.post_close_bundle import refresh_post_close_alpha_snapshots
+
+                refresh_post_close_alpha_snapshots()
+            except Exception as exc_alpha:
+                logger.warning(f"[DataSync] Post-close alpha snapshot refresh skipped: {exc_alpha}")
+
             # 4. Truncate checkpoint WAL
             self._checkpoint_wal()
 

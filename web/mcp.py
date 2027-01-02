@@ -134,6 +134,26 @@ class MCPServer:
             from engine.edge_playbook import build_edge_playbook
 
             return build_edge_playbook()
+        if uri in (
+            "chanakya://alpha/vol-core",
+            "chanakya://alpha/delivery-panic",
+            "chanakya://alpha/uptrend-panic",
+        ):
+            from alpha.post_close_bundle import load_post_close_alpha_snapshots
+
+            bundle = load_post_close_alpha_snapshots()
+            if uri == "chanakya://alpha/vol-core":
+                return bundle.get("vol_core") or {
+                    "status": "UNAVAILABLE",
+                    "provenance": "RESEARCH_ONLY_READ_ONLY",
+                    "reason": bundle.get("reason", "Vol-core snapshot unavailable."),
+                }
+            section_key = "delivery_panic" if uri.endswith("delivery-panic") else "uptrend_panic"
+            return bundle.get(section_key) or {
+                "status": "UNAVAILABLE",
+                "provenance": "RESEARCH_ONLY_READ_ONLY",
+                "reason": bundle.get("reason", f"{section_key} snapshot unavailable."),
+            }
         if uri == "chanakya://portfolio/reconciliation":
             from brokers.session import get_execution_broker
             from engine.order_lifecycle import get_internal_ledger_snapshot

@@ -612,3 +612,76 @@ async def get_edge_playbook():
     except Exception as exc:
         logger.error(f"[API] Failed to build edge playbook: {exc}", exc_info=True)
         raise _HTTPException(status_code=500, detail=str(exc))
+
+
+@router.get(
+    "/api/v1/alpha/vol-core",
+    tags=["Analysis", "Alpha"],
+    response_model=DataDictEnvelopeResponse,
+)
+async def get_alpha_vol_core(preset: str = "GLOBAL_4"):
+    """Read-only persisted post-close vol-managed ETF core weights (GLOBAL_4 or DOMESTIC_3)."""
+    from alpha.post_close_bundle import load_post_close_alpha_snapshots
+
+    key = str(preset or "GLOBAL_4").strip().upper()
+    if key not in ("GLOBAL_4", "DOMESTIC_3"):
+        raise _HTTPException(status_code=400, detail="preset must be GLOBAL_4 or DOMESTIC_3")
+    bundle = await asyncio.to_thread(load_post_close_alpha_snapshots)
+    vol_map = bundle.get("vol_core") if isinstance(bundle, dict) else None
+    if not isinstance(vol_map, dict) or key not in vol_map:
+        return {
+            "status": "ok",
+            "data": {
+                "status": "UNAVAILABLE",
+                "provenance": "RESEARCH_ONLY_READ_ONLY",
+                "preset": key,
+                "reason": bundle.get("reason", "Vol-core snapshot unavailable."),
+            },
+        }
+    return {"status": "ok", "data": vol_map[key]}
+
+
+@router.get(
+    "/api/v1/alpha/delivery-panic",
+    tags=["Analysis", "Alpha"],
+    response_model=DataDictEnvelopeResponse,
+)
+async def get_alpha_delivery_panic():
+    """Read-only persisted post-close official NSE UDiFF CM delivery spike / churn-veto scan."""
+    from alpha.post_close_bundle import load_post_close_alpha_snapshots
+
+    bundle = await asyncio.to_thread(load_post_close_alpha_snapshots)
+    section = bundle.get("delivery_panic") if isinstance(bundle, dict) else None
+    if not isinstance(section, dict):
+        return {
+            "status": "ok",
+            "data": {
+                "status": "UNAVAILABLE",
+                "provenance": "RESEARCH_ONLY_READ_ONLY",
+                "reason": bundle.get("reason", "Delivery panic snapshot unavailable."),
+            },
+        }
+    return {"status": "ok", "data": section}
+
+
+@router.get(
+    "/api/v1/alpha/uptrend-panic",
+    tags=["Analysis", "Alpha"],
+    response_model=DataDictEnvelopeResponse,
+)
+async def get_alpha_uptrend_panic():
+    """Read-only persisted post-close F&O uptrend panic reversal scan (FLUSH_Z3 <= -2.5 & >SMA200)."""
+    from alpha.post_close_bundle import load_post_close_alpha_snapshots
+
+    bundle = await asyncio.to_thread(load_post_close_alpha_snapshots)
+    section = bundle.get("uptrend_panic") if isinstance(bundle, dict) else None
+    if not isinstance(section, dict):
+        return {
+            "status": "ok",
+            "data": {
+                "status": "UNAVAILABLE",
+                "provenance": "RESEARCH_ONLY_READ_ONLY",
+                "reason": bundle.get("reason", "Uptrend panic snapshot unavailable."),
+            },
+        }
+    return {"status": "ok", "data": section}

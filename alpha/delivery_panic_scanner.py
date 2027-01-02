@@ -69,6 +69,7 @@ class DeliveryPanicScanResult:
     panic_bounces: list[DeliveryPanicCandidate] = field(default_factory=list)
     watch_list: list[DeliveryPanicCandidate] = field(default_factory=list)
     low_delivery_vetoes: list[DeliveryPanicCandidate] = field(default_factory=list)
+    low_delivery_veto_map: dict[str, float] = field(default_factory=dict)
     reason: str = ""
 
     def to_dict(self) -> dict:
@@ -262,6 +263,7 @@ def scan_delivery_panic_from_df(
         panic_bounces=bounces,
         watch_list=watches,
         low_delivery_vetoes=vetoes[:max_vetoes],
+        low_delivery_veto_map={c.symbol: c.delivery_z for c in vetoes},
     )
 
 

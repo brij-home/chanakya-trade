@@ -1093,6 +1093,45 @@ def evaluate_candidate_policy(
         )
     )
 
+    # B0a-shadow. Non-blocking prior-session official UDiFF low-delivery churn ablation flag.
+    # Strictly shadow-logged (never alters live verdict or suppresses alerts).
+    try:
+        _raw_sym = str(getattr(alert, "symbol", "") or "").upper().strip()
+        _idx_exempt = {
+            "NIFTY",
+            "BANKNIFTY",
+            "FINNIFTY",
+            "MIDCPNIFTY",
+            "NIFTYNXT50",
+            "SENSEX",
+            "BANKEX",
+            "INDIAVIX",
+        }
+        _base_sym = _raw_sym.split(":", 1)[-1].replace("-EQ", "").strip()
+        if _base_sym and _base_sym not in _idx_exempt:
+            from alpha.post_close_bundle import get_low_delivery_churn_veto_info
+
+            _dv = get_low_delivery_churn_veto_info(
+                _base_sym,
+                as_of_date=now_dt.strftime("%Y-%m-%d"),
+            )
+            if _dv.get("would_veto"):
+                gate_verdicts.append(
+                    GateVerdict(
+                        gate_name="LOW_DELIVERY_CHURN_SHADOW_VETO",
+                        category="CONTEXT",
+                        status="ACCEPT",
+                        reason=(
+                            f"SHADOW_ONLY: prior session {_dv.get('session_date')} delivery z-score "
+                            f"{_dv.get('delivery_z')} <= -1.5 (Lab 3: -33.2 bps 5d drag)"
+                        ),
+                        evidence=_dv,
+                        is_safety_gate=False,
+                    )
+                )
+    except Exception as _exc_dv:
+        logger.debug(f"[SignalPolicy] Delivery churn shadow flag skipped: {_exc_dv}")
+
     em_ok, em_info, em_reason = evaluate_expected_move_runway(alert, ctx)
     if not em_ok:
         blocking = GateVerdict(

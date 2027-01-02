@@ -267,7 +267,9 @@ def test_capture_offpeak_selects_recent_expiries_and_atm_contracts_5m(tmp_path, 
     cb = MagicMock()
     cb.is_tripped.return_value = False
     monkeypatch.setattr("market.fyers_circuit_breaker.get_fyers_circuit_breaker", lambda: cb)
-    with patch("storage.market_lake.get_market_lake"):
+    with patch("storage.market_lake.get_market_lake") as mock_lake_fn:
+        mock_lake = MagicMock()
+        mock_lake_fn.return_value = mock_lake
         res = wh.capture_offpeak_seconds_and_expired(
             symbols=["SENSEX"],
             seconds_interval="30S",
@@ -281,6 +283,39 @@ def test_capture_offpeak_selects_recent_expiries_and_atm_contracts_5m(tmp_path, 
         sym in ("BSE:SENSEX26DEC80000CE", "BSE:SENSEX26DEC80000PE") for sym, _, _ in exp_calls
     )
     assert all(ex == "BFO" and iv == "5minute" for _, ex, iv in exp_calls)
+    assert mock_lake.upsert_bars.call_count == 0
+    assert mock_lake.upsert_expired_fno_history.call_count == 4
+    for call in mock_lake.upsert_expired_fno_history.call_args_list:
+        assert call.kwargs["underlying"] == "SENSEX"
+        assert call.kwargs["exchange"] == "BFO"
+        assert call.kwargs["strike"] == 80000.0
+        assert call.kwargs["option_type"] in ("CE", "PE")
+        assert call.kwargs["expiry_date"] in ("2026-12-03", "2026-11-26")
+
+
+def test_market_lake_blocks_ohlcv_only_upsert_into_fno_history(tmp_path):
+    """upsert_bars/upsert_bars_batch must refuse dataset='fno_history' to preserve option schema."""
+    import pandas as pd
+    import pytest
+
+    from storage.market_lake import DuckDBMarketLake
+
+    lake = DuckDBMarketLake(base_dir=tmp_path / "lake")
+    df = pd.DataFrame(
+        {
+            "ts": [datetime(2026, 12, 3, 9, 15)],
+            "symbol": ["BSE:SENSEX26DEC80000CE"],
+            "open": [100.0],
+            "high": [105.0],
+            "low": [95.0],
+            "close": [102.0],
+            "volume": [10.0],
+        }
+    )
+    with pytest.raises(ValueError, match="upsert_expired_fno_history"):
+        lake.upsert_bars(df, symbol="BSE:SENSEX26DEC80000CE", dataset="fno_history")
+    with pytest.raises(ValueError, match="upsert_expired_fno_history"):
+        lake.upsert_bars_batch(df, exchange="BFO", instrument="OPT", dataset="fno_history")
 
 
 def test_capture_offpeak_skips_already_archived_expired_contracts(tmp_path, monkeypatch):

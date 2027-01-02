@@ -455,6 +455,11 @@ class DuckDBMarketLake:
         dataset: str = "ohlcv",
     ) -> int:
         """Write OHLCV bars into exchange/instrument/year/month partitioned Parquet files."""
+        if str(dataset).strip().lower() == "fno_history":
+            raise ValueError(
+                "dataset='fno_history' requires upsert_expired_fno_history() to preserve "
+                "underlying/expiry_date/strike/option_type/Greeks schema."
+            )
         if df is None or df.empty:
             return 0
         exch = _normalize_exchange(symbol, exchange)
@@ -527,6 +532,11 @@ class DuckDBMarketLake:
         Batch-write multi-symbol OHLCV bars into single-file exchange/instrument/year/month
         Parquet partitions (avoids small-file explosion during full-market Bhavcopy sync).
         """
+        if str(dataset).strip().lower() == "fno_history":
+            raise ValueError(
+                "dataset='fno_history' requires upsert_expired_fno_history() to preserve "
+                "underlying/expiry_date/strike/option_type/Greeks schema."
+            )
         if df is None or df.empty:
             return 0
         self.check_disk_headroom(raise_on_low=True)
