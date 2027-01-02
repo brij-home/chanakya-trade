@@ -71,9 +71,17 @@ def test_jump_guard_and_unavailable_fail_closed(tmp_path: Path) -> None:
         )
     conn.commit()
     conn.close()
-    from_db = compute_vol_managed_core_snapshot(db_path=db)
+    from_db = compute_vol_managed_core_snapshot(
+        db_path=db, symbols=("NIFTYBEES", "BANKBEES", "GOLDBEES")
+    )
     assert from_db.status == "OK"
     assert len(from_db.assets) == 3
+
+    from alpha.vol_managed_core import CORE_PRESETS
+
+    assert "GLOBAL_4" in CORE_PRESETS
+    assert "MON100" in CORE_PRESETS["GLOBAL_4"]
+    assert "GLOBAL_METALS_5" in CORE_PRESETS
 
 
 def test_recent_data_gap_returns_degraded_honestly() -> None:
