@@ -795,6 +795,38 @@ class EngineAdmissionScrutinyMixin:
                             logger.debug(
                                 f"[AutoAlertEngine] Shadow capture on unified gate skipped: {e_shadow_ug}"
                             )
+                    # Record non-blocking LOW_DELIVERY_CHURN_SHADOW_VETO hits for ablation scoring
+                    try:
+                        _p_res = getattr(ug, "policy_result", None)
+                        _gvs = getattr(_p_res, "gate_verdicts", None) or []
+                        for _gv in _gvs:
+                            _gname = getattr(_gv, "gate_name", "") or (
+                                _gv.get("gate_name") if isinstance(_gv, dict) else ""
+                            )
+                            _gev = getattr(_gv, "evidence", None) or (
+                                _gv.get("evidence") if isinstance(_gv, dict) else {}
+                            )
+                            if (
+                                _gname == "LOW_DELIVERY_CHURN_SHADOW_VETO"
+                                and isinstance(_gev, dict)
+                                and _gev.get("would_veto")
+                            ):
+                                from engine.shadow_evaluator import shadow_evaluator
+
+                                shadow_evaluator.record_suppressed_candidate_once(
+                                    alert=alert,
+                                    suppressed_by_gate="LOW_DELIVERY_CHURN_SHADOW_VETO",
+                                    suppression_reason=str(
+                                        getattr(_gv, "reason", "")
+                                        or "Prior-session delivery z <= -1.5"
+                                    ),
+                                    feature_snapshot=_gev,
+                                )
+                                break
+                    except Exception as e_shadow_dv:
+                        logger.debug(
+                            f"[AutoAlertEngine] Delivery churn shadow ablation skipped: {e_shadow_dv}"
+                        )
                     if not ug.accepted and not ug.shadow_quarantined:
                         logger.info(
                             f"[AutoAlertEngine] Unified gate rejected {alert.symbol} ({alert.alert_type}): {ug.reason}"

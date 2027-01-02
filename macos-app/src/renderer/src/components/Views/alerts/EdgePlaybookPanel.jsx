@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react'
 import { resolveSidecarBaseUrl } from '../../../hooks/useAPI'
+import AlphaEdgeCard from './AlphaEdgeCard'
 
 function fmtR(val) {
   if (val == null || Number.isNaN(Number(val))) return '—'
@@ -300,6 +301,9 @@ export default function EdgePlaybookPanel() {
           </ul>
         </section>
       </div>
+
+      {/* Post-Close Causal Alpha Snapshots (Read-Only) */}
+      <AlphaEdgeCard />
     </div>
   )
 }

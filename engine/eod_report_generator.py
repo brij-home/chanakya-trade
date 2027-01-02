@@ -185,6 +185,7 @@ class EODReport:
     # ── Execution TCO & Ledger SSOT Provenance ───────────────────────────
     alerts_ssot_source: str = "alerts.db"
     execution_tco_summary: dict[str, Any] = field(default_factory=dict)
+    post_close_alpha_summary: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -402,6 +403,42 @@ class EODReportGenerator:
             )
         return summary
 
+    def _load_post_close_alpha_summary(self) -> dict[str, Any]:
+        """Load compact read-only summary of persisted post-close alpha snapshots (0 REST calls)."""
+        try:
+            from alpha.post_close_bundle import load_post_close_alpha_snapshots
+
+            bundle = load_post_close_alpha_snapshots()
+            if not isinstance(bundle, dict) or bundle.get("status") == "UNAVAILABLE":
+                return {
+                    "status": "UNAVAILABLE",
+                    "reason": (bundle or {}).get("reason", "Snapshot unavailable."),
+                }
+            vol_map = bundle.get("vol_core") or {}
+            g4 = vol_map.get("GLOBAL_4") or {}
+            d3 = vol_map.get("DOMESTIC_3") or {}
+            del_s = bundle.get("delivery_panic") or {}
+            up_s = bundle.get("uptrend_panic") or {}
+            return {
+                "status": "OK",
+                "generated_at_ist": bundle.get("generated_at_ist"),
+                "provenance": bundle.get("provenance", "RESEARCH_ONLY_READ_ONLY"),
+                "vol_core_global_4_status": g4.get("status", "UNAVAILABLE"),
+                "vol_core_domestic_3_status": d3.get("status", "UNAVAILABLE"),
+                "delivery_session_date": del_s.get("latest_session_date"),
+                "delivery_high_confluence_count": len(del_s.get("high_confluence") or []),
+                "delivery_panic_bounce_count": len(del_s.get("panic_bounces") or []),
+                "delivery_churn_veto_count": len(del_s.get("low_delivery_veto_map") or {}),
+                "uptrend_session_date": up_s.get("latest_session_date"),
+                "uptrend_universe_scanned": int(up_s.get("fno_universe_scanned") or 0),
+                "uptrend_trigger_count": len(up_s.get("triggers") or []),
+                "uptrend_watch_count": len(up_s.get("watch_list") or []),
+                "uptrend_blocked_count": len(up_s.get("blocked_compliance") or []),
+            }
+        except Exception as exc:
+            logger.debug(f"[EODReportGenerator] Post-close alpha summary skipped: {exc}")
+            return {"status": "UNAVAILABLE", "reason": str(exc)}
+
     def _get_market_context(self) -> dict[str, Any]:
         """Fetch market snapshot and FII/DII flow intel with verified provenance."""
         ctx = {
@@ -587,6 +624,7 @@ class EODReportGenerator:
 
         alerts = self._load_alerts(date_str)
         execution_tco_summary = self._load_execution_tco_summary(date_str)
+        post_close_alpha_summary = self._load_post_close_alpha_summary()
         mkt = self._get_market_context()
 
         # Outcome counters - Full Terminal Universe
@@ -1999,6 +2037,7 @@ class EODReportGenerator:
             shadow_recommendations=shadow_recs,
             alerts_ssot_source=self._last_ssot_source,
             execution_tco_summary=execution_tco_summary,
+            post_close_alpha_summary=post_close_alpha_summary,
         )
 
     def export_to_excel(self, report: EODReport, path: Optional[Path] = None) -> Path:
