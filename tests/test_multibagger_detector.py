@@ -80,10 +80,12 @@ def test_detect_multibagger_breakouts_synthetic():
     assert alert.actionable_plan is not None
     assert "Ride multi-quarter earnings expansion" in alert.actionable_plan.get("profit_rule", "")
 
-    # Invariant Rule 17: deterministic alert ID format
+    # Invariant Rule 17: deterministic alert ID format (ends with YYYYMMDD session date)
+    import re
+
     assert alert.alert_id.startswith("aa-")
     assert "titagarh" in alert.alert_id
-    assert "-2026" in alert.alert_id  # session date format YYYYMMDD
+    assert re.search(r"-\d{8}$", alert.alert_id)  # session date format YYYYMMDD
 
 
 def test_auto_alert_engine_scan_multibagger_compounders(tmp_path, monkeypatch):
