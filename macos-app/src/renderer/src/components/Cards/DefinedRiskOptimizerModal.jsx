@@ -49,7 +49,7 @@ export default function DefinedRiskOptimizerModal({
       setLoading(true)
       setError(null)
       try {
-        const res = await call('/api/options/optimize_spreads', {
+        const res = await call('/api/options/optimize-spreads', {
           underlying,
           spot: Number(spot) || 0,
           lot_size: Number(lotSize) || 65,

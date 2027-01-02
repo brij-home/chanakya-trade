@@ -648,10 +648,12 @@ def audit_eod_quality(
         except Exception as exc_n500:
             logger.debug("[eod_quality] NIFTY500 freshness note: %s", exc_n500)
 
-        # Classified >35% jumps since since_date
+        # Classified >35% jumps since since_date (separating multi-week bar gaps from 1-session anomalies)
         raw_jumps = conn.execute(
-            "SELECT symbol, date, close, pc FROM ("
-            "  SELECT symbol, date, close, LAG(close) OVER (PARTITION BY symbol ORDER BY date) AS pc "
+            "SELECT symbol, date, prev_date, close, pc FROM ("
+            "  SELECT symbol, date, close, "
+            "         LAG(date) OVER (PARTITION BY symbol ORDER BY date) AS prev_date, "
+            "         LAG(close) OVER (PARTITION BY symbol ORDER BY date) AS pc "
             "  FROM ohlcv_daily WHERE date >= ?"
             ") WHERE pc > 0 AND (close / pc > 1.35 OR close / pc < 0.65) ORDER BY date DESC",
             (since_date,),
@@ -661,17 +663,28 @@ def audit_eod_quality(
             "DERIVATIVE_SWING": 0,
             "CRYPTO_VOLATILITY": 0,
             "EQUITY_SPLIT_OR_ANOMALY": 0,
+            "EQUITY_GAP_DRIFT": 0,
         }
         eq_jump_samples: list[dict[str, Any]] = []
-        for sym, d_s, cl, pc in raw_jumps:
+        for sym, d_s, prev_d_s, cl, pc in raw_jumps:
             ac, _ = classify_symbol_asset_class(str(sym))
             ratio = round(float(cl) / float(pc), 3)
+            gap_days: int | None = None
+            if prev_d_s:
+                try:
+                    gap_days = (
+                        date.fromisoformat(str(d_s)[:10]) - date.fromisoformat(str(prev_d_s)[:10])
+                    ).days
+                except ValueError:
+                    gap_days = None
             if ac == "COMMODITY":
                 jump_buckets["COMMODITY_UNIT_COLLISION"] += 1
             elif ac == "DERIVATIVE":
                 jump_buckets["DERIVATIVE_SWING"] += 1
             elif ac == "CRYPTO":
                 jump_buckets["CRYPTO_VOLATILITY"] += 1
+            elif gap_days is not None and gap_days > 10:
+                jump_buckets["EQUITY_GAP_DRIFT"] += 1
             else:
                 jump_buckets["EQUITY_SPLIT_OR_ANOMALY"] += 1
                 if len(eq_jump_samples) < 15:
@@ -679,6 +692,8 @@ def audit_eod_quality(
                         {
                             "symbol": str(sym),
                             "date": str(d_s),
+                            "prev_date": str(prev_d_s) if prev_d_s else None,
+                            "gap_days": gap_days,
                             "prev_close": round(float(pc), 2),
                             "close": round(float(cl), 2),
                             "ratio": ratio,

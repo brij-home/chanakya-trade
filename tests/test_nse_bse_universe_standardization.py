@@ -99,8 +99,8 @@ def test_fno_lot_size_and_derivative_eligibility():
     # ICICI Prudential Life / ICICILIFE
     assert is_derivative_eligible("ICICIPRULI") is True
     assert is_derivative_eligible("ICICILIFE") is True
-    assert get_fno_lot_size("ICICIPRULI") == 925
-    assert get_fno_lot_size("ICICILIFE") == 925
+    assert get_fno_lot_size("ICICIPRULI") == 1100
+    assert get_fno_lot_size("ICICILIFE") == 1100
 
     # Zomato / Eternal
     assert is_derivative_eligible("ZOMATO") is True
@@ -111,8 +111,8 @@ def test_fno_lot_size_and_derivative_eligibility():
     # Tata Motors / TMPV
     assert is_derivative_eligible("TATAMOTORS") is True
     assert is_derivative_eligible("TMPV") is True
-    assert get_fno_lot_size("TATAMOTORS") == 1600
-    assert get_fno_lot_size("TMPV") == 1600
+    assert get_fno_lot_size("TATAMOTORS") == 1750
+    assert get_fno_lot_size("TMPV") == 1750
 
     # Uno Minda
     assert is_derivative_eligible("UNOINDA") is True
@@ -123,8 +123,8 @@ def test_fno_lot_size_and_derivative_eligibility():
     # REC Ltd
     assert is_derivative_eligible("REC") is True
     assert is_derivative_eligible("RECLTD") is True
-    assert get_fno_lot_size("REC") == 1575
-    assert get_fno_lot_size("RECLTD") == 1575
+    assert get_fno_lot_size("REC") == 1675
+    assert get_fno_lot_size("RECLTD") == 1675
 
     # Century Textiles / ABREL
     assert is_derivative_eligible("CENTURYTEX") is True

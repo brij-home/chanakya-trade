@@ -1,18 +1,14 @@
-"""
-web/schemas.py
-──────────────
-Pydantic Request & Response Data Contracts for Web API and OpenClaw Skills.
-Provides single-source-of-truth ingress validation and normalization.
-"""
+"""Pydantic ingress request schemas for Web API and OpenClaw skills."""
 
 from __future__ import annotations
 
 from typing import Any, Optional
+
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class InstrumentBaseRequest(BaseModel):
-    """Canonical Single Source of Truth (SSOT) request model that normalizes (symbol, exchange) at API ingress."""
+    """Canonical SSOT request model normalizing (symbol, exchange) at API ingress."""
 
     symbol: str
     exchange: str = "NSE"
@@ -43,12 +39,20 @@ class BacktestRequest(InstrumentBaseRequest):
     initial_capital: Optional[float] = None
     timeframe: Optional[str] = "1d"
     risk_pct: Optional[float] = 1.0
-    fast: bool = False  # True → vectorized engine (<1s, no slippage sim)
+    fast: bool = False  # True -> vectorized engine (<1s, no slippage sim)
 
 
 class ModeSwitchRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
     mode: str
+
+
+class SetDiscoveryPolicyRequest(BaseModel):
+    """Typed request body for POST /api/discovery-policy."""
+
+    model_config = ConfigDict(extra="ignore")
+    profile: Optional[str] = None
+    focus_mode: Optional[str] = None
 
 
 class PairsRequest(BaseModel):
@@ -85,16 +89,11 @@ class ChatRequest(BaseModel):
 
 
 class AlertAddRequest(InstrumentBaseRequest):
-    # Price alert fields
     condition: Optional[str] = None  # ABOVE | BELOW | CROSSES
     threshold: Optional[float] = None
-    # Technical alert fields
     indicator: Optional[str] = None  # RSI | MACD | ADX | ATR | SCORE
-    # Conditional alert: list of conditions joined by AND
     conditions: Optional[list[dict]] = None
-    # Webhook: POST here when alert fires
     webhook_url: Optional[str] = None
-    # Invalidation threshold: opposite level that invalidates this alert
     invalidation_threshold: Optional[float] = None
 
 
@@ -235,7 +234,7 @@ class TaxEstimateRequest(BaseModel):
 class DefinedRiskSpreadRequest(BaseModel):
     underlying: str = "NIFTY"
     spot_price: float = 24000.0
-    strategy: str = "BULL_CALL_SPREAD"  # BULL_CALL_SPREAD | BEAR_PUT_SPREAD | BULL_PUT_SPREAD | BEAR_CALL_SPREAD | IRON_CONDOR
+    strategy: str = "BULL_CALL_SPREAD"
     iv: float = 0.15
     dte: int = 7
     num_lots: int = 1
@@ -247,9 +246,7 @@ class RiskCompressionEvent(BaseModel):
     model_config = ConfigDict(extra="ignore")
     alert_id: str
     symbol: str
-    milestone: (
-        str  # "DE_RISK_0_5R" | "BREAKEVEN_LOCKED" | "TRAIL_POST_SWEEP" | "COMPRESS_STALL_RISK"
-    )
+    milestone: str
     original_stop: float
     new_stop: float
     risk_reduction_pct: float
@@ -257,3 +254,70 @@ class RiskCompressionEvent(BaseModel):
     r_multiple: float
     pnl_pct: float
     rationale: str
+
+
+class AlertRescrutinizeRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    alert_id: str
+
+
+class CircuitBreakerResetRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    alert_type: Optional[str] = None
+    reviewer: str = "operator"
+    reason: str = "Audited API requalification"
+
+
+class MoverAutopsyRunRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    top_n: int = 10
+    date: Optional[str] = None
+    segment: Optional[str] = None
+
+
+class AsymmetricScanRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    top_n: int = 8
+    segment: Optional[str] = None
+    setup_type: Optional[str] = None
+
+
+__all__ = [
+    "AlertAddRequest",
+    "AlertInvalidateRequest",
+    "AlertPreferencesUpdateRequest",
+    "AlertRemoveRequest",
+    "AlertRescrutinizeRequest",
+    "AnalyzeRequest",
+    "AsymmetricScanRequest",
+    "AutoAlertArchiveRequest",
+    "AutoAlertCleanupRequest",
+    "AutoAlertTargetTestRequest",
+    "AutoAlertTestRequest",
+    "AutoAlertsListRequest",
+    "BacktestRequest",
+    "BatchQuotesRequest",
+    "ChatRequest",
+    "CircuitBreakerResetRequest",
+    "DashboardSnapshotRequest",
+    "DealsRequest",
+    "DefinedRiskSpreadRequest",
+    "EarningsRequest",
+    "FlowsHistoryRequest",
+    "HintRequest",
+    "HistoryRequest",
+    "InstrumentBaseRequest",
+    "MacroRequest",
+    "ManualAlertTestRequest",
+    "ModeSwitchRequest",
+    "MoverAutopsyRunRequest",
+    "OptionLegItem",
+    "PairsRequest",
+    "PayoffSimRequest",
+    "PortfolioHealthRequest",
+    "RiskCompressionEvent",
+    "SectorHeatmapRequest",
+    "SetDiscoveryPolicyRequest",
+    "SymbolRequest",
+    "TaxEstimateRequest",
+]

@@ -384,6 +384,7 @@ def test_audit_eod_quality_buckets_and_provenance(tmp_path: Path) -> None:
         "DERIVATIVE_SWING": 1,
         "CRYPTO_VOLATILITY": 1,
         "EQUITY_SPLIT_OR_ANOMALY": 1,
+        "EQUITY_GAP_DRIFT": 0,
     }
 
 

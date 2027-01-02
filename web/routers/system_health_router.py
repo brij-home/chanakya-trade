@@ -10,12 +10,36 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Request
 from web.fast_json import FastJSONResponse as JSONResponse
 
+from web.response_contract import CANONICAL_MODE_MAP, iso_ist_now
+from web.schemas import (
+    CodeProvenanceResponse,
+    DeploymentQualificationResponse,
+    DiagnosticsReportResponse,
+    DiscoveryPolicyMutationResponse,
+    FoundationIntegrityResponse,
+    FyersBudgetResponse,
+    GraduationScorecardResponse,
+    HealthHubResponse,
+    HealthProbeResponse,
+    HealthSummaryResponse,
+    MarketDynamicsResponse,
+    MarketRegimeResponse,
+    MarketScheduleResponse,
+    ModeContractResponse,
+    ModeMutationResponse,
+    ModeSwitchRequest,
+    SetDiscoveryPolicyRequest,
+    ShadowAttributionResponse,
+    SloReportResponse,
+    TelemetryHealthResponse,
+    TelemetryRedResponse,
+)
 from web.services.auth_oauth_service import _has_mstock
 from web.services.health_hub_service import (
     _GRADUATION_TTL_CACHE,
@@ -30,31 +54,30 @@ logger = logging.getLogger("chanakya.web.system_health")
 router = APIRouter()
 
 
-@router.get("/health", tags=["System"])
+@router.get("/health", tags=["System"], response_model=HealthProbeResponse)
+@router.get("/api/health", tags=["System"], response_model=HealthProbeResponse)
 async def health():
-    """Health check for the Electron desktop app sidecar."""
+    """Health check for the Electron desktop app sidecar and /api/* consumers."""
     from engine.observability import get_registry
 
     return get_registry().get_liveness()
 
 
-@router.get("/health/live", tags=["System"])
+@router.get("/health/live", tags=["System"], response_model=HealthProbeResponse)
 async def health_liveness():
     """P3-A Liveness probe: Is the process alive?"""
     from engine.observability import get_registry
 
-    result = get_registry().get_liveness()
-    return JSONResponse(result, status_code=200)
+    return JSONResponse(get_registry().get_liveness(), status_code=200)
 
 
-@router.get("/health/ready", tags=["System"])
+@router.get("/health/ready", tags=["System"], response_model=HealthProbeResponse)
 async def health_readiness():
     """P3-A Readiness probe: Checks provider health."""
     from engine.observability import get_registry
 
     result = get_registry().get_readiness()
-    status_code = 200 if result.get("status") == "ready" else 503
-    return JSONResponse(result, status_code=status_code)
+    return JSONResponse(result, status_code=200 if result.get("status") == "ready" else 503)
 
 
 def _collect_telemetry_health_sync() -> dict[str, Any]:
@@ -121,7 +144,7 @@ def _collect_telemetry_health_sync() -> dict[str, Any]:
     _overall_status = "HEALTHY" if fyers_ws_connected else "DEGRADED"
     return {
         "status": _overall_status,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "timestamp": iso_ist_now(),
         "memory": mem_status,
         "quotes": {
             "cache_entries": cache_size,
@@ -146,13 +169,13 @@ def _collect_telemetry_health_sync() -> dict[str, Any]:
     }
 
 
-@router.get("/api/telemetry/health", tags=["System"])
+@router.get("/api/telemetry/health", tags=["System"], response_model=TelemetryHealthResponse)
 async def telemetry_health():
     """Comprehensive institutional telemetry snapshot offloaded to thread pool."""
     return JSONResponse(await asyncio.to_thread(_collect_telemetry_health_sync))
 
 
-@router.get("/api/diagnostics/fyers-budget", tags=["System"])
+@router.get("/api/diagnostics/fyers-budget", tags=["System"], response_model=FyersBudgetResponse)
 async def api_fyers_budget():
     """Real-time Fyers API budget governor, rate gate telemetry, and circuit breaker status."""
 
@@ -224,7 +247,7 @@ async def api_fyers_budget():
                 logger.debug(f"[FyersBudget] Compute telemetry merge skipped: {e_ct}")
         out = {
             "status": "HEALTHY" if not cb_diag["is_tripped"] else "DEGRADED",
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": iso_ist_now(),
             "rate_gate": rate_diag,
             "circuit_breaker": cb_diag,
             "websocket_subscriptions": ws_subs,
@@ -293,7 +316,7 @@ async def api_market_subscriptions_revolve(drift_pct: float = 1.0):
     return JSONResponse(await asyncio.to_thread(_do))
 
 
-@router.get("/api/market/dynamics", tags=["Market"])
+@router.get("/api/market/dynamics", tags=["Market"], response_model=MarketDynamicsResponse)
 async def api_market_dynamics(symbol: Optional[str] = None):
     """Unified Market Dynamics & Context-Adaptive Calibration Telemetry API."""
 
@@ -313,7 +336,7 @@ async def api_market_dynamics(symbol: Optional[str] = None):
     return JSONResponse(await asyncio.to_thread(_do))
 
 
-@router.get("/api/market/schedule", tags=["Market"])
+@router.get("/api/market/schedule", tags=["Market"], response_model=MarketScheduleResponse)
 async def api_market_schedule(as_of: Optional[str] = None):
     """Authoritative effective-dated NSE/BSE/MCX session & square-off windows from market.rule_schedule."""
 
@@ -354,7 +377,6 @@ async def api_market_schedule(as_of: Optional[str] = None):
         is_weekday = today.weekday() < 5
         t_str = lambda val: val.strftime("%H:%M")  # noqa: E731
 
-        cash_close = cash_continuous_close(today, cas_eligible=True)
         cash_non_cas_close = cash_continuous_close(today, cas_eligible=False)
         deriv_exp_close = derivative_close(today, expiring_index=True)
         deriv_non_exp_close = derivative_close(today, expiring_index=False)
@@ -372,29 +394,16 @@ async def api_market_schedule(as_of: Optional[str] = None):
         any_index_expiry_today = is_weekday and any(expiry_today.values())
         vwap_active = is_weekday and closing_vwap_window(now_ist, is_expiry=any_index_expiry_today)
 
-        hhmm = now_ist.hour * 100 + now_ist.minute
+        from market.instruments import get_fno_lot_size as _get_fno_lot_size
+        from market.rule_schedule import resolve_active_market_phase
+
         mcx_close_t = mcx_close(today)
         mcx_close_str = t_str(mcx_close_t)
-        mcx_close_hhmm = mcx_close_t.hour * 100 + mcx_close_t.minute
         preopen_info = fno_preopen_phase(now_ist, instrument_type="FUT")
-        if not is_weekday:
-            active_phase = "CLOSED_WEEKEND"
-        elif hhmm < 900:
-            active_phase = "PRE_MARKET"
-        elif 900 <= hhmm < 915:
-            active_phase = "PRE_OPEN"
-        elif vwap_active:
-            active_phase = "EXPIRY_VWAP"
-        elif hhmm < (cash_close.hour * 100 + cash_close.minute):
-            active_phase = "CASH_CONTINUOUS"
-        elif cas_active:
-            active_phase = "CAS_AUCTION"
-        elif hhmm < (deriv_non_exp_close.hour * 100 + deriv_non_exp_close.minute):
-            active_phase = "DERIV_TAIL"
-        elif hhmm < mcx_close_hhmm:
-            active_phase = "MCX_ONLY"
-        else:
-            active_phase = "CLOSED"
+        active_phase = resolve_active_market_phase(
+            now_ist, vwap_active=vwap_active, cas_active=cas_active
+        )
+        sensex_current_lot = int(_get_fno_lot_size("SENSEX", expiry_date=today))
 
         fyers_mis_deriv = fyers_mis_auto_squareoff(today, is_derivative=True, is_fno_stock=False)
         fyers_mis_eq = fyers_mis_auto_squareoff(today, is_derivative=False, is_fno_stock=False)
@@ -462,7 +471,7 @@ async def api_market_schedule(as_of: Optional[str] = None):
             "any_index_expiry_today": any_index_expiry_today,
             "lot_revisions": {
                 "effective_date": JAN_2027_LOT_EFFECTIVE_DATE.isoformat(),
-                "sensex_current": 20,
+                "sensex_current": sensex_current_lot,
                 "sensex_jan2027_plus": JAN_2027_LOT_REVISIONS["SENSEX"],
                 "revised_symbols_count": len(JAN_2027_LOT_REVISIONS),
             },
@@ -474,20 +483,15 @@ async def api_market_schedule(as_of: Optional[str] = None):
         raise HTTPException(status_code=400, detail=f"Invalid as_of timestamp: {exc}") from exc
 
 
-@router.get("/api/mode", tags=["System"])
+@router.get("/api/mode", tags=["System"], response_model=ModeContractResponse)
 async def api_mode():
     """Server-authoritative operating mode (OBSERVE->DEMO, SIMULATE->PAPER, EXECUTE->LIVE)."""
     from config.discovery_policy import get_discovery_policy
     from engine.modes import get_trading_mode
 
     mode_info = get_trading_mode()
-    _UI_MODE_MAP = {
-        "OBSERVE": "DEMO",
-        "SIMULATE": "PAPER",
-        "EXECUTE": "LIVE",
-    }
     try:
-        ui_mode = _UI_MODE_MAP[mode_info.mode.value]
+        ui_mode = CANONICAL_MODE_MAP[mode_info.mode.value]
     except KeyError as exc:
         raise RuntimeError(
             f"Unsupported backend trading mode '{mode_info.mode.value}'. Refusing to mislabel it as PAPER."
@@ -496,21 +500,21 @@ async def api_mode():
         {
             "mode": ui_mode,
             "backend_mode": mode_info.mode.value,
-            "allowed_modes": list(_UI_MODE_MAP.values()),
+            "allowed_modes": list(CANONICAL_MODE_MAP.values()),
             "description": mode_info.description,
             "discovery_policy": get_discovery_policy().to_dict(),
         }
     )
 
 
-@router.post("/api/mode", tags=["System"])
-async def set_mode(payload: dict[str, Any]):
+@router.post("/api/mode", tags=["System"], response_model=ModeMutationResponse)
+async def set_mode(payload: ModeSwitchRequest):
     """Set server-authoritative trading mode dynamically."""
     from config.discovery_policy import get_discovery_policy
     from engine.modes import get_trading_mode
     from web.sse import event_bus
 
-    raw_mode = str(payload.get("mode") or "").strip().upper()
+    raw_mode = str(payload.mode or "").strip().upper()
     _PARSE_MAP = {
         "DEMO": "OBSERVE",
         "OBSERVE": "OBSERVE",
@@ -540,12 +544,7 @@ async def set_mode(payload: dict[str, Any]):
 
     os.environ["TRADING_MODE"] = target_backend_mode
     mode_info = get_trading_mode()
-    _UI_MODE_MAP = {
-        "OBSERVE": "DEMO",
-        "SIMULATE": "PAPER",
-        "EXECUTE": "LIVE",
-    }
-    ui_mode = _UI_MODE_MAP[mode_info.mode.value]
+    ui_mode = CANONICAL_MODE_MAP[mode_info.mode.value]
 
     try:
         from engine.security_audit import record_audit_event
@@ -585,12 +584,14 @@ async def set_mode(payload: dict[str, Any]):
     )
 
 
-@router.post("/api/discovery-policy", tags=["System"])
-async def api_set_discovery_policy(payload: dict[str, Any]):
+@router.post(
+    "/api/discovery-policy", tags=["System"], response_model=DiscoveryPolicyMutationResponse
+)
+async def api_set_discovery_policy(payload: SetDiscoveryPolicyRequest):
     """Set discovery policy profile (INDEX_GG4_DESK, INDEX_SCREENER_DESK, FNO_ONLY, FNO_PRIORITY, BALANCED)."""
     from config.discovery_policy import set_discovery_policy
 
-    profile = str(payload.get("profile") or payload.get("focus_mode") or "").strip().upper()
+    profile = str(payload.profile or payload.focus_mode or "").strip().upper()
     try:
         policy = set_discovery_policy(profile)
         return JSONResponse({"status": "SUCCESS", "discovery_policy": policy.to_dict()})
@@ -598,7 +599,7 @@ async def api_set_discovery_policy(payload: dict[str, Any]):
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@router.get("/api/slo", tags=["Observability"])
+@router.get("/api/slo", tags=["Observability"], response_model=SloReportResponse)
 async def get_slo_report(journey_id: str = None):
     """P3-A SLO Report: Compliance status for critical user journeys."""
     from engine.observability import get_registry
@@ -606,13 +607,17 @@ async def get_slo_report(journey_id: str = None):
     return get_registry().get_slo_report(journey_id=journey_id)
 
 
-@router.get("/api/diagnostics", tags=["Observability"])
+@router.get("/api/diagnostics", tags=["Observability"], response_model=DiagnosticsReportResponse)
 async def get_system_diagnostics():
     """Comprehensive System Diagnostics & Health Report."""
     return JSONResponse(await asyncio.to_thread(gather_diagnostics_sync))
 
 
-@router.get("/api/system/graduation", tags=["Observability", "Operations"])
+@router.get(
+    "/api/system/graduation",
+    tags=["Observability", "Operations"],
+    response_model=GraduationScorecardResponse,
+)
 async def get_system_graduation_scorecard(
     account_id: Optional[str] = None,
     min_shadow_trades: int = 30,
@@ -640,7 +645,11 @@ async def get_system_graduation_scorecard(
     return payload
 
 
-@router.get("/api/system/telemetry-red", tags=["Observability", "Operations"])
+@router.get(
+    "/api/system/telemetry-red",
+    tags=["Observability", "Operations"],
+    response_model=TelemetryRedResponse,
+)
 async def get_system_telemetry_red(window_seconds: float = 900.0):
     """Read-only RED metrics, queue-age alerts, host memory pressure, RuntimeProfile & SLOs."""
     win_sec = float(window_seconds)
@@ -657,7 +666,9 @@ async def get_system_telemetry_red(window_seconds: float = 900.0):
     return payload
 
 
-@router.get("/api/system/health-hub", tags=["Observability", "Operations"])
+@router.get(
+    "/api/system/health-hub", tags=["Observability", "Operations"], response_model=HealthHubResponse
+)
 async def get_system_health_hub(
     request: Request,
     priority: Optional[str] = None,
@@ -677,7 +688,11 @@ async def get_system_health_hub(
     )
 
 
-@router.get("/api/system/code-provenance", tags=["Observability", "Operations"])
+@router.get(
+    "/api/system/code-provenance",
+    tags=["Observability", "Operations"],
+    response_model=CodeProvenanceResponse,
+)
 async def get_system_code_provenance(force_refresh: bool = False):
     """Runtime Code Provenance & Bytecode Staleness Sentinel."""
     from engine.code_provenance import get_code_provenance
@@ -686,7 +701,11 @@ async def get_system_code_provenance(force_refresh: bool = False):
     return JSONResponse(prov.to_dict())
 
 
-@router.get("/api/system/deployment-qualification", tags=["Observability", "Operations"])
+@router.get(
+    "/api/system/deployment-qualification",
+    tags=["Observability", "Operations"],
+    response_model=DeploymentQualificationResponse,
+)
 async def get_system_deployment_qualification():
     """Return loaded revision, policy version, and effective-dated broker/venue qualification matrix."""
     from market.deployment_qualification import get_deployment_qualification_snapshot
@@ -695,7 +714,11 @@ async def get_system_deployment_qualification():
     return JSONResponse(snap)
 
 
-@router.get("/api/system/shadow-attribution", tags=["Observability", "Operations"])
+@router.get(
+    "/api/system/shadow-attribution",
+    tags=["Observability", "Operations"],
+    response_model=ShadowAttributionResponse,
+)
 async def get_system_shadow_attribution():
     """Return closed-loop shadow outcome attribution by veto gate and 6-state directional regime."""
     from config.constants import IST_ZONE
@@ -714,80 +737,30 @@ async def get_system_shadow_attribution():
     return JSONResponse(await asyncio.to_thread(_compute))
 
 
-@router.get("/api/system/regime", tags=["Observability", "Operations"])
+@router.get(
+    "/api/system/regime", tags=["Observability", "Operations"], response_model=MarketRegimeResponse
+)
 async def get_system_regime():
     """Return live 3-state & 6-state directional market regime posteriors and adaptive sizing policy."""
-    from analysis.regime_governor import classify_market_regime
-    from config.constants import IST_ZONE
+    from web.services.health_summary_service import compute_system_regime_payload
 
-    def _compute():
-        nifty_spot = None
-        nifty_chg_pct = None
-        try:
-            from market.quotes import get_quote
-
-            q_map = get_quote("NSE:NIFTY50-INDEX")
-            q_obj = None
-            if isinstance(q_map, dict):
-                q_obj = q_map.get("NSE:NIFTY50-INDEX")
-                if q_obj is None and "change_pct" not in q_map and q_map:
-                    q_obj = next(iter(q_map.values()), None)
-                elif q_obj is None:
-                    q_obj = q_map
-            if q_obj is not None:
-                is_q_dict = isinstance(q_obj, dict)
-                _qg = (lambda k: q_obj.get(k)) if is_q_dict else (lambda k: getattr(q_obj, k, None))
-                raw_chg, raw_spot = _qg("change_pct"), _qg("last_price")
-                if raw_chg is not None:
-                    nifty_chg_pct = float(raw_chg)
-                if raw_spot is not None and float(raw_spot) > 0:
-                    nifty_spot = float(raw_spot)
-        except Exception:
-            nifty_chg_pct = None
-
-        adx_14 = chop_14 = ema_slope_atr = rsi_14 = obi_cvd_div = None
-        try:
-            from engine.feature_bus import compute_shared_features
-            from engine.market_matrix import get_market_matrix
-
-            df_5m = get_market_matrix().get_candles_df("NIFTY", timeframe="5m", limit=40)
-            if df_5m is not None and len(df_5m) >= 20:
-                feats = compute_shared_features("NIFTY", df_5m, timeframe="5m")
-                if isinstance(feats, dict) and feats.get("status") == "AVAILABLE":
-                    adx_14, chop_14 = feats.get("adx_14"), feats.get("chop_14")
-                    ema_slope_atr, rsi_14 = feats.get("ema20_slope_atr"), feats.get("rsi_14")
-                    obi_cvd_div = feats.get("obi_cvd_divergence")
-        except Exception as exc_fb:
-            logger.debug("[API] NIFTY 5m regime feature hydration skipped: %s", exc_fb)
-
-        cls_res = classify_market_regime(
-            nifty_spot=nifty_spot,
-            nifty_chg_pct=nifty_chg_pct,
-            adx_14=adx_14,
-            chop_14=chop_14,
-            ema_slope_atr=ema_slope_atr,
-            rsi_14=rsi_14,
-            obi_cvd_divergence=obi_cvd_div,
-        )
-        payload = cls_res.to_dict()
-        payload["status"] = getattr(cls_res, "data_status", "UNAVAILABLE")
-        payload["as_of"] = datetime.now(IST_ZONE).isoformat()
-        return payload
-
-    return JSONResponse(await asyncio.to_thread(_compute))
+    return JSONResponse(await asyncio.to_thread(compute_system_regime_payload))
 
 
-@router.get("/api/system/foundation-integrity", tags=["System"])
-async def get_foundation_integrity(request: Request) -> JSONResponse:
-    """Read-only Foundation Integrity Sentinel verdict across L1-L6 (single-flight + SWR)."""
+@router.get(
+    "/api/system/foundation-integrity", tags=["System"], response_model=FoundationIntegrityResponse
+)
+async def get_foundation_integrity(force: bool = False, refresh: bool = False) -> JSONResponse:
+    """Read-only Foundation Integrity Sentinel verdict (single-flight + SWR SSOT)."""
     from web.services.health_summary_service import get_cached_foundation_integrity
 
-    refresh = request.query_params.get("refresh") in ("1", "true")
-    return JSONResponse(await get_cached_foundation_integrity(refresh=refresh))
+    return JSONResponse(
+        await get_cached_foundation_integrity(refresh=(refresh or force), force_quick_check=force)
+    )
 
 
-@router.get("/api/system/status", tags=["System"])
-@router.get("/api/system/health-summary", tags=["System"])
+@router.get("/api/system/status", tags=["System"], response_model=HealthSummaryResponse)
+@router.get("/api/system/health-summary", tags=["System"], response_model=HealthSummaryResponse)
 async def get_system_health_summary() -> JSONResponse:
     """Compact (<2 KB) status & health summary (also serves /api/system/status)."""
     from web.services.health_summary_service import build_health_summary_payload

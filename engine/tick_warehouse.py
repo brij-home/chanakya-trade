@@ -1280,10 +1280,11 @@ class TickWarehouse:
         if valid.empty:
             return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
 
-        dt_idx = (
-            pd.to_datetime(valid["timestamp"], unit="ms", utc=True)
-            .dt.tz_convert("Asia/Kolkata")
-            .dt.tz_localize(None)
+        from market.ohlcv_utils import ensure_tz_naive_series
+
+        dt_idx = ensure_tz_naive_series(
+            pd.to_datetime(valid["timestamp"], unit="ms", utc=True),
+            tz_convert="Asia/Kolkata",
         )
         valid = valid.assign(_dt=dt_idx).set_index("_dt").sort_index()
         sec = max(1, int(interval_sec))

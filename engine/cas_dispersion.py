@@ -67,11 +67,9 @@ def assess_expiry_vwap_tracking(
         and not bars_intraday.empty
         and isinstance(bars_intraday.index, pd.DatetimeIndex)
     ):
-        idx = bars_intraday.index
-        if idx.tz is not None:
-            idx_local = idx.tz_convert(IST).tz_localize(None)
-        else:
-            idx_local = idx
+        from market.ohlcv_utils import ensure_tz_naive_index
+
+        idx_local = ensure_tz_naive_index(bars_intraday, tz_convert="Asia/Kolkata").index
         from market.rule_schedule import cash_continuous_close
 
         ref_date = ref_dt.date()

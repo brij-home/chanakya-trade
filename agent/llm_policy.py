@@ -21,6 +21,7 @@ logger = logging.getLogger("agent.llm_policy")
 GEMINI_38_FLASH_PROMO_END_DATE = date(2026, 12, 31)
 GEMINI_4_CACHE_WRITE_SURCHARGE_DATE = date(2027, 1, 12)
 OPENAI_GPT4O_SHUTDOWN_DATE = date(2027, 1, 14)
+ANTHROPIC_CLAUDE_OPUS_45_RETIRE_DATE = date(2027, 1, 22)
 GEMINI_31_FLASH_LITE_RETIRE_DATE = date(2027, 5, 7)
 
 VALID_THINKING_LEVELS: frozenset[str] = frozenset({"minimal", "low", "medium", "high", "xhigh"})
@@ -346,6 +347,12 @@ def get_model_deadline_warnings(as_of_date: date | None = None) -> list[dict[str
             OPENAI_GPT4O_SHUTDOWN_DATE,
             "OpenAI gpt-4o / gpt-4.1 shut down on 14 Jan 2027 (tts-1/gpt-4o-mini-tts on 6 Jan 2027).",
             "Ensure all env overrides and docs point to gpt-6-luna or newer.",
+        ),
+        (
+            "ANTHROPIC_CLAUDE_OPUS_45_RETIREMENT",
+            ANTHROPIC_CLAUDE_OPUS_45_RETIRE_DATE,
+            "Anthropic claude-opus-4-5-20251101 retires on 22 Jan 2027.",
+            "Ensure all Anthropic configs route to claude-opus-5-5 / claude-sonnet-5-5.",
         ),
         (
             "GEMINI_31_FLASH_LITE_RETIREMENT",

@@ -74,7 +74,17 @@ def test_universe_sets_derive_from_single_ssot() -> None:
     assert CURRENCY_SYMBOLS == expected_fx
     assert tax.CDS_CURRENCY_SYMBOLS == expected_fx
     assert len(FNO_INDEX_SYMBOLS) == 7
-    assert len(FNO_EQUITY_SYMBOLS) == 218
+    assert len(FNO_EQUITY_SYMBOLS) == 224
+    assert {
+        "CUPID",
+        "GROWW",
+        "HBLENGINE",
+        "LENSKART",
+        "LLOYDSME",
+        "TDPOWERSYS",
+        "WOCKPHARMA",
+    }.issubset(FNO_EQUITY_SYMBOLS)
+    assert "INOXWIND" not in FNO_EQUITY_SYMBOLS
     assert {"FOCIT", "NIFTYFPI"}.issubset(EXTENDED_FNO_INDEX_SYMBOLS)
     assert is_interest_rate_derivative("CDS:633GS203526DECFUT") is True
     assert is_interest_rate_derivative("91DTB") is True
@@ -96,6 +106,7 @@ def test_jan_2027_effective_dated_lot_revisions() -> None:
     # Verify Dec 2026 keeps legacy lots and Jan 2027+ applies revised lots
     checks = [
         ("SENSEX", 20, 25),
+        ("BOSCHLTD", 25, 300),
         ("HDFCBANK", 650, 750),
         ("INFY", 400, 500),
         ("ITC", 1725, 1975),

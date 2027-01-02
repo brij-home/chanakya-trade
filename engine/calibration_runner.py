@@ -242,41 +242,31 @@ class CalibrationRunner:
             alpha_meta_info: dict[str, Any] = {}
             try:
                 from alpha.meta_model import (
+                    default_tournament_calibration_artifact_path,
                     is_meta_artifact_skill_qualified,
                     load_persisted_meta_artifact,
                     save_calibration_artifact,
                     train_lgbm_purged_meta_model,
                 )
 
+                tournament_calib_path = default_tournament_calibration_artifact_path()
                 lgbm_art = train_lgbm_purged_meta_model(meta_samples)
-                existing_art = load_persisted_meta_artifact()
-                existing_qual_ok, _ = is_meta_artifact_skill_qualified(existing_art)
+                existing_t_art = load_persisted_meta_artifact(path=tournament_calib_path)
+                existing_qual_ok, _ = is_meta_artifact_skill_qualified(existing_t_art)
                 lgbm_qual_ok, _ = is_meta_artifact_skill_qualified(lgbm_art)
-                existing_is_qualified = bool(
-                    existing_qual_ok
-                    and existing_art is not None
-                    and (
-                        existing_art.profit_factor_after_tco is not None
-                        or bool(existing_art.promoted_sleeves)
-                    )
-                )
-                if existing_is_qualified and (
-                    lgbm_art.profit_factor_after_tco is None or not lgbm_qual_ok
-                ):
+                if existing_qual_ok and not lgbm_qual_ok:
                     logger.info(
-                        "[CalibrationRunner] Preserving existing skill-qualified alpha artifact (pf_tco=%s) instead of overwriting with unqualified fit.",
-                        existing_art.profit_factor_after_tco,
-                    )
-                elif existing_qual_ok and not lgbm_qual_ok:
-                    logger.info(
-                        "[CalibrationRunner] Preserving existing skill-qualified alpha artifact instead of overwriting with unqualified fit."
+                        "[CalibrationRunner] Preserving existing skill-qualified tournament alpha artifact instead of overwriting with unqualified fit."
                     )
                 else:
-                    save_calibration_artifact(lgbm_art)
+                    # Strictly persist generic tournament meta-fit separately so GG4
+                    # sleeve-level alpha_oos_calibration.json is never clobbered.
+                    save_calibration_artifact(lgbm_art, path=tournament_calib_path)
                 alpha_meta_info = {
                     "status": lgbm_art.status,
                     "oos_brier_lgbm": lgbm_art.oos_brier_lgbm,
                     "beats_baseline": lgbm_art.beats_baseline,
+                    "artifact_path": str(tournament_calib_path),
                 }
             except Exception as exc_lgbm:
                 logger.debug(f"[CalibrationRunner] Alpha LGBM calibration skipped: {exc_lgbm}")
@@ -316,7 +306,10 @@ class CalibrationRunner:
                 )
                 if (not (is_market_open("NFO") or is_market_open("NSE"))) or allow_intraday_bf:
                     brk = get_data_broker()
-                    if brk is not None and getattr(brk, "has_token", lambda: False)():
+                    _auth_fn = getattr(brk, "is_authenticated", None) or getattr(
+                        brk, "has_token", None
+                    )
+                    if brk is not None and callable(_auth_fn) and bool(_auth_fn()):
                         if any(
                             len(load_historical_30d_ivs(s)) < 25
                             for s in ("NIFTY", "BANKNIFTY", "SENSEX")

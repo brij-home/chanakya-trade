@@ -286,9 +286,9 @@ def run_smt_benchmark(
     if primary_df is None or primary_df.empty:
         raise RuntimeError(f"No historical price data available for {clean_symbol}")
 
-    primary_df = primary_df.dropna(subset=["close"]).copy()
-    if hasattr(primary_df.index, "tz") and primary_df.index.tz is not None:
-        primary_df.index = primary_df.index.tz_localize(None)
+    from market.ohlcv_utils import ensure_tz_naive_index
+
+    primary_df = ensure_tz_naive_index(primary_df.dropna(subset=["close"]).copy())
 
     # 2. Load Sibling Data if not provided
     sib_df = sibling_df
@@ -305,9 +305,7 @@ def run_smt_benchmark(
             )
             sib_df = get_ohlcv(symbol=clean_sibling, interval="day", days=int(days))
             if sib_df is not None and not sib_df.empty:
-                sib_df = sib_df.dropna(subset=["close"]).copy()
-                if hasattr(sib_df.index, "tz") and sib_df.index.tz is not None:
-                    sib_df.index = sib_df.index.tz_localize(None)
+                sib_df = ensure_tz_naive_index(sib_df.dropna(subset=["close"]).copy())
         except Exception as e_sib:
             logger.warning(
                 f"[smt_benchmark] Failed to fetch sibling data for {clean_sibling}: {e_sib}"

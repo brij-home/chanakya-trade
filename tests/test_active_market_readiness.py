@@ -26,7 +26,7 @@ def test_fyers_options_chain_contract_lot_size():
 
     # Stock F&O
     assert _get_fyers_contract_lot_size("NSE:RELIANCE26NOV1340CE", "RELIANCE") == 500
-    assert _get_fyers_contract_lot_size("NSE:TCS26NOV4200CE", "TCS") == 225
+    assert _get_fyers_contract_lot_size("NSE:TCS26NOV4200CE", "TCS") == 250
 
 
 def test_market_options_enrichment_canonical_lot_size():

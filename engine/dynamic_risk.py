@@ -99,7 +99,7 @@ PRICE_TIER_RULES: list[PriceTierRule] = [
         abs_min_risk_pts=25.00,
         min_opt_premium=20.00,
         tick_size=0.05,
-        description="Ultra-high ticket equities (MRF, PAGEIND, BOSCHLTD, SHREECEM).",
+        description="Ultra-high ticket equities (MRF, PAGEIND, SHREECEM; BOSCHLTD moved post-2026-12-23 20:1 split+bonus).",
     ),
 ]
 

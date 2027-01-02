@@ -25,3 +25,4 @@ d5325fe5572fec613c572e9a012d3e74cbb690e5:.env.example:generic-api-key:197
 016e0373b0e38375f841d9380b6ccb390fd7263f:tests/test_order_lifecycle.py:generic-api-key:28
 2ea4d337f81d60990e95099a3e7f27f1a5332af8:tests/test_onboarding.py:generic-api-key:148
 2ea4d337f81d60990e95099a3e7f27f1a5332af8:tests/test_p0_fixes.py:generic-api-key:298
+c03d880781a36ba403ad802c12825e9210561895:macos-app/src/renderer/src/types/openapi.generated.ts:atlassian-api-token:1730

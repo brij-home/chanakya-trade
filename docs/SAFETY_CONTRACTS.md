@@ -66,3 +66,11 @@ CODEOWNERS already names @brij-home. GitHub branch rules must require owner appr
 - **Macro Benchmarks (29 Dec 2026):** RBI Repo `6.00%` (MPC Dec 2–4, 2026), 91-day T-bill `~6.11%` (`RISK_FREE_RATE = 0.0611`), India 10Y G-Sec `~7.29%` (`RBI_GSEC_YIELD_10Y_PCT = 7.29`). Effective-dated in `config/quant_policy.py` and `config/constants.py`.
 - **STT (Finance Act 2026, eff. 1 April 2026):** Confirmed unchanged — Futures sell `0.05%`, Options sell & exercise intrinsic `0.15%`.
 - **LLM Lifecycle Cliffs:** `gemini-3.8-flash` promo ends 31 Dec 2026 (2x step-up 1 Jan 2027); `gemini-4-argon` auto-routes to `gemini-4-carbon` since 15 Dec 2026; `tts-1`/`gpt-4o-mini-tts` retire 6 Jan 2027; Gemini 4 cache-write surcharge (1.25x) starts 12 Jan 2027; `gpt-4o`/`gpt-4.1` shut down 14 Jan 2027; `claude-opus-4-5` retires 22 Jan 2027; `gemini-3.1-flash-lite` retires 7 May 2027.
+
+### Verified regulatory & operational addendum, 1 January 2027
+
+- **BOSCHLTD Corporate Action Lot Revision:** 5:1 stock split + 3:1 bonus (20x factor, ex-date `2026-12-23`) per `NSE/FAOP/78078` (Circular `177/2026`, dated 18 Dec 2026). Dec 2026 lot adjusted `25 -> 500`; Jan 2027+ lot is **`300`** (corrected from stale `15` in `market/rule_schedule.py`, verified against live `NSE_FO.json`).
+- **NSE F&O Additions (eff. `2026-12-30`):** `CUPID` (1200), `GROWW` (2200), `HBLENGINE` (700), `LENSKART` (725), `LLOYDSME` (350), `TDPOWERSYS` (800), `WOCKPHARMA` (225) per `NSE/FAOP/77862` (Circular `171/2026`, dated 9 Dec 2026). Synced into `market/instruments.py` and `config/market_universes.py` (`224` single-stock F&O equities; `INOXWIND` removed after `2026-12-30` exit).
+- **NBCC F&O Exclusion (eff. `2027-02-24`):** No Mar 2027+ series per `NSE/FAOP/78126` (dated 22 Dec 2026); added to `FNO_SCHEDULED_EXCLUSIONS`.
+- **BSE Periodic Lot Review (`20261231-44`, dated 31 Dec 2026):** `SENSEX` eff. `2027-01-15` (Mar 4, 2027+ expiries) remains `25`; `BANKEX` eff. `2027-01-29` (Apr 2027+ expiries) remains `30`.
+- **NCL 15% Additional Exposure Margin (eff. `2027-01-01`):** `NCL/CMPT/77998` (Circular `0139/2026`, dated 16 Dec 2026) levies +15% exposure margin on F&O securities where top 10 clients hold >20% MWPL (monthly rolling review; higher of ASM or 15%, non-cumulative). Ingested dynamically from official NCL circular ZIP via `market/ncl_exposure_margin.py` (never hardcoded).

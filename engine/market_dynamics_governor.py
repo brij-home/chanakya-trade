@@ -619,7 +619,8 @@ class MarketDynamicsGovernor:
                 "cas_phase": cas_phase(now_ist),
             },
             "sample_index_calibration": self.get_calibration(
-                "NIFTY", vix_override=(float(current_vix) if has_live_vix else None)
+                "NIFTY",
+                vix_override=(float(current_vix) if (has_live_vix and reset_seeded) else None),
             ).to_dict(),
         }
 

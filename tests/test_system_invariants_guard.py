@@ -1119,3 +1119,100 @@ def test_ssot_standardization_no_regressed_antipatterns():
     assert "DEFAULT_SIDECAR_PORT" in app_jsx
     assert "? 8765" not in app_jsx
     assert "|| 8765" not in app_jsx
+
+
+def test_ssot_ratchet_guards_prevent_regrowth() -> None:
+    """Ratchet SSOT baselines (Jan 2027 audit): debt may only decrease, never regrow."""
+    core_dirs = ("engine", "market", "analysis", "web", "agent", "brokers", "bot", "app", "config")
+    tz_raw: list[str] = []
+    over_800: list[str] = []
+    is_test_dups: list[str] = []
+    for d in core_dirs:
+        base = REPO_ROOT / d
+        if not base.exists():
+            continue
+        for f in sorted(base.rglob("*.py")):
+            rel = f.relative_to(REPO_ROOT).as_posix()
+            txt = f.read_text(encoding="utf-8", errors="replace")
+            if rel != "market/ohlcv_utils.py" and "tz_localize(None)" in txt:
+                tz_raw.append(rel)
+            if txt.count("\n") + 1 > 800:
+                over_800.append(rel)
+            if (
+                rel != "config/env_flags.py"
+                and "PYTEST_CURRENT_TEST" in txt
+                and "CHANAKYA_TESTING" in txt
+            ):
+                is_test_dups.append(rel)
+
+    assert tz_raw == [], f"Raw tz_localize(None) outside market/ohlcv_utils.py: {tz_raw}"
+    assert len(over_800) <= 122, f"New >800-line Python modules detected ({len(over_800)} > 122)"
+    assert len(is_test_dups) <= 125, (
+        f"New inline test-env checks outside config/env_flags.py ({len(is_test_dups)} > 125)"
+    )
+    assert not [p for p in is_test_dups if p.startswith("web/")], (
+        "web/ must use config.env_flags.is_testing_env()"
+    )
+
+    for rel_iv in ("engine/foundation_integrity.py", "engine/foundation_remediation.py"):
+        src = (REPO_ROOT / rel_iv).read_text(encoding="utf-8")
+        assert "MAX_ABS_SKEW_25D" in src and "MAX_ABS_TERM_SLOPE" in src
+
+    for rel_net in ("market/yfinance_provider.py", "market/websocket.py"):
+        src = (REPO_ROOT / rel_net).read_text(encoding="utf-8")
+        assert "is_transient_network_error" in src
+
+    for rel_cs in (
+        "engine/pipeline/gates/geometry_and_sl.py",
+        "engine/free_index_router.py",
+        "engine/pipeline/coherence_gate.py",
+        "engine/pipeline/scrutiny_dossier.py",
+        "engine/pipeline/scrutiny_fallbacks.py",
+        "engine/council_arbitrator.py",
+        "engine/alert_view_models/desktop_vm.py",
+        "engine/alert_postmortem_runner.py",
+    ):
+        src = (REPO_ROOT / rel_cs).read_text(encoding="utf-8")
+        assert "resolve_credit_spread_payoff" in src
+
+    sqlite_src = (REPO_ROOT / "engine/sqlite_store.py").read_text(encoding="utf-8")
+    assert sqlite_src.count("ON CONFLICT(alert_id) DO UPDATE SET") == 1
+
+    # API & OpenAPI contract SSOT locks (Jan 2027 standardization)
+    from fastapi.responses import JSONResponse
+    from web.fast_json import FastJSONResponse
+
+    assert issubclass(FastJSONResponse, JSONResponse), (
+        "FastJSONResponse must inherit from fastapi.responses.JSONResponse "
+        "so OpenAPI emits typed response_model schemas instead of string"
+    )
+    assert (REPO_ROOT / "web" / "schemas" / "__init__.py").exists()
+    assert not (REPO_ROOT / "web" / "schemas.py").exists(), (
+        "Legacy web/schemas.py must not coexist with web/schemas/ package"
+    )
+    web_api_src = (REPO_ROOT / "web" / "api.py").read_text(encoding="utf-8")
+    assert "register_error_handlers(app)" in web_api_src
+    mcp_src = (REPO_ROOT / "web" / "mcp.py").read_text(encoding="utf-8")
+    assert "CANONICAL_MODE_MAP" in mcp_src
+    ts_gen = (
+        REPO_ROOT / "macos-app" / "src" / "renderer" / "src" / "types" / "openapi.generated.ts"
+    ).read_text(encoding="utf-8")
+    assert "OPENAPI_TYPED_OPS_COUNT =" in ts_gen
+    typed_ops_floor = int(ts_gen.split("OPENAPI_TYPED_OPS_COUNT = ")[1].split(" ")[0])
+    assert typed_ops_floor >= 115, f"OpenAPI typed ops ratchet regressed: {typed_ops_floor} < 115"
+    typed_client = (
+        REPO_ROOT / "macos-app" / "src" / "renderer" / "src" / "api" / "typedClient.ts"
+    ).read_text(encoding="utf-8")
+    assert "openapi.generated" in typed_client
+    modal_src = (
+        REPO_ROOT
+        / "macos-app"
+        / "src"
+        / "renderer"
+        / "src"
+        / "components"
+        / "Cards"
+        / "DefinedRiskOptimizerModal.jsx"
+    ).read_text(encoding="utf-8")
+    assert "/api/options/optimize_spreads" not in modal_src
+    assert "/api/options/optimize-spreads" in modal_src

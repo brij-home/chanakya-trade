@@ -125,14 +125,18 @@ def test_eod_store_l1_caps_and_vectorized_save(tmp_path: Path, monkeypatch) -> N
 
 
 def test_enrich_options_chain_deltas_vectorized() -> None:
+    from datetime import datetime, timedelta
+
     from brokers.base import OptionsContract
+    from config.constants import IST
     from market.options import enrich_options_chain_deltas
 
+    exp = (datetime.now(IST).date() + timedelta(days=20)).isoformat()
     contracts = [
         OptionsContract(
-            symbol="NFO:NIFTY26DEC24400CE",
+            symbol="NFO:NIFTY27JAN24400CE",
             underlying="NIFTY",
-            expiry="2026-12-31",
+            expiry=exp,
             strike=24400.0,
             option_type="CE",
             last_price=200.0,
@@ -142,9 +146,9 @@ def test_enrich_options_chain_deltas_vectorized() -> None:
             iv=14.0,
         ),
         OptionsContract(
-            symbol="NFO:NIFTY26DEC24500CE",
+            symbol="NFO:NIFTY27JAN24500CE",
             underlying="NIFTY",
-            expiry="2026-12-31",
+            expiry=exp,
             strike=24500.0,
             option_type="CE",
             last_price=130.0,
@@ -154,9 +158,9 @@ def test_enrich_options_chain_deltas_vectorized() -> None:
             iv=13.5,
         ),
         OptionsContract(
-            symbol="NFO:NIFTY26DEC24600CE",
+            symbol="NFO:NIFTY27JAN24600CE",
             underlying="NIFTY",
-            expiry="2026-12-31",
+            expiry=exp,
             strike=24600.0,
             option_type="CE",
             last_price=80.0,
@@ -166,9 +170,9 @@ def test_enrich_options_chain_deltas_vectorized() -> None:
             iv=0.0,
         ),
         OptionsContract(
-            symbol="NFO:NIFTY26DEC24400PE",
+            symbol="NFO:NIFTY27JAN24400PE",
             underlying="NIFTY",
-            expiry="2026-12-31",
+            expiry=exp,
             strike=24400.0,
             option_type="PE",
             last_price=90.0,
@@ -178,9 +182,9 @@ def test_enrich_options_chain_deltas_vectorized() -> None:
             iv=14.5,
         ),
         OptionsContract(
-            symbol="NFO:NIFTY26DEC24500PE",
+            symbol="NFO:NIFTY27JAN24500PE",
             underlying="NIFTY",
-            expiry="2026-12-31",
+            expiry=exp,
             strike=24500.0,
             option_type="PE",
             last_price=125.0,
@@ -190,9 +194,7 @@ def test_enrich_options_chain_deltas_vectorized() -> None:
             iv=13.8,
         ),
     ]
-    enriched = enrich_options_chain_deltas(
-        contracts, "NIFTY", expiry="2026-12-31", allow_nse_scrape=False
-    )
+    enriched = enrich_options_chain_deltas(contracts, "NIFTY", expiry=exp, allow_nse_scrape=False)
     c0, c1, c2, p0, p1 = enriched
 
     assert 0.5 < c0.delta < 1.0

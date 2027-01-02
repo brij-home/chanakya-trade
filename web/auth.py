@@ -437,12 +437,10 @@ async def signup(body: AuthBody, response: Response, request: Request):
         raise HTTPException(400, str(e))
 
     session_id = await asyncio.to_thread(create_session, user["id"], user["email"])
+    from config.env_flags import is_testing_env
+
     deploy_mode = os.environ.get("DEPLOY_MODE", "")
-    is_test = bool(
-        ("PYTEST_CURRENT_TEST" in os.environ)
-        or (os.environ.get("CHANAKYA_TESTING") == "1")
-        or (deploy_mode == "test")
-    )
+    is_test = is_testing_env()
     is_non_local = deploy_mode not in ("", "desktop", "local", "test")
     is_https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
     secure_cookie = is_https or (is_non_local and not is_test)
@@ -483,12 +481,10 @@ async def login(body: AuthBody, response: Response, request: Request):
     reset_login_failures(rate_key)
     reset_login_failures(ip_rate_key)
     session_id = await asyncio.to_thread(create_session, user["id"], user["email"])
+    from config.env_flags import is_testing_env
+
     deploy_mode = os.environ.get("DEPLOY_MODE", "")
-    is_test = bool(
-        ("PYTEST_CURRENT_TEST" in os.environ)
-        or (os.environ.get("CHANAKYA_TESTING") == "1")
-        or (deploy_mode == "test")
-    )
+    is_test = is_testing_env()
     is_non_local = deploy_mode not in ("", "desktop", "local", "test")
     is_https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
     secure_cookie = is_https or (is_non_local and not is_test)

@@ -53,51 +53,59 @@ def test_symbol_master_sqlite_index_and_o1_future_resolution(tmp_path, monkeypat
     monkeypatch.setattr(instrument_master, "_db_path", lambda: db_file)
     monkeypatch.setattr(instrument_master, "_POOL", None)
 
+    from datetime import datetime, timedelta, timezone
+
+    today_utc = datetime.now(timezone.utc).date()
+    exp1 = today_utc + timedelta(days=15)
+    exp2 = today_utc + timedelta(days=45)
+    exp1_ts = str(int(datetime(exp1.year, exp1.month, exp1.day, tzinfo=timezone.utc).timestamp()))
+    exp2_ts = str(int(datetime(exp2.year, exp2.month, exp2.day, tzinfo=timezone.utc).timestamp()))
+
     records = {
-        "NFO:NIFTY26DECFUT": {
-            "symTicker": "NFO:NIFTY26DECFUT",
+        "NFO:NIFTYNEARFUT": {
+            "symTicker": "NFO:NIFTYNEARFUT",
             "underSym": "NIFTY",
             "optType": "XX",
             "strikePrice": -1.0,
-            "expiryDate": "1798732800",
-            "minLotSize": 75,
+            "expiryDate": exp1_ts,
+            "minLotSize": 65,
             "tickSize": 0.05,
             "fyToken": "10101",
-            "exSymName": "NIFTY DEC FUT",
+            "exSymName": "NIFTY NEAR FUT",
             "instrument_type": "FUTIDX",
-            "expiry": "2026-12-31",
+            "expiry": exp1.isoformat(),
             "exchange": "NFO",
-            "symbol": "NFO:NIFTY26DECFUT",
+            "symbol": "NFO:NIFTYNEARFUT",
         },
-        "NFO:NIFTY27JANFUT": {
-            "symTicker": "NFO:NIFTY27JANFUT",
+        "NFO:NIFTYNEXTFUT": {
+            "symTicker": "NFO:NIFTYNEXTFUT",
             "underSym": "NIFTY",
             "optType": "XX",
             "strikePrice": -1.0,
-            "expiryDate": "1801152000",
-            "minLotSize": 75,
+            "expiryDate": exp2_ts,
+            "minLotSize": 65,
             "tickSize": 0.05,
             "fyToken": "10102",
-            "exSymName": "NIFTY JAN FUT",
+            "exSymName": "NIFTY NEXT FUT",
             "instrument_type": "FUTIDX",
-            "expiry": "2027-01-28",
+            "expiry": exp2.isoformat(),
             "exchange": "NFO",
-            "symbol": "NFO:NIFTY27JANFUT",
+            "symbol": "NFO:NIFTYNEXTFUT",
         },
-        "NFO:RELIANCE26DECFUT": {
-            "symTicker": "NFO:RELIANCE26DECFUT",
+        "NFO:RELIANCENEARFUT": {
+            "symTicker": "NFO:RELIANCENEARFUT",
             "underSym": "RELIANCE",
             "optType": "XX",
             "strikePrice": -1.0,
-            "expiryDate": "1798732800",
+            "expiryDate": exp1_ts,
             "minLotSize": 500,
             "tick_size": 0.05,
             "fyToken": "20202",
-            "exSymName": "RELIANCE DEC FUT",
+            "exSymName": "RELIANCE NEAR FUT",
             "instrument_type": "FUTSTK",
-            "expiry": "2026-12-31",
+            "expiry": exp1.isoformat(),
             "exchange": "NFO",
-            "symbol": "NFO:RELIANCE26DECFUT",
+            "symbol": "NFO:RELIANCENEARFUT",
         },
     }
 
@@ -109,9 +117,9 @@ def test_symbol_master_sqlite_index_and_o1_future_resolution(tmp_path, monkeypat
     symbol_master._UNDERLYING_ROWS_INDEX.clear()
     with patch("market.symbol_master.load_master", return_value=records):
         near_fut = symbol_master.resolve_active_future("NIFTY", exch="NFO")
-        assert near_fut == "NFO:NIFTY26DECFUT"
+        assert near_fut == "NFO:NIFTYNEARFUT"
         expiries = symbol_master.get_active_expiries("NIFTY", exch="NFO")
-        assert [str(d) for d in expiries] == ["2026-12-31", "2027-01-28"]
+        assert [str(d) for d in expiries] == [exp1.isoformat(), exp2.isoformat()]
 
 
 # ── Milestone B: Cache Standardization & Async Quote VWAP ───────────────────

@@ -6,10 +6,15 @@ NSE FAOP/74970 (2026-07-01, F&O pre-open session eff. 2026-09-07);
 NSE FAOP/76657 (Circular 134/2026, 2026-09-30, stock F&O lot revisions eff. 2027-01-01);
 NSE CAS modalities (2026-08-12); SEBI 23843/2026 / CAS 2.0 (effective 2026-12-07 & 2027-02-08);
 BSE Notice 20260930-58 (SENSEX lot size 20 -> 25 for 2027-01-01+ / all Jan 2027+ expiries);
+BSE Notice 20261231-44 (2026-12-31; SENSEX eff. 2027-01-15 for Mar 4, 2027+ remains 25, BANKEX eff. 2027-01-29 for Apr 2027+ remains 30);
 BSE Notices 20261217-21 & 20261217-22 (eff. 2027-01-01 cash/options fees);
 NSE/FAOP/77091 (Circ 145/2026, INOXWIND exit 2026-12-30);
 NSE/FAOP/77541 (Circ 163/2026, GODFRYPHLP exit 2027-01-27);
-NSE circular 2026-12-28 (7 F&O stock additions eff. 2027-01-27; lots circular due 2027-01-25).
+NSE/FAOP/77862 (Circ 171/2026, 2026-12-09; 7 F&O stock additions eff. 2026-12-30);
+NSE/FAOP/78078 (Circ 177/2026, 2026-12-18; BOSCHLTD 5:1 split + 3:1 bonus = 20x eff. 2026-12-23, Jan 2027+ lot 300);
+NSE/FAOP/78126 (2026-12-22; NBCC exit after Feb 2027 expiry, eff. 2027-02-24);
+NSE circular 2026-12-28 (7 F&O stock additions eff. 2027-01-27; lots circular due 2027-01-25);
+NCL/BSE Clearing 15% additional exposure margin on top-10-client >20% MWPL stocks eff. 2027-01-01.
 """
 
 from calendar import monthrange
@@ -211,7 +216,7 @@ JAN_2027_LOT_REVISIONS: dict[str, int] = {
     "APOLLOHOSP": 75,
     "BHEL": 1250,
     "BLUESTARCO": 350,
-    "BOSCHLTD": 15,
+    "BOSCHLTD": 300,  # NSE/FAOP/78078 (5:1 split + 3:1 bonus = 20x eff. 2026-12-23; Jan 2027+ lot 300, verified live NSE_FO.json)
     "CHOLAFIN": 300,
     "CROMPTON": 2325,
     "DABUR": 1375,
@@ -245,7 +250,13 @@ JAN_2027_LOT_REVISIONS: dict[str, int] = {
 }
 JAN_2027_LOT_EFFECTIVE_DATE = date(2027, 1, 1)
 
-# Scheduled NSE single-stock F&O universe changes (primary exchange circulars verified 2026-12-29).
+# NCL / BSE Clearing monthly-reviewed 15% additional exposure margin rule
+# for F&O securities where top 10 clients hold >20% of MWPL (eff. 2027-01-01).
+# Do NOT hardcode the drifting monthly stock list; ingest via official NCL circular/file.
+NCL_ADDITIONAL_EXPOSURE_MARGIN_EFFECTIVE_DATE = date(2027, 1, 1)
+NCL_ADDITIONAL_EXPOSURE_MARGIN_PCT = 15.0
+
+# Scheduled NSE single-stock F&O universe changes (primary exchange circulars verified 2027-01-01).
 FNO_SCHEDULED_EXCLUSIONS: dict[str, dict[str, str]] = {
     "INOXWIND": {
         "effective_date": "2026-12-30",
@@ -254,6 +265,10 @@ FNO_SCHEDULED_EXCLUSIONS: dict[str, dict[str, str]] = {
     "GODFRYPHLP": {
         "effective_date": "2027-01-27",
         "circular": "NSE/FAOP/77541 (Circular 163/2026)",
+    },
+    "NBCC": {
+        "effective_date": "2027-02-24",
+        "circular": "NSE/FAOP/78126 (2026-12-22; no Mar 2027+ series)",
     },
 }
 
@@ -552,3 +567,47 @@ def cds_close(d: Optional[date] = None) -> time:
     """Return authoritative NSE/BSE currency derivatives close in IST (17:00 IST)."""
     _ = d
     return time(17, 0)
+
+
+def resolve_active_market_phase(
+    ref_dt: datetime,
+    *,
+    vwap_active: bool = False,
+    cas_active: bool = False,
+) -> str:
+    """Return canonical active market phase honoring weekends and exchange HolidayRule."""
+    from market.calendar import get_holiday_rule
+
+    today = ref_dt.date()
+    if today.weekday() >= 5:
+        return "CLOSED_WEEKEND"
+    hhmm = ref_dt.hour * 100 + ref_dt.minute
+    mcx_close_t = mcx_close(today)
+    mcx_close_hhmm = mcx_close_t.hour * 100 + mcx_close_t.minute
+    hol_rule = get_holiday_rule(today)
+    eq_closed_holiday = bool(hol_rule and hol_rule.is_equity_closed)
+    mcx_status = hol_rule.mcx_status if hol_rule else "OPEN"
+    mcx_open_now = (
+        mcx_status == "OPEN"
+        or (mcx_status == "MORNING_ONLY" and 900 <= hhmm < 1700)
+        or (mcx_status == "EVENING_ONLY" and 1700 <= hhmm < mcx_close_hhmm)
+    )
+    if eq_closed_holiday:
+        return "MCX_ONLY" if (mcx_open_now and 900 <= hhmm < mcx_close_hhmm) else "CLOSED_HOLIDAY"
+    cash_close = cash_continuous_close(today, cas_eligible=True)
+    deriv_non_exp_close = derivative_close(today, expiring_index=False)
+    if hhmm < 900:
+        return "PRE_MARKET"
+    if 900 <= hhmm < 915:
+        return "PRE_OPEN"
+    if vwap_active:
+        return "EXPIRY_VWAP"
+    if hhmm < (cash_close.hour * 100 + cash_close.minute):
+        return "CASH_CONTINUOUS"
+    if cas_active:
+        return "CAS_AUCTION"
+    if hhmm < (deriv_non_exp_close.hour * 100 + deriv_non_exp_close.minute):
+        return "DERIV_TAIL"
+    if hhmm < mcx_close_hhmm and mcx_open_now:
+        return "MCX_ONLY"
+    return "CLOSED"

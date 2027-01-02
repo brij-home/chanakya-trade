@@ -427,7 +427,9 @@ def get_cached_ohlcv(symbol: str, days: int = 504) -> Optional[pd.DataFrame]:
     df = pd.DataFrame(data)
     df["date"] = pd.to_datetime(df["date"])
     df = df.set_index("date")
-    df.index = df.index.tz_localize(None)
+    from market.ohlcv_utils import ensure_tz_naive_index
+
+    df = ensure_tz_naive_index(df)
 
     for col in ["open", "high", "low", "close"]:
         df[col] = df[col].astype(float)
@@ -528,7 +530,9 @@ def get_cached_ohlcv_batch(
                 df = pd.DataFrame(bar_list)
                 df["date"] = pd.to_datetime(df["date"])
                 df = df.set_index("date")
-                df.index = df.index.tz_localize(None)
+                from market.ohlcv_utils import ensure_tz_naive_index
+
+                df = ensure_tz_naive_index(df)
                 newly_loaded[sym] = df
                 orig_key = clean_map.get(sym, sym)
                 if copy:
@@ -660,8 +664,9 @@ def validate_and_sanitize_ohlcv_dataframe(df: pd.DataFrame, symbol: str = "") ->
     # Index normalization & deduplication
     if not isinstance(clean_df.index, pd.DatetimeIndex):
         clean_df.index = pd.to_datetime(clean_df.index)
-    if hasattr(clean_df.index, "tz") and clean_df.index.tz is not None:
-        clean_df.index = clean_df.index.tz_localize(None)
+    from market.ohlcv_utils import ensure_tz_naive_index
+
+    clean_df = ensure_tz_naive_index(clean_df)
 
     clean_df = clean_df[~clean_df.index.duplicated(keep="last")]
     clean_df = clean_df.sort_index()
@@ -1991,8 +1996,9 @@ def _download_chunk_fyers_prime(
                 continue
             df[ts_col] = pd.to_datetime(df[ts_col], errors="coerce")
             df = df.dropna(subset=[ts_col]).set_index(ts_col).sort_index()
-            if getattr(df.index, "tz", None) is not None:
-                df.index = df.index.tz_localize(None)
+            from market.ohlcv_utils import ensure_tz_naive_index
+
+            df = ensure_tz_naive_index(df)
             norm = pd.DataFrame(
                 {
                     "Open": pd.to_numeric(df.get("open", df["close"]), errors="coerce"),

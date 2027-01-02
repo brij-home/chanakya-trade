@@ -325,6 +325,7 @@ def evaluate_unified_obstruction_gate(
     segment: str = "EQUITY_INTRADAY",
     min_net_rr: float = 1.8,
     skip_breakout_anchor: Optional[float] = None,
+    log_label: Optional[str] = None,
 ) -> dict[str, Any]:
     """Audit nearest opposing structural barrier net of Fyers Prime TCO and live spread."""
     from analysis.exhaustion_radar import audit_headroom
@@ -423,7 +424,7 @@ def evaluate_unified_obstruction_gate(
             f"OBSTRUCTION_NET_RR_VETO: {first_detail} limits Net R:R after Fyers Prime "
             f"TCO ({tco_pts:.2f}) & spread ({spread_v:.2f}) to {net_rr:.2f} < {floor_rr:.2f}"
         )
-        logger.info("[LevelStateMachine] %s %s", clean, veto_reason)
+        logger.info("[LevelStateMachine] %s %s", log_label or clean, veto_reason)
 
     return {
         "is_obstructed": True,
@@ -460,6 +461,9 @@ def evaluate_symbol_stage(
     option_chain: Optional[Sequence[Any]] = None,
     prior_vah: Optional[float] = None,
     prior_val: Optional[float] = None,
+    segment: Optional[str] = None,
+    lot_size: Optional[int] = None,
+    log_label: Optional[str] = None,
 ) -> Optional[LevelStageState]:
     """Evaluate causal WATCH -> ARMED -> TRIGGERED state strictly from supplied prefix data."""
     clean = canonical_alert_symbol(symbol).upper()
@@ -546,8 +550,10 @@ def evaluate_symbol_stage(
         )
         anti_fomo = None
 
-    is_idx = is_index_symbol(clean)
-    asset_class = "INDEX" if is_idx else "STOCK_FNO"
+    eff_segment = str(segment or "EQUITY_INTRADAY").upper()
+    is_option_tape = eff_segment in ("OPTIONS", "OPT")
+    is_idx = (not is_option_tape) and is_index_symbol(clean)
+    asset_class = "OPTION" if is_option_tape else ("INDEX" if is_idx else "STOCK_FNO")
     ref_dt = as_of or (
         norm_5m.index[-1].to_pydatetime().replace(tzinfo=IST)
         if isinstance(norm_5m.index, pd.DatetimeIndex)
@@ -920,8 +926,11 @@ def evaluate_symbol_stage(
             option_chain=option_chain,
             explicit_barriers=explicit_obs,
             spread_pts=spread_pts,
+            lot_size=lot_size,
+            segment=eff_segment,
             min_net_rr=min_net_rr_after_tco,
             skip_breakout_anchor=best_lvl.price,
+            log_label=log_label,
         )
         if obstruction_result.get("vetoed"):
             stage = "VETOED"

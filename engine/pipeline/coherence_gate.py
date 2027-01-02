@@ -280,7 +280,12 @@ class CoherenceGate:
 
         rr_ratio = 0.0
         try:
-            if ltp > 0 and t1 > 0 and sl > 0:
+            from engine.options_hedging import resolve_credit_spread_payoff
+
+            _cs = resolve_credit_spread_payoff(alert)
+            if _cs is not None:
+                rr_ratio = _cs["rr_ratio"]
+            elif ltp > 0 and t1 > 0 and sl > 0:
                 rr_ratio = abs(t1 - ltp) / max(0.01, abs(ltp - sl))
         except Exception as e_suppressed:
             logger.debug(

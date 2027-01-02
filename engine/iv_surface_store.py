@@ -24,6 +24,7 @@ from engine.iv_surface_core import (
     compute_iv_rank_and_percentile,
     compute_symbol_realized_vol_20d,
     extract_surface_inputs_from_chain,
+    sanitize_skew_and_slope,
 )
 from market.single_flight_cache import SingleFlightCache
 
@@ -125,6 +126,18 @@ def record_iv_observation(
         )
         return False
 
+    skew_out, slope_out = sanitize_skew_and_slope(snapshot.skew_25d, snapshot.term_structure_slope)
+    if (snapshot.skew_25d is not None and skew_out is None) or (
+        snapshot.term_structure_slope is not None and slope_out is None
+    ):
+        logger.warning(
+            "[iv_surface] Nulled extreme skew=%r/slope=%r for sym=%s date=%s",
+            snapshot.skew_25d,
+            snapshot.term_structure_slope,
+            sym,
+            session_date or str(snapshot.as_of or "")[:10],
+        )
+
     s_date = session_date or str(snapshot.as_of or "")[:10] or datetime.now(IST).date().isoformat()
     db_path = _iv_facade_attr("_get_iv_db_path", _get_iv_db_path)()
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -188,15 +201,11 @@ def record_iv_observation(
                     sym,
                     s_date,
                     float(snapshot.atm_iv_30d),
-                    float(snapshot.skew_25d) if snapshot.skew_25d is not None else None,
+                    skew_out,
                     snapshot.near_dte,
                     snapshot.next_dte,
                     float(snapshot.atm_iv_7d) if snapshot.atm_iv_7d is not None else None,
-                    (
-                        float(snapshot.term_structure_slope)
-                        if snapshot.term_structure_slope is not None
-                        else None
-                    ),
+                    slope_out,
                     (
                         float(snapshot.realized_vol_20d)
                         if snapshot.realized_vol_20d is not None
@@ -216,11 +225,11 @@ def record_iv_observation(
                 "symbol": sym,
                 "session_date": s_date,
                 "atm_iv_30d": float(snapshot.atm_iv_30d),
-                "skew_25d": snapshot.skew_25d,
+                "skew_25d": skew_out,
                 "near_dte": snapshot.near_dte,
                 "next_dte": snapshot.next_dte,
                 "atm_iv_7d": snapshot.atm_iv_7d,
-                "term_structure_slope": snapshot.term_structure_slope,
+                "term_structure_slope": slope_out,
                 "realized_vol_20d": snapshot.realized_vol_20d,
                 "vrp": snapshot.vrp,
                 "near_expiry": snapshot.near_expiry,

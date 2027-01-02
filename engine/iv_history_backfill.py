@@ -553,8 +553,9 @@ def _fetch_spot_daily_bars(symbol: str, broker: Any, lookback_days: int) -> Opti
             hdf = pd.DataFrame(raw)
             hdf["date"] = pd.to_datetime(hdf["date"])
             hdf = hdf.set_index("date").sort_index()
-            if hdf.index.tzinfo is not None:
-                hdf.index = hdf.index.tz_localize(None)
+            from market.ohlcv_utils import ensure_tz_naive_index
+
+            hdf = ensure_tz_naive_index(hdf)
             return hdf
     except Exception as exc:
         logger.debug(f"[IVBackfill] Spot daily fetch fallback failed for {clean}: {exc}")
@@ -599,7 +600,12 @@ def backfill_symbol_iv_history(
 
         broker = get_data_broker()
 
-    if broker is None or not getattr(broker, "has_token", lambda: True)():
+    _auth_fn = (
+        getattr(broker, "is_authenticated", None) or getattr(broker, "has_token", None)
+        if broker is not None
+        else None
+    )
+    if broker is None or not callable(_auth_fn) or not bool(_auth_fn()):
         return {
             "symbol": clean,
             "status": "UNAVAILABLE_NO_BROKER",
@@ -620,9 +626,9 @@ def backfill_symbol_iv_history(
             "total_sessions": existing_count,
         }
 
-    spot_work = df_spot.copy()
-    if spot_work.index.tzinfo is not None:
-        spot_work.index = spot_work.index.tz_localize(None)
+    from market.ohlcv_utils import ensure_tz_naive_index
+
+    spot_work = ensure_tz_naive_index(df_spot.copy())
     spot_work = spot_work.sort_index()
     # Deduplicate same calendar session date (00:00 vs 05:30 IST rows from mixed writers)
     spot_work = spot_work.assign(_sess_date=spot_work.index.date).drop_duplicates(

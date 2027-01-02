@@ -405,6 +405,14 @@ def _dead_ticker_persist_path():
         return None
 
 
+from config.env_flags import is_transient_network_error as _is_transient_network_error
+
+
+def _is_never_delisted_index_ticker(ticker: str) -> bool:
+    """Benchmark index tickers (^NSEI, ^NSEBANK, ^BSESN, ^INDIAVIX, etc.) are never delisted."""
+    return str(ticker or "").strip().startswith("^")
+
+
 def _load_dead_ticker_cache_from_disk() -> None:
     """
     Load previously persisted dead tickers into the in-memory cache.
@@ -425,6 +433,8 @@ def _load_dead_ticker_cache_from_disk() -> None:
         loaded = 0
         with _dead_ticker_lock:
             for ticker, ts in data.items():
+                if _is_never_delisted_index_ticker(ticker):
+                    continue
                 if isinstance(ts, (int, float)) and now - float(ts) < _DEAD_TICKER_TTL:
                     _DEAD_TICKER_CACHE[ticker] = float(ts)
                     loaded += 1
@@ -676,11 +686,16 @@ def yf_get_quote(symbol: str, exchange: str = "NSE") -> Quote:
         return q
     except Exception as e:
         err_str = str(e).lower()
+        is_transient_net = _is_transient_network_error(err_str)
         if (
-            "404" in err_str
-            or "not found" in err_str
-            or "delisted" in err_str
-            or isinstance(e, (KeyError, IndexError))
+            not is_transient_net
+            and not _is_never_delisted_index_ticker(ticker)
+            and (
+                "404" in err_str
+                or "not found" in err_str
+                or "delisted" in err_str
+                or isinstance(e, (KeyError, IndexError))
+            )
         ):
             if exchange.upper() == "NSE" and ticker.endswith(".NS"):
                 try:

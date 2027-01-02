@@ -122,6 +122,108 @@ def resolve_spread_only_plan(alert: Any) -> Optional[dict[str, Any]]:
     }
 
 
+def resolve_credit_spread_payoff(alert: Any) -> Optional[dict[str, float]]:
+    """
+    SSOT extractor for credit-spread / iron-condor payoff coordinates
+    (e.g. DEFINED_RISK_NEUTRAL where trigger_level=spot and stop_loss=max loss/share).
+    Never subtracts option spread premiums from underlying spot.
+    """
+    if alert is None:
+        return None
+    if isinstance(alert, dict):
+        atype = str(alert.get("alert_type") or "").upper()
+        dtype = str(alert.get("derivative_type") or "").upper()
+        metrics = alert.get("metrics") or {}
+        plan = alert.get("actionable_plan") or {}
+        hedged = alert.get("hedged_spread") or {}
+        lot_raw = alert.get("lot_size") or 0
+        sl_raw = alert.get("stop_loss") or 0.0
+        t1_raw = alert.get("target_level") or 0.0
+    else:
+        atype = str(getattr(alert, "alert_type", "") or "").upper()
+        dtype = str(getattr(alert, "derivative_type", "") or "").upper()
+        metrics = getattr(alert, "metrics", None) or {}
+        plan = getattr(alert, "actionable_plan", None) or {}
+        hedged = getattr(alert, "hedged_spread", None) or {}
+        lot_raw = getattr(alert, "lot_size", 0) or 0
+        sl_raw = getattr(alert, "stop_loss", 0.0) or 0.0
+        t1_raw = getattr(alert, "target_level", 0.0) or 0.0
+
+    metrics = metrics if isinstance(metrics, dict) else {}
+    plan = plan if isinstance(plan, dict) else {}
+    hedged = (
+        hedged
+        if isinstance(hedged, dict) and hedged
+        else (
+            plan.get("hedged_spread")
+            if isinstance(plan.get("hedged_spread"), dict)
+            else (
+                metrics.get("hedged_spread")
+                if isinstance(metrics.get("hedged_spread"), dict)
+                else {}
+            )
+        )
+    )
+    is_credit_spread = bool(
+        atype in ("DEFINED_RISK_NEUTRAL", "IRON_CONDOR", "CREDIT_SPREAD", "CREDIT_VERTICAL_SPREAD")
+        or (dtype == "SPREAD" and (metrics.get("net_credit") or hedged.get("net_debit_or_credit")))
+    )
+    if not is_credit_spread:
+        return None
+    try:
+        net_credit = float(
+            metrics.get("net_credit") or abs(float(hedged.get("net_debit_or_credit") or 0.0)) or 0.0
+        )
+        max_loss = float(metrics.get("max_loss") or hedged.get("max_loss") or 0.0)
+        max_profit = float(
+            metrics.get("max_profit") or hedged.get("max_profit") or net_credit or 0.0
+        )
+    except (TypeError, ValueError):
+        return None
+    if net_credit <= 0.0 or max_loss <= 0.0:
+        return None
+    wing_width = net_credit + max_loss
+    try:
+        eff_lot = max(1, int(lot_raw or metrics.get("lot_size") or 1))
+    except (TypeError, ValueError):
+        eff_lot = 1
+    try:
+        per_share_sl = float(sl_raw or (max_loss / eff_lot))
+        per_share_t1 = float(t1_raw or (max_profit * 0.5 / eff_lot))
+    except (TypeError, ValueError):
+        per_share_sl = max_loss / eff_lot
+        per_share_t1 = (max_profit * 0.5) / eff_lot
+    rr_ratio = round(max_profit / max_loss, 2) if max_loss > 0 else 0.0
+    wing_risk_pct = round((max_loss / wing_width) * 100.0, 2) if wing_width > 0 else 0.0
+    return {
+        "net_credit": round(net_credit, 2),
+        "max_loss": round(max_loss, 2),
+        "max_profit": round(max_profit, 2),
+        "wing_width": round(wing_width, 2),
+        "wing_risk_pct": wing_risk_pct,
+        "rr_ratio": rr_ratio,
+        "per_share_credit": round(net_credit / eff_lot, 2),
+        "per_share_sl": round(per_share_sl, 2),
+        "per_share_t1": round(per_share_t1, 2),
+    }
+
+
+def resolve_alert_coordinate_frame(alert: Any) -> str:
+    """Return canonical payoff coordinate frame: SPREAD_CREDIT | SPREAD_DEBIT | OPTION_PREMIUM | SPOT."""
+    if resolve_credit_spread_payoff(alert) is not None:
+        return "SPREAD_CREDIT"
+    if resolve_spread_only_plan(alert) is not None:
+        return "SPREAD_DEBIT"
+    try:
+        from engine.alert_expiry import is_alert_option_premium_level
+
+        if is_alert_option_premium_level(alert):
+            return "OPTION_PREMIUM"
+    except Exception as exc:
+        logger.debug("[options_hedging] Option frame check skipped: %s", exc)
+    return "SPOT"
+
+
 @dataclass
 class VIXStrategyRegime:
     """Institutional Volatility Regime for Options Strategy Selection."""

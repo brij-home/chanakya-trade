@@ -760,9 +760,16 @@ def _record_fyers_failure_if_applicable(
         return True
 
     if _is_fyers_transport_error(data):
+        detail = raw_msg
+        if isinstance(data, dict):
+            alt_err = str(data.get("error") or data.get("detail") or "").strip()
+            if alt_err and (not detail or detail.strip().lower() == "bad request"):
+                detail = alt_err
+        if not detail or detail.strip().lower() == "bad request":
+            detail = "SDK transport/connectivity failure (see FyersAPI.log)"
         cb.record_failure(
-            status_code=-99,
-            error_message=f"Fyers SDK network/transport error (-99: {raw_msg or 'Bad request'})",
+            status_code=code if code in (502, 503, 504) else -99,
+            error_message=f"Fyers SDK network/transport error ({code if code in (502, 503, 504) else -99}: {detail})",
             plane=plane,
         )
         return True

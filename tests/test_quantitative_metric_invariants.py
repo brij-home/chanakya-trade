@@ -91,7 +91,10 @@ def test_canonical_active_exchange_lot_sizes():
     assert get_fno_lot_size("BANKNIFTY") == 30
     assert get_fno_lot_size("FINNIFTY") == 60
     assert get_fno_lot_size("MIDCPNIFTY") == 120
-    assert get_fno_lot_size("SENSEX") == 20
+    # BSE 20260930-58: SENSEX 20 for Dec 2026 expiries, 25 for Jan 2027+ expiries
+    assert get_fno_lot_size("SENSEX", expiry_date="2026-12-31") == 20
+    assert get_fno_lot_size("SENSEX", expiry_date="2027-01-07") == 25
+    assert get_fno_lot_size("SENSEX") == 25
     assert get_fno_lot_size("BANKEX") == 30
 
     # Ensure obsolete historical numbers are NEVER present as active lot sizes

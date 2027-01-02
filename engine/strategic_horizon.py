@@ -89,8 +89,31 @@ def generate_strategic_horizon(symbol: str = "NIFTY") -> StrategicHorizonReport:
     spot = float(
         getattr(q, "last_price", 0.0) or getattr(q, "ltp", 0.0) or get_ltp(clean_sym) or 0.0
     )
-    day_high = float(getattr(q, "high", 0.0) or spot)
-    day_low = float(getattr(q, "low", 0.0) or spot)
+    raw_high = float(getattr(q, "high", 0.0) or 0.0)
+    raw_low = float(getattr(q, "low", 0.0) or 0.0)
+    # Control-plane bridged WS quotes may omit session OHLC (high/low = 0 or collapsed to spot).
+    # Retry once via REST before concluding intraday extremes are unavailable.
+    if raw_high <= 0 or raw_low <= 0 or raw_high <= raw_low:
+        try:
+            q_rest_map = get_quote(lookup, bypass_cache=True) or {}
+            q_rest = q_rest_map.get(lookup) or q_rest_map.get(clean_sym)
+            if q_rest is not None:
+                rh = float(getattr(q_rest, "high", 0.0) or 0.0)
+                rl = float(getattr(q_rest, "low", 0.0) or 0.0)
+                if rh > rl > 0:
+                    q = q_rest
+                    raw_high, raw_low = rh, rl
+                    r_ltp = float(
+                        getattr(q_rest, "last_price", 0.0) or getattr(q_rest, "ltp", 0.0) or 0.0
+                    )
+                    if r_ltp > 0:
+                        spot = r_ltp
+        except Exception as exc_rest:
+            logger.debug(f"[StrategicHorizon] REST OHLC fallback skipped for {lookup}: {exc_rest}")
+
+    has_valid_range = raw_high > raw_low > 0
+    day_high = raw_high if has_valid_range else spot
+    day_low = raw_low if has_valid_range else spot
     vwap_val = float(
         getattr(q, "vwap", 0.0)
         or getattr(q, "average_price", 0.0)
@@ -147,8 +170,8 @@ def generate_strategic_horizon(symbol: str = "NIFTY") -> StrategicHorizonReport:
             clean_sym,
             "BULLISH" if spot < vwap_val else "BEARISH",
             spot,
-            primary_day_high=day_high,
-            primary_day_low=day_low,
+            primary_day_high=raw_high if has_valid_range else None,
+            primary_day_low=raw_low if has_valid_range else None,
             primary_vwap=vwap_val,
         )
         smt_info = {

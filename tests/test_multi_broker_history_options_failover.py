@@ -99,8 +99,20 @@ def test_primary_broker_history_success_does_not_call_secondary():
 
                     assert not df.empty
                     assert df.attrs.get("provenance", {}).get("provider") == "fyers"
-                    mock_primary.get_historical_data.assert_called_once()
-                    mock_secondary.get_historical_data.assert_not_called()
+                    pri_calls = [
+                        c
+                        for c in mock_primary.get_historical_data.call_args_list
+                        if c.kwargs.get("symbol") == "UNKNOWN_PRI_SYM"
+                        or (c.args and c.args[0] == "UNKNOWN_PRI_SYM")
+                    ]
+                    assert len(pri_calls) == 1
+                    sec_calls = [
+                        c
+                        for c in mock_secondary.get_historical_data.call_args_list
+                        if c.kwargs.get("symbol") == "UNKNOWN_PRI_SYM"
+                        or (c.args and c.args[0] == "UNKNOWN_PRI_SYM")
+                    ]
+                    assert len(sec_calls) == 0
 
 
 def test_secondary_broker_options_failover_when_primary_fails():

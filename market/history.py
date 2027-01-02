@@ -278,9 +278,11 @@ def get_ohlcv(
                             now_ts - days * 86400, unit="s", tz="UTC"
                         ).tz_convert(master_df.index.tz)
                     else:
-                        cutoff_dt = pd.Timestamp.fromtimestamp(
-                            now_ts - days * 86400, tz=IST_ZONE
-                        ).tz_localize(None)
+                        from market.ohlcv_utils import ensure_tz_naive_ts
+
+                        cutoff_dt = ensure_tz_naive_ts(
+                            pd.Timestamp.fromtimestamp(now_ts - days * 86400, tz=IST_ZONE)
+                        )
                     try:
                         sliced = master_df.loc[master_df.index >= cutoff_dt]
                     except Exception:
@@ -1157,14 +1159,14 @@ def get_ohlcv(
             df = df.rename(columns={"datetime": "date"})
         elif isinstance(df.index, pd.DatetimeIndex):
             df = df.reset_index().rename(columns={df.index.name or "index": "date"})
+    from market.ohlcv_utils import ensure_tz_naive_series
+
     if exchange.upper() in ("NSE", "BSE", "NFO", "MCX", "CDS"):
         # Distinguish numeric Unix epochs (which are UTC) from Indian exchange date/datetime strings
         is_numeric_epoch = pd.api.types.is_numeric_dtype(df["date"])
         if is_numeric_epoch:
-            dt_col = (
-                pd.to_datetime(df["date"], unit="s", utc=True)
-                .dt.tz_convert("Asia/Kolkata")
-                .dt.tz_localize(None)
+            dt_col = ensure_tz_naive_series(
+                pd.to_datetime(df["date"], unit="s", utc=True), tz_convert="Asia/Kolkata"
             )
         else:
             sample_vals = df["date"].astype(str).head(5).tolist()
@@ -1174,16 +1176,12 @@ def get_ohlcv(
                 if looks_iso
                 else pd.to_datetime(df["date"], format="mixed", dayfirst=True)
             )
-            if raw_dt.dt.tz is not None:
-                dt_col = raw_dt.dt.tz_convert("Asia/Kolkata").dt.tz_localize(None)
-            else:
-                # Naive exchange date/time strings from Indian brokers represent IST wall-clock
-                dt_col = raw_dt
+            dt_col = ensure_tz_naive_series(raw_dt, tz_convert="Asia/Kolkata")
         if kite_interval == "day":
             dt_col = dt_col.dt.normalize()
         df["date"] = dt_col
     else:
-        df["date"] = pd.to_datetime(df["date"], utc=True).dt.tz_localize(None)
+        df["date"] = ensure_tz_naive_series(pd.to_datetime(df["date"], utc=True))
     df = df.set_index("date")
     df = df[["open", "high", "low", "close", "volume"]].astype(float)
     df = df[~df.index.duplicated(keep="last")]
@@ -1222,9 +1220,9 @@ def get_ohlcv(
     delta_merged = False
     if wh_prefix_df is not None and not wh_prefix_df.empty and not df.empty:
         try:
-            prefix = wh_prefix_df.copy()
-            if getattr(prefix.index, "tz", None) is not None:
-                prefix.index = prefix.index.tz_convert("Asia/Kolkata").tz_localize(None)
+            from market.ohlcv_utils import ensure_tz_naive_index
+
+            prefix = ensure_tz_naive_index(wh_prefix_df.copy(), tz_convert="Asia/Kolkata")
             combined = pd.concat([prefix[["open", "high", "low", "close", "volume"]], df])
             combined = combined[~combined.index.duplicated(keep="last")].sort_index()
             from_naive = (
@@ -1331,8 +1329,9 @@ def inject_live_tick(
 
         from market.quotes import get_quote
 
-        if hasattr(df.index, "tz") and df.index.tz is not None:
-            df.index = df.index.tz_localize(None)
+        from market.ohlcv_utils import ensure_tz_naive_index as _hist_naive_idx
+
+        df = _hist_naive_idx(df)
 
         inst = f"{exchange}:{symbol}"
         quotes = get_quote([inst], ws_only=True)
@@ -1495,8 +1494,9 @@ def inject_live_tick(
                 )
                 df = pd.concat([df, new_row])
 
-        if hasattr(df.index, "tz") and df.index.tz is not None:
-            df.index = df.index.tz_localize(None)
+        from market.ohlcv_utils import ensure_tz_naive_index as _hist_naive_idx2
+
+        df = _hist_naive_idx2(df)
 
         return df
     except Exception:

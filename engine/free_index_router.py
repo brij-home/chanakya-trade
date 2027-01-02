@@ -258,7 +258,27 @@ class FreeIndexRouter:
                             f"[engine.free_index_router] Non-fatal exception suppressed: {e_suppressed}"
                         )
             else:
-                # 2. Spot coordinate frame: validate underlying spot/futures risk dynamically (<= 0.60% of spot)
+                # 2. Defined-risk credit spreads (e.g. DEFINED_RISK_NEUTRAL Iron Condors) carry
+                #    trigger_level=spot and stop_loss=max_loss/share; never subtract option pts from spot.
+                from engine.options_hedging import resolve_credit_spread_payoff
+
+                credit_payoff = resolve_credit_spread_payoff(alert)
+                if credit_payoff is not None:
+                    if credit_payoff["wing_risk_pct"] > 55.0:
+                        aid_key = str(getattr(alert, "alert_id", "") or symbol)
+                        msg = (
+                            f"[FreeIndexRouter] Suppressed {aid_key} for {symbol}: "
+                            f"Credit spread max loss ({credit_payoff['wing_risk_pct']:.1f}% of wing) "
+                            "exceeds 55.0% defined-risk ceiling"
+                        )
+                        if self._should_log_suppression(f"{aid_key}:credit_spread_sl"):
+                            logger.warning(msg)
+                        else:
+                            logger.debug(msg)
+                        return False
+                    return True
+
+                # 3. Spot coordinate frame: validate underlying spot/futures risk dynamically (<= 0.60% of spot)
                 spot_p = spot_ref
                 spot_sl_val = (
                     plan.get("spot_stop_loss")

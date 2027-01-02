@@ -476,7 +476,12 @@ async def get_fyers_ledger_endpoint(
     return {"status": "ok", "data": res}
 
 
-@router.get("/api/fyers/screeners/config", tags=["Fyers Advanced"])
+from web.schemas import DataDictEnvelopeResponse, FyersKillswitchResponse
+
+
+@router.get(
+    "/api/fyers/screeners/config", tags=["Fyers Advanced"], response_model=DataDictEnvelopeResponse
+)
 async def get_fyers_screeners_config_endpoint():
     """Retrieve FYERS Screeners API configuration (universes, screener_ids, fields)."""
     from brokers.session import get_data_broker
@@ -527,7 +532,9 @@ async def get_fyers_standard_screener_endpoint(
     return {"status": "error", "error": "Data broker does not support Fyers standard screeners"}
 
 
-@router.get("/api/fyers/screeners/focus", tags=["Fyers Advanced"])
+@router.get(
+    "/api/fyers/screeners/focus", tags=["Fyers Advanced"], response_model=DataDictEnvelopeResponse
+)
 async def get_fyers_screener_focus_endpoint(
     force_refresh: bool = False,
     top_n: int = 120,
@@ -585,7 +592,11 @@ async def get_fyers_expired_contracts_endpoint(symbol: str, expiry_date: str):
     }
 
 
-@router.get("/api/fyers/killswitch", tags=["Fyers Advanced", "Safety"])
+@router.get(
+    "/api/fyers/killswitch",
+    tags=["Fyers Advanced", "Safety"],
+    response_model=FyersKillswitchResponse,
+)
 async def get_fyers_killswitch_status_endpoint():
     """Read-only check of FYERS broker account Kill Switch status, open positions, and pending orders."""
     from brokers.session import get_execution_broker

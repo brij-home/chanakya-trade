@@ -147,7 +147,12 @@ def evaluate_alert_invalidation(
             for _exp_s, _csym in _candidates:
                 if not _exp_s and not _csym:
                     continue
-                _meta = get_expiry_metadata(_exp_s, symbol=_sym_base, contract_symbol=_csym)
+                _meta = get_expiry_metadata(
+                    _exp_s,
+                    symbol=_sym_base,
+                    contract_symbol=_csym,
+                    ref_date=datetime.now(IST).date(),
+                )
                 _dte = _meta.get("dte")
                 if _dte is not None and int(_dte) < 0:
                     return f"Derivative contract expired ({_meta.get('raw_date') or _csym or _exp_s}). Trade closed."

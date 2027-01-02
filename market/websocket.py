@@ -632,10 +632,25 @@ class WebSocketManager:
 
     def _run_connection_watchdog(self) -> None:
         """Background watchdog: detects silent WebSocket disconnects during active market hours."""
+        last_tick_wall = time.time()
         while self._running:
             time.sleep(5.0)
+            now_wall = time.time()
+            loop_gap = now_wall - last_tick_wall
+            last_tick_wall = now_wall
             if not self._running:
                 break
+            # Detect host OS suspend/resume (Modern Standby / hibernate) where a 5s sleep jumps >30s
+            if loop_gap > 30.0:
+                logger.info(
+                    "[WebSocket] Host suspend/resume gap detected (%.1fs watchdog pause); "
+                    "resetting silence timer and scheduling clean reconnect.",
+                    loop_gap,
+                )
+                self._last_streaming_inactive_at = now_wall
+                self._connected = False
+                self._schedule_proactive_reconnect(delay_sec=1.0)
+                continue
             try:
                 self._check_connection_health()
             except Exception as e:
@@ -1812,17 +1827,9 @@ class WebSocketManager:
                     )
 
             err_str = str(err).lower()
-            if any(
-                tok in err_str
-                for tok in (
-                    "11001",
-                    "getaddrinfo failed",
-                    "name or service not known",
-                    "network is unreachable",
-                    "connection refused",
-                    "timed out",
-                )
-            ):
+            from config.env_flags import is_transient_network_error
+
+            if is_transient_network_error(err_str):
                 self._consecutive_net_failures = (
                     int(getattr(self, "_consecutive_net_failures", 0) or 0) + 1
                 )

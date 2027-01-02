@@ -426,6 +426,7 @@ class FyersCircuitBreaker:
             # Determine scope: AUTH or unqualified plane trips GLOBAL; scoped non-auth failures trip only that plane
             scope_is_global = is_token_expired or target is None or target == CircuitPlane.GLOBAL
 
+            did_transition = False
             if is_daily_limit:
                 trip_needed = True
                 midnight_sec = _seconds_until_midnight_ist()
@@ -440,6 +441,8 @@ class FyersCircuitBreaker:
                     # Data daily exhaustion trips all DATA planes while leaving EXECUTION unblocked
                     for dp in _DATA_PLANES:
                         rec = self._planes[dp]
+                        if rec["state"] != CircuitState.OPEN:
+                            did_transition = True
                         rec["state"] = CircuitState.OPEN
                         rec["daily_quota_exhausted"] = True
                         rec["active_cooldown_sec"] = midnight_sec
@@ -455,6 +458,7 @@ class FyersCircuitBreaker:
                         self._state = CircuitState.OPEN
                         self._tripped_at = now
                         self._trip_reason = reason
+                        did_transition = True
                     self._global_probe_owner_tid = None
                     self._global_probe_started_at = 0.0
             elif is_token_expired:
@@ -465,6 +469,7 @@ class FyersCircuitBreaker:
                     self._state = CircuitState.OPEN
                     self._tripped_at = now
                     self._trip_reason = reason
+                    did_transition = True
                 self._global_probe_owner_tid = None
                 self._global_probe_started_at = 0.0
             elif is_rate_limit:
@@ -571,6 +576,7 @@ class FyersCircuitBreaker:
                             self._state = CircuitState.OPEN
                             self._tripped_at = now
                             self._trip_reason = reason
+                            did_transition = True
                         self._global_probe_owner_tid = None
                         self._global_probe_started_at = 0.0
                     else:
@@ -580,6 +586,7 @@ class FyersCircuitBreaker:
                             rec["state"] = CircuitState.OPEN
                             rec["tripped_at"] = now
                             rec["trip_reason"] = reason
+                            did_transition = True
                         rec["probe_owner_tid"] = None
                         rec["probe_started_at"] = 0.0
             else:
@@ -610,6 +617,7 @@ class FyersCircuitBreaker:
                             self._state = CircuitState.OPEN
                             self._tripped_at = now
                             self._trip_reason = reason
+                            did_transition = True
                         self._global_probe_owner_tid = None
                         self._global_probe_started_at = 0.0
                 else:
@@ -634,10 +642,11 @@ class FyersCircuitBreaker:
                             rec["state"] = CircuitState.OPEN
                             rec["tripped_at"] = now
                             rec["trip_reason"] = reason
+                            did_transition = True
                         rec["probe_owner_tid"] = None
                         rec["probe_started_at"] = 0.0
 
-            if trip_needed and not suppress_trip_notify:
+            if trip_needed and did_transition and not suppress_trip_notify:
                 logger.error(
                     "[CircuitBreaker%s] TRIPPED! Reason: %s",
                     f":{target.value}" if target and target != CircuitPlane.GLOBAL else "",

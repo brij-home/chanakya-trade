@@ -204,10 +204,15 @@ def evaluate_smt_divergence(
     dir_up = direction.upper()
     is_bull = dir_up in ("BULLISH", "BUY", "LONG", "CALL", "CE")
 
+    has_primary_range = bool(
+        primary_day_high and primary_day_low and primary_day_high > primary_day_low > 0
+    )
+    has_sibling_range = bool(s_high > s_low > 0)
+
     # ── CASE A: BULLISH BREAKOUT CONTEXT (Check for Bearish Divergence Trap) ──
     if is_bull:
         is_primary_at_high = False
-        if primary_day_high and primary_day_high > 0:
+        if has_primary_range and primary_day_high:
             dist_to_high_pct = (primary_spot - primary_day_high) / primary_day_high * 100.0
             is_primary_at_high = (
                 dist_to_high_pct >= -0.35
@@ -217,7 +222,7 @@ def evaluate_smt_divergence(
         # Sibling is trapped below VWAP OR lagging significantly below its day high OR heavy ask OBI
         sibling_below_vwap = s_vwap > 0 and s_ltp < (s_vwap * 0.999)
         sibling_lagging_high = False
-        if s_high > 0:
+        if has_sibling_range:
             s_dist_to_high_pct = (s_high - s_ltp) / s_high * 100.0
             sibling_lagging_high = s_dist_to_high_pct >= 0.40  # Sibling is >=0.40% below day high
 
@@ -286,7 +291,7 @@ def evaluate_smt_divergence(
     # ── CASE B: BEARISH BREAKDOWN CONTEXT (Check for Bullish Divergence Trap) ──
     else:
         is_primary_at_low = False
-        if primary_day_low and primary_day_low > 0:
+        if has_primary_range and primary_day_low:
             dist_to_low_pct = (primary_spot - primary_day_low) / primary_day_low * 100.0
             is_primary_at_low = (
                 dist_to_low_pct <= 0.35
@@ -296,7 +301,7 @@ def evaluate_smt_divergence(
         # Sibling is holding above VWAP OR holding significantly above its day low OR strong bid OBI
         sibling_above_vwap = s_vwap > 0 and s_ltp > (s_vwap * 1.001)
         sibling_holding_low = False
-        if s_low > 0:
+        if has_sibling_range:
             s_dist_to_low_pct = (s_ltp - s_low) / s_low * 100.0
             sibling_holding_low = s_dist_to_low_pct >= 0.40  # Sibling is >=0.40% above day low
 

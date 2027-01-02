@@ -8,7 +8,6 @@ extracted from web/skills.py via Strangler pattern.
 from __future__ import annotations
 
 import asyncio
-import datetime as _dt
 import logging
 import sys
 from typing import Optional
@@ -296,9 +295,11 @@ def _compute_market_overview_sync() -> dict:
         logger.debug(f"[web.skills] Non-fatal exception suppressed: {e_suppressed}")
 
     if fetched_any:
+        from web.response_contract import iso_ist_now
+
         result["_status"] = "cached_fresh"
         result["_source_name"] = "NSE / SEBI Data Feed"
-        result["_as_of"] = _dt.datetime.now(_dt.timezone.utc).isoformat()
+        result["_as_of"] = iso_ist_now()
         try:
             from engine.analysis_cache import analysis_cache
 

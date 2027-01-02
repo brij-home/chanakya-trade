@@ -232,6 +232,25 @@ def evaluate_symbol_event_shield(
     if date(2026, 12, 2) <= today_d <= date(2026, 12, 4):
         reasons.append("RBI_MPC_DEC2026_WINDOW")
 
+    # 7. NCL 15% Additional Exposure Margin Advisory (NCL/CMPT/77998 eff. 2027-01-01; non-blocking)
+    exposure_margin_adv: dict[str, Any] = {
+        "symbol": clean,
+        "status": "INDEX_EXEMPT" if is_index else "UNKNOWN",
+        "additional_margin_pct": 0.0 if is_index else None,
+        "effective_date": None,
+        "circular_ref": None,
+        "provenance": "RULE_SCHEDULE" if is_index else "UNAVAILABLE",
+        "non_cumulative_with_asm": True,
+    }
+    try:
+        from market.ncl_exposure_margin import get_ncl_exposure_margin_advisory
+
+        exposure_margin_adv = get_ncl_exposure_margin_advisory(clean, as_of=today_d)
+        if exposure_margin_adv.get("status") == "ACTIVE_15PCT":
+            reasons.append("NCL_ADDITIONAL_EXPOSURE_MARGIN_15PCT")
+    except Exception as exc_em:
+        logger.debug("[EventShield] NCL exposure margin check skipped for %s: %s", clean, exc_em)
+
     if block_fresh:
         shield_level = "BLOCK_FRESH_ENTRY"
     elif elevated:
@@ -256,6 +275,7 @@ def evaluate_symbol_event_shield(
             "mwpl_utilization_pct": mwpl_tier.get("mwpl_utilization_pct"),
         },
         "physical_delivery_quarantine": physical_quarantined,
+        "additional_exposure_margin": exposure_margin_adv,
         "expiry_session": {
             "is_weekly_expiry": is_weekly_expiry,
             "is_monthly_expiry": is_monthly_expiry,
@@ -305,6 +325,22 @@ def get_market_event_shield_overview(
     except Exception as exc:
         ban_overview = {"status": "UNAVAILABLE", "reason": str(exc)}
 
+    exposure_margin_overview: dict[str, Any] = {"status": "UNAVAILABLE"}
+    try:
+        from market.ncl_exposure_margin import get_ncl_exposure_margin_snapshot
+
+        em_snap = get_ncl_exposure_margin_snapshot()
+        exposure_margin_overview = {
+            "status": "AVAILABLE" if em_snap.provenance != "EMPTY_DEFAULT" else "UNKNOWN",
+            "provenance": em_snap.provenance,
+            "effective_date": em_snap.effective_date,
+            "circular_ref": em_snap.circular_ref,
+            "margin_pct": em_snap.margin_pct,
+            "symbols_count": len(em_snap.symbols),
+        }
+    except Exception as exc_emo:
+        exposure_margin_overview = {"status": "UNAVAILABLE", "reason": str(exc_emo)}
+
     rbi_events: list[dict[str, Any]] = []
     if include_network_calendar:
         try:
@@ -332,6 +368,7 @@ def get_market_event_shield_overview(
         "status": "ok",
         "as_of": now_ist.isoformat(),
         "fno_ban_overview": ban_overview,
+        "ncl_exposure_margin_overview": exposure_margin_overview,
         "participant_oi": participant_oi,
         "rbi_events": rbi_events,
         "symbols": symbol_reports,

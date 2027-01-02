@@ -512,14 +512,23 @@ class OptionsChainManager:
                 load_historical_30d_ivs,
                 record_iv_observation,
             )
+            from market.calendar import is_market_open
             from market.quotes import get_ltp
 
             clean = _clean_ocm_symbol(symbol)
             exch = "BSE" if clean in BSE_INDEX_OPTION_ROOTS else "NSE"
+            deriv_seg = "BFO" if exch == "BSE" else "NFO"
+            if not is_market_open(deriv_seg):
+                logger.debug(
+                    "[OCM] Skipping post-close/off-market IV surface persistence for %s (%s closed).",
+                    clean,
+                    deriv_seg,
+                )
+                return
             spot = float(get_ltp(f"{exch}:{clean}") or 0.0)
             if spot <= 0:
                 return
-            inputs = extract_surface_inputs_from_chain(chain, spot)
+            inputs = extract_surface_inputs_from_chain(chain, spot, underlying=clean)
             if not inputs or not inputs.get("near_atm_iv"):
                 return
             # For priority benchmark indices, cache the next-expiry chain for 15 min
@@ -559,7 +568,7 @@ class OptionsChainManager:
                         logger.debug("[OCM] Next-expiry IV fetch skipped for %s: %s", clean, exc_ne)
                 if _cached_next_chain:
                     _m_inputs = extract_surface_inputs_from_chain(
-                        list(chain) + list(_cached_next_chain), spot
+                        list(chain) + list(_cached_next_chain), spot, underlying=clean
                     )
                     if _m_inputs and _m_inputs.get("near_atm_iv"):
                         inputs = _m_inputs
